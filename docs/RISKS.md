@@ -5,13 +5,15 @@ milestone with a scheduled fix.
 
 ## M7 (Android)
 
-- **Actions ride the input DataChannel; the core has no action parser yet.**
-  The ADR-006 §5 Go API (parse/validate/dispatch) ships in `mobile/`, but the
-  shared session still parses every DataChannel text frame with
-  `input.ParseEvent`, so a controller cannot actually deliver `{"kind":"action"}`
-  envelopes to the Android host until `agent/session` gains a payload hook
-  (same for keydown KeyboardEvent.code text beyond the keymap's direct
-  characters). API-complete, wiring pending — needs a small core change.
+- **Controller cannot send actions or keydown text yet (host side done).**
+  The host side is wired (57d2f46): `agent/session` routes
+  `{"kind":"action"}` envelopes to the host executor (explicit error
+  envelope when unsupported) and keydown events carry the optional §1
+  `text` code point, which the Android pointer mapper prefers over the
+  physical-code table. What remains is the controller side — the web
+  client does not yet emit action envelopes or resolved code points, and
+  hello has no capabilities field to advertise action support. M7
+  finalization work.
 - **No emulator/device run yet.** Correctness so far = unit tests (Go: 25 in
   `mobile/`, Kotlin: 12) + desktop CI + the android CI job building real APKs.
   The wizard's dispatchGesture self-test, IME commit, PackageInstaller
