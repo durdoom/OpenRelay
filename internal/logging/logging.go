@@ -26,15 +26,30 @@ func New(level, file string) *slog.Logger {
 		lv = slog.LevelInfo
 	}
 
-	writers := []io.Writer{os.Stderr}
+	var w io.Writer = os.Stderr
 	if file != "" {
-		writers = append(writers, &lumberjack.Logger{
+		// A dead sink must not starve the live ones: as a Windows
+		// service, stderr has no valid handle and io.MultiWriter would
+		// abort on it before reaching the file (observed: a zero-byte
+		// log and no records). failoverWriter writes to every target
+		// and ignores individual errors.
+		w = failoverWriter{os.Stderr, &lumberjack.Logger{
 			Filename:   file,
 			MaxSize:    20, // MiB
 			MaxBackups: 7,
 			MaxAge:     28, // days
 			LocalTime:  true,
-		})
+		}}
 	}
-	return slog.New(slog.NewJSONHandler(io.MultiWriter(writers...), &slog.HandlerOptions{Level: lv}))
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: lv}))
+}
+
+// failoverWriter writes p to every target, ignoring per-target errors.
+type failoverWriter []io.Writer
+
+func (t failoverWriter) Write(p []byte) (int, error) {
+	for _, w := range t {
+		_, _ = w.Write(p)
+	}
+	return len(p), nil
 }

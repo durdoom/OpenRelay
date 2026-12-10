@@ -31,12 +31,26 @@ func main() {
 	}
 }
 
+// effectiveLogFile picks the log mirror target: explicit flag wins;
+// as a Windows service stderr is invisible, so default to a file in
+// the state directory.
+func effectiveLogFile(flagValue, stateDir string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	if runningAsService() {
+		return filepath.Join(stateDir, "agent.log")
+	}
+	return ""
+}
+
 func run() error {
 	var (
 		server     = flag.String("server", "", "signaling URL, e.g. ws://host:8080/ws (env OR_AGENT_SERVER)")
 		stateDir   = flag.String("state", "", "agent state directory (default ./agent-state; env OR_AGENT_STATE)")
 		name       = flag.String("name", "", "device name (default hostname; env OR_AGENT_NAME)")
 		logLevel   = flag.String("log-level", "info", "debug|info|warn|error")
+		logFile    = flag.String("log-file", "", "log file (default <state>/agent.log when running as a Windows service)")
 		password   = flag.String("password", "", "device password for view sessions (default: generated once, stored in <state>/password.json)")
 		pin        = flag.String("pin", "", "deprecated alias for -password")
 		fps        = flag.Int("fps", 15, "screen capture frame rate")
@@ -77,7 +91,7 @@ func run() error {
 		*name = h
 	}
 
-	log := logging.New(*logLevel, "")
+	log := logging.New(*logLevel, effectiveLogFile(*logFile, *stateDir))
 	id, err := identity.LoadOrCreate(*stateDir, *name)
 	if err != nil {
 		return err
@@ -143,14 +157,20 @@ func run() error {
 	log.Info("device password (needed by the controller to start a view session)",
 		"password", pw, "source", pwSource)
 
+	run := func(ctx context.Context) error {
+		return client.New(client.Options{
+			ServerURL: *server,
+			Identity:  id,
+			Platform:  runtime.GOOS,
+			Mode:      *mode,
+			Log:       log,
+			Manager:   mgr,
+		}).Run(ctx)
+	}
+	if runningAsService() {
+		return runAsService(run)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	return client.New(client.Options{
-		ServerURL: *server,
-		Identity:  id,
-		Platform:  runtime.GOOS,
-		Mode:      *mode,
-		Log:       log,
-		Manager:   mgr,
-	}).Run(ctx)
+	return run(ctx)
 }

@@ -5,9 +5,29 @@ package term
 import (
 	"bytes"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+// syncBuffer is a mutex-guarded bytes.Buffer: the reader goroutine
+// writes while the test main polls String(); -race demands the guard.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 // TestTerminalEchoRoundtrip proves the ConPTY wiring: powershell starts,
 // echoes typed characters, executes a command, and its output comes back
@@ -19,7 +39,7 @@ func TestTerminalEchoRoundtrip(t *testing.T) {
 	}
 	defer func() { _ = tm.Close() }()
 
-	out := &bytes.Buffer{}
+	out := &syncBuffer{}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -27,7 +47,7 @@ func TestTerminalEchoRoundtrip(t *testing.T) {
 		for {
 			n, err := tm.Read(buf)
 			if n > 0 {
-				out.Write(buf[:n])
+				_, _ = out.Write(buf[:n])
 			}
 			if err != nil {
 				return
