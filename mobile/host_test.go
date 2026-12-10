@@ -99,6 +99,16 @@ func (l *testListener) lastRequest() string {
 	return l.requests[len(l.requests)-1]
 }
 
+// lastStatus returns the newest status event ("" for none).
+func (l *testListener) lastStatus() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.status) == 0 {
+		return ""
+	}
+	return l.status[len(l.status)-1]
+}
+
 func (l *testListener) sharingChanges() []bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -201,7 +211,7 @@ func TestHostHandshakeTOFUAndOfferConsent(t *testing.T) {
 			Server:   "openrelay/test",
 		}),
 	})
-	waitFor(t, func() bool { return len(l.status) > 0 && l.status[len(l.status)-1] == StatusOnline })
+	waitFor(t, func() bool { return l.lastStatus() == StatusOnline })
 
 	// 3. offer arrives → consent prompt → accept + SetSharing.
 	_ = server.WriteEnvelope(offerEnvelope("ctrl-1", "wrong-password"))
@@ -244,7 +254,7 @@ func TestHostDeclinedOffer(t *testing.T) {
 		Type:    signaling.TypeWelcome,
 		Payload: signaling.MustPayload(signaling.WelcomePayload{DeviceID: h.DeviceID(), Proto: signaling.ProtoVersion}),
 	})
-	waitFor(t, func() bool { return len(l.status) > 0 && l.status[len(l.status)-1] == StatusOnline })
+	waitFor(t, func() bool { return l.lastStatus() == StatusOnline })
 
 	_ = server.WriteEnvelope(offerEnvelope("ctrl-1", "whatever"))
 	waitFor(t, func() bool { return l.lastRequest() != "" })
@@ -280,7 +290,7 @@ func TestHostConsentTimeout(t *testing.T) {
 		Type:    signaling.TypeWelcome,
 		Payload: signaling.MustPayload(signaling.WelcomePayload{DeviceID: h.DeviceID(), Proto: signaling.ProtoVersion}),
 	})
-	waitFor(t, func() bool { return len(l.status) > 0 && l.status[len(l.status)-1] == StatusOnline })
+	waitFor(t, func() bool { return l.lastStatus() == StatusOnline })
 
 	_ = server.WriteEnvelope(offerEnvelope("ctrl-1", "whatever"))
 	env := mustReadType(t, server, signaling.TypeCtrl)
@@ -357,7 +367,7 @@ func TestHostByeEndsSharing(t *testing.T) {
 		Type:    signaling.TypeWelcome,
 		Payload: signaling.MustPayload(signaling.WelcomePayload{DeviceID: h.DeviceID(), Proto: signaling.ProtoVersion}),
 	})
-	waitFor(t, func() bool { return len(l.status) > 0 && l.status[len(l.status)-1] == StatusOnline })
+	waitFor(t, func() bool { return l.lastStatus() == StatusOnline })
 
 	// Arm sharing, then receive the controller bye.
 	h.SetSharing(true, true)
