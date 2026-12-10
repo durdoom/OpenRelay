@@ -31,3 +31,22 @@ dev default, not internet-safe.**
 | Elevation of privilege | no privileged operations exist yet | n/a in M0 |
 
 Accepted risks and gaps are tracked in [RISKS.md](RISKS.md).
+
+## STRIDE-lite review — M1 (view-only)
+
+Scope: screen capture → JPEG → chunked WebRTC DataChannel streaming (ADR-003),
+controller offer flow, pairing PIN, `/api/devices`.
+
+| Category | Current state | Disposition |
+| --- | --- | --- |
+| Spoofing | device ids still client-generated; **PIN gates view sessions** (constant-time check, whitespace-normalized) | PIN is interim (ADR-003); device keypairs + argon2id land in M3 |
+| Tampering | media path is DTLS-encrypted end to end (WebRTC); signaling still plaintext on dev deploys | TLS/autocert still pending (M1 was scoped LAN-only); do not expose to the internet |
+| Repudiation | session start/stop logged with peer ids | audit trail lands M3 |
+| Information disclosure | view sessions require the PIN printed in the agent log; `/api/devices` exposes names/platform/online only | acceptable on a LAN the owner controls; screen contents reach any controller holding the PIN — treat the PIN as the screen |
+| Denial of service | frames dropped under backpressure (agent never queues); unchanged 1 MiB signaling cap | rate limiting M3 |
+| Elevation of privilege | view-only: no input reaches the host | input control (M2) must introduce per-session authorization — designed against ADR-002 then |
+
+M1-specific accepted risks: PIN is printed to the agent log (should be shown
+securely to the owner only); PIN never touches disk; a view session is
+replaced, not multiplexed, when a second controller offers.
+

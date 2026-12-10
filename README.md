@@ -4,11 +4,11 @@ Self-hosted remote desktop for one technical owner: your machines
 (**managed**) and your relatives' machines (**assisted**), all through your
 own server. No third-party cloud, no telemetry, no accounts.
 
-**Status: M0 — foundation, complete.** Signaling, device registry, agent
-identity, web client, CI, and packaging all work; media (screen view) lands
-in M1. Roadmap: M1 view-only path → M2 input control → M3 security hardening
-→ M4 terminal / files / audio / recording → M5 more host platforms → M6
-stretch.
+**Status: M1 — view-only remote desktop, works.** Screen streaming over
+WebRTC (encrypted end to end), gated by a pairing PIN. Roadmap: M2 input
+control → M3 security hardening (device keys, argon2id passwords, TLS
+autocert, admin UI) → M4 terminal / files / audio / recording → M5 more host
+platforms → M6 stretch.
 
 - Docs: [ADRs](docs/adr/), [security model](docs/SECURITY.md),
   [risks](docs/RISKS.md), [Russian README](docs/ru/README.ru.md)
@@ -17,14 +17,20 @@ stretch.
 > ⚠ M0 has no authentication and no TLS by default. LAN-only: never expose it
 > to the internet (see [RISKS.md](docs/RISKS.md)).
 
-## What works in M0
+## What works
 
 - Single **server binary** (`cmd/server`): HTTP/WS signaling hub, `/healthz`,
-  `/stats`, embedded web client (client and server always the same version),
-  SQLite single-file state (WAL).
+  `/stats`, `/api/devices`, embedded web client (client and server always the
+  same version), SQLite single-file state (WAL).
 - **Agent** (`cmd/agent`): persistent Ed25519 device identity (id derived
   from the key), connect → register → serve loop with exponential-backoff
   reconnects.
+- **View-only remote desktop (M1)**: agent captures the screen (pure Go,
+  CGO-free), streams chunked JPEG frames over a DTLS-encrypted WebRTC
+  DataChannel; the web controller shows it live on a canvas. Sessions are
+  gated by a **pairing PIN** (printed by the agent, constant-time checked,
+  replaced per session — see [ADR-003](docs/adr/ADR-003-m1-media.md); proper
+  argon2id passwords land in M3).
 - **Signaling protocol v1** (ADR-001): JSON envelopes over WebSocket,
   `hello/welcome/offer/answer/ice/bye/ctrl/error`, opaque relay of SDP/ICE,
   reconnect-replaces-session semantics.
@@ -46,15 +52,27 @@ Second terminal — a host agent:
 
     ./bin/openrelay-agent -server ws://127.0.0.1:8080/ws -state ./agent-state -name my-laptop
 
-### Demo (M0 smoke path)
+### Demo (view a real screen)
 
-1. Open **http://127.0.0.1:8080/** — status page (version, uptime, gauges).
-2. Check **http://127.0.0.1:8080/stats** — `"hosts": 1` while the agent runs;
-   it drops to `0` seconds after you stop the agent (Ctrl+C).
-3. Kill the agent mid-run and restart it — it reconnects and the server
+1. Start the server and the agent as above; note the **pairing PIN** in the
+   agent log.
+2. Open **http://127.0.0.1:8080/** — the device list shows `my-laptop`
+   (online dot). Press **View**, enter the PIN, and the host's live screen
+   starts streaming to the canvas (view-only; nothing you click reaches the
+   host).
+3. **Disconnect** ends the session (`bye` → the agent stops capturing).
+4. Check **http://127.0.0.1:8080/stats** — gauges for hosts/controllers and
+   relayed signaling messages.
+5. Kill the agent mid-run and restart it — it reconnects and the server
    replaces the stale session (ADR-001 rule 2).
-4. `./data/openrelay.db` is the whole server state; stop the server and copy
+6. `./data/openrelay.db` is the whole server state; stop the server and copy
    the file to back everything up.
+
+Agent flags worth knowing: `-pin` (fix the PIN instead of generating),
+`-fps` (default 15), `-jpeg-quality` (default 70).
+
+> ⚠ M1 is LAN-only by design: the PIN is strong-ish, but transport security
+> (TLS) and device authentication arrive in M3.
 
 ### Docker compose (dev)
 
