@@ -14,6 +14,7 @@ import (
 
 	"github.com/pion/webrtc/v4"
 
+	"openrelay/agent/audio"
 	"openrelay/agent/capture"
 	"openrelay/agent/files"
 	"openrelay/agent/frames"
@@ -65,6 +66,11 @@ type Config struct {
 	// terminal. Control-grade — requires the same consent as input
 	// injection; the shell dies with the session.
 	TermShell string
+	// Audio, when set, constructs the or-audio loopback capture (ADR-009
+	// M4c) on demand. Session-grade consent: starting a view session is
+	// the authorization, and the host audit-logs every capture start.
+	// nil disables the channel entirely.
+	Audio audio.Provider
 	// Mode is this device's mode: "managed" or "assisted" ("" = assisted).
 	// Input control requires managed mode, or assisted + AllowInput.
 	Mode string
@@ -112,6 +118,7 @@ type activeSession struct {
 	actions   atomic.Int64 // §5 action envelopes received
 	transfers atomic.Int64 // completed file transfers (up+down, ADR-009)
 	terms     atomic.Int64 // terminal shells started (ADR-009 M4b)
+	audios    atomic.Int64 // audio capture sessions (ADR-009 M4c)
 }
 
 // NewManager builds a Manager with defaults for zero fields.
@@ -286,6 +293,12 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 				return
 			}
 			m.serveTerm(act, dc)
+		case "or-audio":
+			if m.cfg.Audio == nil {
+				m.log.Debug("audio unsupported on this host", "from", from)
+				return
+			}
+			m.serveAudio(act, dc)
 		default:
 			m.log.Debug("ignoring unknown data channel", "from", from, "label", dc.Label())
 		}
@@ -501,7 +514,7 @@ func (m *Manager) closeLocked(reason string) {
 		"from", act.peerID, "reason", reason,
 		"input_events", act.events.Load(), "input_bad", act.bad.Load(),
 		"actions", act.actions.Load(), "transfers", act.transfers.Load(),
-		"term_sessions", act.terms.Load(),
+		"term_sessions", act.terms.Load(), "audio_sessions", act.audios.Load(),
 		"offers_rate_limited_total", m.rateLimited.Load())
 	go func(pc *webrtc.PeerConnection) {
 		_ = pc.Close()

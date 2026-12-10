@@ -46,6 +46,7 @@ func run() error {
 		filesOn    = flag.Bool("files", true, "serve the file-transfer channel (uploads/downloads in <state>/Transfers, ADR-009)")
 		maxTransMB = flag.Int("max-transfer-mb", 2048, "per-file transfer size cap in MiB")
 		termShell  = flag.String("term", "powershell.exe -NoProfile", "shell command line for the terminal channel, \"\" disables it (ADR-009)")
+		audioOn    = flag.Bool("audio", true, "serve the audio channel (loopback of the host's playback, ADR-009)")
 		showVer    = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
@@ -131,6 +132,7 @@ func run() error {
 		TermShell:    *termShell,
 		Mode:         *mode,
 		AllowInput:   *allowInput,
+		Audio:        audioProvider(*audioOn),
 	})
 
 	log.Info("agent starting",
