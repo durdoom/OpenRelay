@@ -198,8 +198,8 @@ export function App() {
     >
       <input
         type="password"
-        inputMode="numeric"
-        placeholder="pairing PIN (see agent log)"
+        autoComplete="off"
+        placeholder="device password (see agent log)"
         value={pin}
         onInput={(e) => setPin((e.target as HTMLInputElement).value)}
         required
@@ -292,7 +292,7 @@ export function App() {
       )}
 
       <footer>
-        M2 — view + input control. Managed hosts accept control with the PIN;
+        M2 — view + input control. Managed hosts accept control with the device password;
         assisted hosts need -allow-input at the agent.
       </footer>
     </main>

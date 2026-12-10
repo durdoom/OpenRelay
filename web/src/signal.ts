@@ -84,8 +84,8 @@ export class Signal {
     }
   }
 
-  offer(to: string, sdp: string, pin: string) {
-    this.emit({ v: PROTO, type: "offer", to, payload: { sdp, pin } });
+  offer(to: string, sdp: string, password: string) {
+    this.emit({ v: PROTO, type: "offer", to, payload: { sdp, password } });
   }
 
   ice(to: string, candidate: string) {
