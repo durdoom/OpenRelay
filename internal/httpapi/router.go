@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io/fs"
+	"net"
 	"net/http"
 	"path"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 
 	"openrelay/internal/metrics"
+	"openrelay/internal/ratelimit"
 	"openrelay/internal/signaling"
 	"openrelay/internal/store"
 	"openrelay/internal/webui"
@@ -29,6 +31,8 @@ type Deps struct {
 	Hub      *signaling.Hub
 	Metrics  *metrics.Metrics
 	Registry DeviceRegistry
+	// WSLimit, when non-nil, bounds /ws attempts per remote IP (ADR-007).
+	WSLimit *ratelimit.Limiter
 }
 
 // NewRouter builds the root http.Handler.
@@ -43,9 +47,33 @@ func NewRouter(d Deps) http.Handler {
 	r.Get("/healthz", handleHealthz)
 	r.Get("/stats", handleStats(d.Metrics))
 	r.Get("/api/devices", handleDevices(d.Registry, d.Hub))
-	r.Get("/ws", handleWS(d.Hub))
+	r.With(wsRateLimit(d.WSLimit)).Get("/ws", handleWS(d.Hub))
 	r.NotFound(handleWebUI())
 	return r
+}
+
+// wsRateLimit guards the WS endpoint: one token per request per remote
+// IP, 429 with Retry-After when the bucket is empty (ADR-007). The key
+// is the socket address only — X-Forwarded-For would be attacker-controlled.
+func wsRateLimit(l *ratelimit.Limiter) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if l == nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			host, _, err := net.SplitHostPort(r.RemoteAddr)
+			if err != nil {
+				host = r.RemoteAddr
+			}
+			if !l.Allow(host) {
+				w.Header().Set("Retry-After", "10")
+				http.Error(w, "rate limited", http.StatusTooManyRequests)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 // deviceView is the JSON shape of /api/devices entries. Only aggregate,

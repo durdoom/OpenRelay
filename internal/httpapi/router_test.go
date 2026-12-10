@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"openrelay/internal/metrics"
+	"openrelay/internal/ratelimit"
 	"openrelay/internal/signaling"
 	"openrelay/internal/store"
 )
@@ -32,6 +33,50 @@ func TestHealthz(t *testing.T) {
 	}
 	if body["status"] != "ok" {
 		t.Fatalf("body %v", body)
+	}
+}
+
+func TestWSRateLimited(t *testing.T) {
+	// Burst 3: the fourth /ws request from the same address gets 429.
+	// A plain GET never reaches the upgrade, but it still consumes a
+	// token — exactly what a flood would do.
+	srv := httptest.NewServer(NewRouter(Deps{
+		WSLimit: ratelimit.New(1, 3, nil),
+	}))
+	t.Cleanup(srv.Close)
+
+	var last *http.Response
+	for i := 0; i < 3; i++ {
+		resp, err := http.Get(srv.URL + "/ws")
+		if err != nil {
+			t.Fatalf("get %d: %v", i, err)
+		}
+		last = resp
+	}
+	if last.StatusCode != http.StatusSwitchingProtocols && last.StatusCode != http.StatusBadRequest {
+		// A GET without upgrade headers is refused by the upgrader, but
+		// AFTER the limiter — any non-429 proves the limiter passed it.
+		t.Fatalf("in-burst request got %d, want non-429", last.StatusCode)
+	}
+	resp, err := http.Get(srv.URL + "/ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("over-burst status %d, want 429", resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("429 must carry Retry-After")
+	}
+	// Other endpoints are untouched.
+	ok, err := http.Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ok.Body.Close() }()
+	if ok.StatusCode != http.StatusOK {
+		t.Fatalf("healthz behind limiter: %d", ok.StatusCode)
 	}
 }
 
