@@ -131,7 +131,9 @@ Note the **device password** in the agent log (generated once, stored in
    the file to back everything up.
 
 Agent flags worth knowing: `-password` (device password; default:
-generated once and stored in `<state>/password.json`), `-fps` (default
+generated once and stored in `<state>/password.json`), `-log-file`
+(mirror logs to a file; defaults to `<state>/agent.log` when running as
+a Windows service, where stderr is invisible), `-fps` (default
 15), `-jpeg-quality` (default 70), `-mode` (`managed`|`assisted`, default
 assisted), `-allow-input` (enable input control on an assisted host — the
 operator's explicit consent), `-pin` (deprecated alias for `-password`),
