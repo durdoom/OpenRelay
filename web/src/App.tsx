@@ -37,6 +37,7 @@ export function App() {
     frames: 0,
     bytes: 0,
   });
+  const [controlOn, setControlOn] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sessionRef = useRef<ActiveSession | null>(null);
 
@@ -115,7 +116,77 @@ export function App() {
     sessionRef.current = null;
     setPhase({ kind: "idle" });
     setStreamNote(null);
+    setControlOn(false);
   };
+
+  // Input capture (ADR-004): while control is on, pointer and keyboard
+  // events on the canvas go to the host as text frames on the DataChannel.
+  useEffect(() => {
+    if (phase.kind === "idle" || !controlOn) return;
+    const cv = canvasRef.current;
+    const sess = sessionRef.current;
+    if (!cv || !sess) return;
+
+    const norm = (e: PointerEvent) => {
+      const r = cv.getBoundingClientRect();
+      return {
+        x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
+        y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)),
+      };
+    };
+    // Throttle mousemove to 25 Hz with trailing-edge delivery.
+    let pending: { x: number; y: number } | null = null;
+    const timer = window.setInterval(() => {
+      if (pending) {
+        sess.sendInput({ kind: "mousemove", ...pending });
+        pending = null;
+      }
+    }, 40);
+    const onMove = (e: PointerEvent) => {
+      pending = norm(e);
+    };
+    const onDown = (e: PointerEvent) => {
+      if (e.button < 0 || e.button > 2) return;
+      sess.sendInput({ kind: "mousemove", ...norm(e) });
+      sess.sendInput({ kind: "mousedown", button: e.button });
+      e.preventDefault();
+    };
+    const onUp = (e: PointerEvent) => {
+      if (e.button < 0 || e.button > 2) return;
+      sess.sendInput({ kind: "mouseup", button: e.button });
+      e.preventDefault();
+    };
+    const onWheel = (e: WheelEvent) => {
+      sess.sendInput({ kind: "wheel", dx: e.deltaX, dy: e.deltaY });
+      e.preventDefault();
+    };
+    const onKey = (down: boolean) => (e: KeyboardEvent) => {
+      if (down && e.repeat) return; // host generates its own auto-repeat
+      sess.sendInput({ kind: down ? "keydown" : "keyup", key: e.code });
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    const noMenu = (e: Event) => e.preventDefault();
+
+    cv.addEventListener("pointermove", onMove);
+    cv.addEventListener("pointerdown", onDown);
+    cv.addEventListener("pointerup", onUp);
+    cv.addEventListener("wheel", onWheel, { passive: false });
+    cv.addEventListener("contextmenu", noMenu);
+    cv.addEventListener("keydown", onKey(true));
+    cv.addEventListener("keyup", onKey(false));
+    cv.focus();
+    return () => {
+      window.clearInterval(timer);
+      cv.removeEventListener("pointermove", onMove);
+      cv.removeEventListener("pointerdown", onDown);
+      cv.removeEventListener("pointerup", onUp);
+      cv.removeEventListener("wheel", onWheel);
+      cv.removeEventListener("contextmenu", noMenu);
+      cv.removeEventListener("keydown", onKey(true));
+      cv.removeEventListener("keyup", onKey(false));
+    };
+  }, [phase.kind, controlOn]);
 
   const connectForm = (device: Device) => (
     <form
@@ -174,10 +245,25 @@ export function App() {
             <span>
               {phase.kind === "streaming" ? "Viewing" : "Connecting"}:{" "}
               {phase.device.name}
+              {phase.device.mode === "assisted" && " (assisted)"}
             </span>
-            <button onClick={stopSession}>Disconnect</button>
+            <span class="sgroups">
+              <button
+                class={controlOn ? "ctl on" : "ctl"}
+                onClick={() => setControlOn(!controlOn)}
+                title="Send mouse and keyboard to the host"
+              >
+                {controlOn ? "Control: ON" : "Control: off"}
+              </button>
+              <button onClick={stopSession}>Disconnect</button>
+            </span>
           </div>
-          <canvas ref={canvasRef} width="1280" height="720" />
+          <div class="canvasbox">
+            <canvas ref={canvasRef} width="1280" height="720" tabIndex={0} />
+            {controlOn && (
+              <div class="ctlbadge">CONTROL — clicks and keys go to the host</div>
+            )}
+          </div>
           <p class="note">
             {streamNote ?? ""}
             {streamStats.frames > 0 &&
@@ -205,7 +291,10 @@ export function App() {
         </dl>
       )}
 
-      <footer>M1 — view-only. Input control lands in M2.</footer>
+      <footer>
+        M2 — view + input control. Managed hosts accept control with the PIN;
+        assisted hosts need -allow-input at the agent.
+      </footer>
     </main>
   );
 }
@@ -261,6 +350,14 @@ class ActiveSession {
     };
     dc.onclose = () => this.note("data channel closed");
     dc.onmessage = (ev) => this.onMediaChunk(ev.data);
+  }
+
+  /** Send one input event as a text frame (ADR-004). */
+  sendInput(ev: Record<string, unknown>): boolean {
+    const dc = this.dc;
+    if (!dc || dc.readyState !== "open") return false;
+    dc.send(JSON.stringify(ev));
+    return true;
   }
 
   onEnvelope(e: Envelope) {

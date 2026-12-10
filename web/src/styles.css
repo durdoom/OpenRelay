@@ -150,6 +150,41 @@ button:hover {
   margin-bottom: 0.5rem;
 }
 
+.sgroups {
+  display: flex;
+  gap: 0.4rem;
+}
+
+button.ctl.on {
+  background: #c53030;
+}
+
+button.ctl.on:hover {
+  background: #9b2c2c;
+}
+
+.canvasbox {
+  position: relative;
+}
+
+.canvasbox canvas:focus {
+  outline: 2px solid #2b6cb0;
+}
+
+.ctlbadge {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(197, 48, 48, 0.92);
+  color: #fff;
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 0.25rem 0.8rem;
+  border-radius: 999px;
+  pointer-events: none;
+}
+
 canvas {
   width: 100%;
   background: #000;
