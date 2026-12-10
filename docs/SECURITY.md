@@ -91,3 +91,24 @@ M3a-specific accepted risks: TOFU trusts the first-seen key binding
 through the same argon2id pipeline; TLS still pending (M3b) — LAN-only
 until then.
 
+## STRIDE-lite review — M3b (TLS autocert + rate limits)
+
+Scope: opt-in HTTPS via Let's Encrypt autocert (`domain` config, ADR-007)
+and token-bucket limits — per-remote-IP on the server's `/ws`, per
+-controller offer budget on the agent.
+
+| Category | Current state | Disposition |
+| --- | --- | --- |
+| Spoofing | unchanged (M3a device keys) | — |
+| Tampering | in TLS mode signaling (offers, passwords, SDP) is protected from on-path tampering end to end of the TLS hop; in plain mode it remains readable/modifiable on-path | LAN-only without a domain, documented |
+| Repudiation | unchanged + rate-limit denials are counted (`429`s, agent `rate-limited` replies, offer budget in session audit) | OK |
+| Information disclosure | device passwords and offers stop crossing the wire in cleartext in TLS mode; the ACME cache dir is local state | OK |
+| Denial of service | `/ws`: 30/min burst 20 per IP, over-bucket = immediate 429; agent: 6 offers/min burst 6 per controller, over-budget refused **before** argon2id — the ~100 ms/offer CPU amplifier is gone | dedicated admin-login limits land with M3c on the same limiter |
+| Elevation of privilege | unchanged | — |
+
+M3b-specific accepted risks: real certificate issuance is exercised at
+deployment (the dev verification covers wiring, redirect, and per-connection
+failure modes — no public domain in CI); per-IP keys mean reverse-proxy
+deployments get per-proxy granularity unless a trusted-proxy middleware is
+added deliberately (commented in the router, ADR-007).
+

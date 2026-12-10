@@ -3,6 +3,22 @@
 Updated every milestone. "Accepted" means consciously shipped in that
 milestone with a scheduled fix.
 
+## M3b
+
+- **Real LE issuance is deployment-verified, not CI-verified.** The dev
+  environment has no public domain; CI covers manager wiring, redirect
+  behavior, challenge HostPolicy, and the per-connection failure mode of a
+  missing certificate. First production domain should watch the log for
+  `TLS mode (Let's Encrypt autocert)` and the acme cache dir.
+- **Per-IP limits behind a reverse proxy.** Without trusted-proxy support,
+  all proxied clients share one bucket (and one 429 experience). The
+  router deliberately does not read `X-Forwarded-For`; adding proxy
+  awareness is a documented, deliberate step for whoever deploys one.
+- **Rate limits are in-memory.** Restarting the server resets buckets; a
+  determined flooder pays one burst window per restart. Accepted: the
+  deployment is one owner, and the limits exist to blunt opportunistic
+  floods, not adversarial attrition.
+
 ## M3a
 
 - **TOFU first-use trust.** Whoever connects with an unregistered device id

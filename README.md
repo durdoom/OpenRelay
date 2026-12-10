@@ -4,20 +4,21 @@ Self-hosted remote desktop for one technical owner: your machines
 (**managed**) and your relatives' machines (**assisted**), all through your
 own server. No third-party cloud, no telemetry, no accounts.
 
-**Status: M3a — hardened access, works.** Screen streaming over WebRTC
-(encrypted end to end) plus mouse/keyboard injection on Windows hosts,
+**Status: M3b — transport TLS + rate limits, works.** Screen streaming over
+WebRTC (encrypted end to end) plus mouse/keyboard injection on Windows hosts,
 gated by **argon2id device passwords** and **key-authenticated device
-registration** (ADR-004 consent rules, ADR-005). Roadmap: M3b TLS
-autocert + rate limiting → M3c admin plane (TOTP, audit log) → M4
-terminal / files / audio / recording → M5 more host platforms → M6
-stretch → M7 Android host agent ([ADR-006](docs/adr/ADR-006-m7-android.md)).
+registration** (ADR-004 consent rules, ADR-005); the server speaks HTTPS via
+automatic Let's Encrypt certificates when a domain is configured (ADR-007).
+Roadmap: M3c admin plane (TOTP, audit log) → M4 terminal / files / audio /
+recording → M5 more host platforms → M6 stretch → M7 Android host agent
+([ADR-006](docs/adr/ADR-006-m7-android.md)).
 
 - Docs: [ADRs](docs/adr/), [security model](docs/SECURITY.md),
   [risks](docs/RISKS.md), [Russian README](docs/ru/README.ru.md)
 - License: [GPLv3](LICENSE) — no CLA.
 
-> ⚠ M0 has no authentication and no TLS by default. LAN-only: never expose it
-> to the internet (see [RISKS.md](docs/RISKS.md)).
+> ⚠ Without `-domain` the server is plain HTTP by design: LAN-only, never
+> expose it to the internet (see [RISKS.md](docs/RISKS.md)).
 
 ## What works
 
@@ -100,8 +101,18 @@ generated once and stored in `<state>/password.json`), `-fps` (default
 assisted), `-allow-input` (enable input control on an assisted host — the
 operator's explicit consent), `-pin` (deprecated alias for `-password`).
 
-> ⚠ Transport security (TLS) and rate limiting arrive in M3b; run LAN-only
-> until then (see [RISKS.md](docs/RISKS.md)).
+### HTTPS in one line (M3b)
+
+Point a DNS name at the server and give it ports 80/443 — certificates are
+issued and renewed automatically (ADR-007):
+
+    ./bin/openrelay-server -domain relay.example.com -data ./data
+
+The main listener switches to `:443` (override with `-listen`); a second
+listener on `:80` (`-http-addr`) answers ACME challenges and redirects
+everything else to https. Browsers then use `wss://` automatically, and
+offers — including device passwords — stop crossing the wire in cleartext.
+Without `-domain` nothing changes (plain HTTP, LAN-only).
 
 ### Docker compose (dev)
 
@@ -115,10 +126,20 @@ Server: one optional YAML file (`-config openrelay.yaml`), overridden by
 
 | Key | Env | Default | Meaning |
 | --- | --- | --- | --- |
-| `listen_addr` | `OR_LISTEN_ADDR` | `:8080` | main HTTP/WS listener |
+| `listen_addr` | `OR_LISTEN_ADDR` | `:8080` | main HTTP/WS listener (`:443` in TLS mode by default) |
 | `data_dir` | `OR_DATA_DIR` | `./data` | SQLite state directory |
 | `log_level` | `OR_LOG_LEVEL` | `info` | debug/info/warn/error |
 | `log_file` | `OR_LOG_FILE` | *(stderr)* | additionally log rotated JSON here |
+| `domain` | `OR_DOMAIN` | *(off)* | enable TLS mode via Let's Encrypt (comma-separated names) |
+| `http_addr` | `OR_HTTP_ADDR` | `:80` | ACME challenge + redirect listener (TLS mode) |
+| `acme_cache_dir` | `OR_ACME_CACHE_DIR` | `<data_dir>/acme` | certificate cache (back this up) |
+| `ws_rate_per_min` | `OR_WS_RATE_PER_MIN` | `30` | /ws attempts per remote IP per minute (0 disables) |
+| `ws_rate_burst` | `OR_WS_RATE_BURST` | `20` | token-bucket burst depth for /ws |
+
+Agents are additionally rate-limited host-side: a controller may start at
+most 6 sessions per minute (burst 6) before offers are refused with
+`rate-limited` — that keeps argon2id verification from being turned into a
+CPU amplifier (ADR-007).
 
 Agent flags: `-server` (required), `-state`, `-name`, `-log-level`;
 env twins `OR_AGENT_SERVER`, `OR_AGENT_STATE`, `OR_AGENT_NAME`.
