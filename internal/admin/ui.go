@@ -481,6 +481,7 @@ function renderCmd() {
       'Invoke-WebRequest -UseBasicParsing "' + url + '" -OutFile "$dir\\openrelay-agent.exe"\n' +
       'New-Service -Name OpenRelayAgent -DisplayName "OpenRelay Agent" -StartupType Automatic ' +
         '-BinaryPathName "$dir\\openrelay-agent.exe -server ' + ws + ' -state $dir\\state -mode managed' + pwArg + '"\n' +
+      'New-NetFirewallRule -DisplayName "OpenRelay Agent" -Direction Inbound -Program "$dir\\openrelay-agent.exe" -Action Allow | Out-Null\n' +
       'sc.exe failure OpenRelayAgent reset= 86400 actions= restart/5000/restart/5000/restart/5000\n' +
       'Start-Service OpenRelayAgent';
   } else if (deployOS === 'linux') {

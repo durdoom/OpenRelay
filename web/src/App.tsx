@@ -25,7 +25,8 @@ type Phase =
 
 const ICE_NOTE = new Map<string, string>([
   ["checking", "connecting…"],
-  ["failed", "connection failed"],
+  ["connected", "ice connected"],
+  ["failed", "connection failed (firewall on the host blocking UDP?)"],
   ["disconnected", "connection lost"],
   ["closed", "connection closed"],
 ]);
@@ -502,7 +503,7 @@ class ActiveSession {
     pc.oniceconnectionstatechange = () => {
       const s = pc.iceConnectionState;
       const note = ICE_NOTE.get(s);
-      if (note && s !== "checking") this.note(note);
+      if (note) this.note(note);
     };
   }
 
