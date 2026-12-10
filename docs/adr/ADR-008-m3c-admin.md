@@ -1,7 +1,8 @@
 # ADR-008: M3c — admin plane with TOTP and the audit log
 
 Date: 2026-12-10
-Status: accepted
+Status: accepted (amended 2026-12-10: QR enrollment, remember-browser,
+main-listener mount, device delete/kick — see §7)
 
 ## Context
 
@@ -143,3 +144,47 @@ tool, not a product surface; the React controller keeps serving users.
   rename + mode switch visible in `/api/devices`, reset-key forcing a
   fresh `device key registered (first use)` line on the next agent
   reconnect, audit tail matching.
+
+## 7. Amendment (same day, operator-feedback round): QR enrollment,
+## remember-browser, main-listener mount, device delete/kick
+
+First live deployment surfaced four frictions; each is addressed without
+changing the security core:
+
+1. **QR enrollment at first start.** The provisioning URI used to exist
+   only as one JSON log line — hostile to hand-off into an authenticator.
+   Now the first start prints a half-block QR sheet to the terminal
+   (pure ASCII, no browser, `github.com/skip2/go-qrcode`, single-package
+   dependency), followed by the raw URI for manual entry; `-admin-qr`
+   re-prints it any time. `admin.New` reports `created` so callers choose
+   the printing moment; rendering is presentation-only (the secret stays
+   in the store; the structured log line is unchanged).
+2. **Remember-browser.** `login {"code","remember":true}` mints the
+   session cookie with a **30-day** expiry instead of 12 h (pre-checked
+   box in the UI). The HMAC covers the expiry, so only the server can
+   mint the long-lived variant — a client cannot extend its own session.
+   Audit records `totp ok (trusted browser, 30d)`; TOTP is still typed
+   once per month per browser.
+3. **Admin plane under the main listener.** The server wraps its router
+   in a mux that hands `/admin` and `/admin/` to the admin handler, so
+   one URL serves controller and operator panel. This weakens the
+   original "credentials never ride the main listener" separation —
+   accepted deliberately: TOTP + per-IP login budget + SameSite=Strict
+   cookie still gate every mutation, and the owner's LAN threat model
+   (ADR-002) makes the separate-listener defense redundant for the
+   single-owner case. The dedicated `-admin-addr` listener stays
+   available for operators who want the isolation (bind it to loopback
+   and firewall it as before). The ACME plain-HTTP listener never gets
+   the admin routes.
+4. **Device lifecycle operations.** The hub is wired in through a
+   minimal `HubView` interface (`IsOnline`, `KickDevice`,
+   `OnlineControllers`), which finally lights the Online column (it was
+   always "offline" before — the API had no hub), adds
+   `POST /admin/api/devices/{id}/kick` (drop the live signaling
+   connection; the agent reconnects transparently, audited
+   `device.kick`), `DELETE /admin/api/devices/{id}` (full revocation:
+   row + trust gone, auto-kick when online, re-registers TOFU on next
+   connect, audited `device.delete`), and `GET /admin/api/session` now
+   reports connected controllers for the overview line. The audit tail
+   gained `actor` (exact) and `action` (prefix) filters plus a limit
+   choice.

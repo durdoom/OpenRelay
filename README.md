@@ -185,16 +185,27 @@ CPU amplifier (ADR-007).
 
 ### Admin plane (M3c)
 
-Start the server with `-admin-addr 127.0.0.1:9090` and open
-`http://127.0.0.1:9090/admin/`. On first boot the server generates a TOTP
-secret and logs a single `otpauth://` provisioning URI — scan it with any
-authenticator app (RFC 6238; the line never appears again). Login gives a
-12-hour signed cookie. From the UI you can inspect devices with their key
-fingerprints, rename devices or flip their mode, reset a device key (the
-compromised-key recovery path: the next connect re-runs first-use
-registration), and read the audit log (logins, device changes — stored in
-SQLite, survives restarts). Keep the listener on loopback or a trusted LAN;
-the JSON API lives under `/admin/api/` for scripting.
+The panel lives at `/admin/` **on the main listener** — same host:port as
+the controller, so one URL serves both. On first boot the server generates
+a TOTP secret and prints a **QR enrollment sheet** to the terminal (plus
+the raw `otpauth://` URI for manual entry); re-print any time with
+`openrelay-server -admin-qr`. Scan it with any authenticator app
+(RFC 6238). The login form has a pre-checked "remember this browser for
+30 days" box — tick it and you type the 6-digit code once a month.
+
+From the panel you can inspect devices with their key fingerprints and
+live online flags, rename devices or flip their mode, reset a device key
+(the compromised-key recovery path: the next connect re-runs first-use
+registration), **kick** a device (drops its live signaling connection;
+the agent reconnects transparently), **delete** a device (full
+revocation: trust is gone, the device re-registers from scratch), and
+read/filter the audit log (logins, device changes — stored in SQLite,
+survives restarts). The JSON API lives under `/admin/api/` for scripting.
+
+For extra isolation the same panel can be bound to a dedicated listener
+with `-admin-addr 127.0.0.1:9090` (loopback recommended) — useful when
+the main listener is exposed to the internet and the operator wants the
+admin surface firewalled separately.
 
 Agent flags: `-server` (required), `-state`, `-name`, `-log-level`;
 env twins `OR_AGENT_SERVER`, `OR_AGENT_STATE`, `OR_AGENT_NAME`.

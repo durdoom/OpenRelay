@@ -132,6 +132,15 @@ no admin TLS on the listener itself (loopback/LAN bind is the documented
 deployment); live session kill and device disable-until-M4 (mode/rename
 take effect at next registration, not mid-session).
 
+### Amendment round (QR, remember-browser, main-listener mount, kick/delete)
+
+| Category | Current state | Disposition |
+| --- | --- | --- |
+| Spoofing | remember-browser extends the cookie TTL to 30 days, but the HMAC still covers the expiry — only the server can mint the long-lived variant; the trusted login is audit-logged (`totp ok (trusted browser, 30d)`) | OK |
+| Information disclosure | the TOTP provisioning now prints a QR sheet to the **terminal** at first start — same secret, same one-time property, now also visually scannable; `-admin-qr` re-prints it to the operator's own console | accepted (console reader = owner, unchanged boundary) |
+| Spoofing / DoS | the admin plane now also answers on the **main listener** under `/admin/` — every route stays behind TOTP + the per-IP login limiter; the dedicated `-admin-addr` listener remains for isolated deployments; the ACME plain-HTTP listener never serves admin routes | accepted (single-owner LAN model, ADR-002; documented in ADR-008 §7) |
+| Tampering / Repudiation | new device ops `kick` and `delete` are audited (`device.kick`, `device.delete`); delete auto-kicks live connections so revocation cannot leave a ghost session | OK |
+
 
 ## STRIDE-lite review — M4a (file transfer)
 
