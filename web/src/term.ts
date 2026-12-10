@@ -21,6 +21,7 @@ export class TermSession {
   private fit: FitAddon | null = null;
   private resizeObs: ResizeObserver | null = null;
   private enc = new TextEncoder();
+  private pending: Uint8Array<ArrayBuffer>[] = []; // keystrokes typed before the channel opens
   onState: ((s: TermState) => void) | null = null;
 
   /** Create the channel, mount xterm into host and wire the plumbing. */
@@ -50,12 +51,27 @@ export class TermSession {
     }
     this.dc = dc;
 
-    // Keyboard → PTY stdin as binary frames.
+    // Keyboard → PTY stdin as binary frames; buffer until open because
+    // the operator may start typing while ICE is still negotiating.
     this.term.onData((data) => {
       if (this.dc && this.dc.readyState === "open") {
         this.dc.send(this.enc.encode(data));
+      } else {
+        this.pending.push(this.enc.encode(data));
       }
     });
+    const flush = () => {
+      for (const b of this.pending) this.dc?.send(b);
+      this.pending = [];
+      this.sendResize();
+    };
+    if (dc.readyState === "open") {
+      flush();
+    } else {
+      dc.onopen = () => {
+        flush();
+      };
+    }
 
     // Host → terminal: binary PTY output, text = control notices.
     dc.onmessage = (ev) => {
@@ -123,6 +139,7 @@ export class TermSession {
     this.term?.dispose();
     this.term = null;
     this.fit = null;
+    this.pending = [];
     this.emit(initialTermState());
   }
 
