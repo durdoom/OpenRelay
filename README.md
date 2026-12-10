@@ -142,6 +142,23 @@ live in `<state>/Transfers`), `-max-transfer-mb` (per-file cap, default
 `-audio` (serve the or-audio playback loopback, default on; `-audio=false`
 disables it — the channel is WASAPI/Windows-only).
 
+### Deploying agents from the server (one line)
+
+The server build embeds matching agent binaries (CI, release and Docker
+builds run `go run ./cmd/gen-dist` first) and serves them at `/dl`:
+
+    curl http://<server>:8080/dl                       # JSON index
+    curl -O http://<server>:8080/dl/openrelay-agent-windows-amd64.exe
+
+The admin UI turns this into a **Wazuh-style deploy dialog**: admin →
+`+ Add device` → pick Windows/Linux/macOS and arch → copy one command.
+It downloads the agent, installs it as a service (`New-Service`,
+systemd unit, or launchd daemon) and starts it. The agent registers
+under its own **hostname** (TOFU); rename or switch mode later from the
+device menu. A random device password is prefilled in the dialog — the
+operator chooses it before the first session; clearing the field makes
+the agent generate one into `<state>/password.json`.
+
 ### HTTPS in one line (M3b)
 
 Point a DNS name at the server and give it ports 80/443 — certificates are
