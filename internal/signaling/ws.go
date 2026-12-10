@@ -49,7 +49,7 @@ func (w *WSConn) ReadEnvelope() (*Envelope, error) {
 
 // WriteEnvelope writes one JSON envelope with a write deadline.
 func (w *WSConn) WriteEnvelope(e *Envelope) error {
-	w.c.SetWriteDeadline(time.Now().Add(writeWait))
+	_ = w.c.SetWriteDeadline(time.Now().Add(writeWait))
 	return w.c.WriteJSON(e)
 }
 

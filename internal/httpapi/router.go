@@ -26,7 +26,11 @@ type Deps struct {
 // NewRouter builds the root http.Handler.
 func NewRouter(d Deps) http.Handler {
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID, middleware.RealIP, middleware.Recoverer)
+	// RealIP middleware is intentionally absent: it mutates RemoteAddr from
+	// client-controlled headers (GHSA-3fxj-6jh8-hvhx and friends). If the
+	// deployment later sits behind a reverse proxy, add trusted-proxy-aware
+	// middleware as a deliberate, documented decision.
+	r.Use(middleware.RequestID, middleware.Recoverer)
 
 	r.Get("/healthz", handleHealthz)
 	r.Get("/stats", handleStats(d.Metrics))

@@ -67,7 +67,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	met := metrics.New()
 	hub := signaling.NewHub(st, met, log)

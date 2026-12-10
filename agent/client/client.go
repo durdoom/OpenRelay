@@ -98,7 +98,7 @@ func (c *Client) session(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	hello := &signaling.Envelope{
 		V:    signaling.ProtoVersion,

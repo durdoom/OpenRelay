@@ -56,7 +56,7 @@ func NewHub(store DeviceStore, met *metrics.Metrics, log *slog.Logger) *Hub {
 // HandleConn runs the full lifecycle of one connection: hello handshake,
 // registration, relay loop. It always closes conn before returning.
 func (h *Hub) HandleConn(ctx context.Context, conn Conn) {
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	s, welcome, err := h.handshake(conn)
 	if err != nil {

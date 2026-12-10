@@ -1,0 +1,28 @@
+# OpenRelay M0 (development compose). Domain mode — automatic TLS, embedded
+# TURN, admin port — arrives with M1; this file grows milestone by milestone
+# until it becomes the one-command v0.1 deploy (domain + email + admin
+# password, nothing else).
+#
+# Run:  docker compose up -d --build
+# Then: http://localhost:8080/healthz
+services:
+  server:
+    build:
+      context: .
+      args:
+        VERSION: ${OPENRELAY_VERSION:-dev}
+    image: openrelay/server:local
+    ports:
+      - "${OPENRELAY_PORT:-8080}:8080"
+    environment:
+      OR_LISTEN_ADDR: ":8080"
+      OR_DATA_DIR: /home/nonroot/data
+      OR_LOG_LEVEL: info
+    volumes:
+      - openrelay-data:/home/nonroot/data
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  openrelay-data:

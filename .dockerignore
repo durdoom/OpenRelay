@@ -1,0 +1,10 @@
+.git
+.github
+bin/
+out/
+data/
+agent-state/
+.smoke/
+node_modules/
+web/node_modules/
+*.log

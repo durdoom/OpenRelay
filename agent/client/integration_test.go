@@ -87,10 +87,7 @@ func TestAgentRegistersWithServer(t *testing.T) {
 
 	// The connection is closed; the online gauge must drain to zero.
 	gDeadline := time.Now().Add(3 * time.Second)
-	for {
-		if met.Snapshot().Connections.Hosts == 0 {
-			break
-		}
+	for met.Snapshot().Connections.Hosts != 0 {
 		if time.Now().After(gDeadline) {
 			t.Fatal("host gauge did not drain to zero")
 		}
