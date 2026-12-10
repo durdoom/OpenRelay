@@ -22,6 +22,24 @@ milestone with a scheduled fix.
   host does not implement the or-files label yet; wiring it (plus the
   sha256 hand-off to VerifyAPKFile) is M7-finalization work.
 
+## M4b (terminal)
+
+- **An approved terminal is full code execution.** The consent gate
+  (managed, or assisted + AllowInput), the opt-in panel, and the audit
+  lines are the controls; there is no command filtering or sandboxing.
+  Documented in SECURITY.md's STRIDE review.
+- **The shell inherits the agent's elevation.** On Windows an agent run
+  as administrator yields an administrator terminal. Users should run the
+  agent as a normal user unless they intend otherwise; a dedicated less-
+  privileged account is the safer default for unattended hosts.
+- **PTY teardown relies on Close ordering.** ClosePseudoConsole runs
+  before TerminateProcess so a blocked reader wakes with EOF; if a future
+  refactor reorders this, close hangs are possible. Covered by
+  TestTerminalCloseKills.
+- **No cross-platform terminal yet.** ConPTY is Windows-only; the
+  non-Windows stub answers term-unsupported, and a Unix pty path (fork/
+  exec + /dev/ptmx) is deferred until a concrete non-Windows host need.
+
 ## M7 (Android)
 
 - **Controller cannot send actions or keydown text yet (host side done).**

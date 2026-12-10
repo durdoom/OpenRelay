@@ -57,6 +57,13 @@ M6 stretch → M7 Android host agent ([ADR-006](docs/adr/ADR-006-m7-android.md))
   overwritten (uniquified), a per-file size cap applies, and everything is
   control-gated like input — view-only sessions cannot move files.
   Transfers are counted in the host's session audit log.
+- **Terminal (M4b)**: an opt-in **Terminal** panel opens a real shell on
+  the host (Windows ConPTY, default `powershell.exe -NoProfile`) rendered
+  with xterm.js ([ADR-009](docs/adr/ADR-009-m4-services.md)). Resize is
+  propagated to the pseudoconsole, keystrokes are buffered until the
+  channel and shell are up, and the shell lives exactly as long as the
+  session — closing the view kills it. Control-gated like input; starts
+  are audit-logged (`term_sessions`).
 - **Signaling protocol v1** (ADR-001): JSON envelopes over WebSocket,
   `hello/welcome/offer/answer/ice/bye/ctrl/error`, opaque relay of SDP/ICE,
   reconnect-replaces-session semantics.
@@ -110,7 +117,8 @@ assisted), `-allow-input` (enable input control on an assisted host — the
 operator's explicit consent), `-pin` (deprecated alias for `-password`),
 `-files` (serve the file-transfer channel, default on; uploads/downloads
 live in `<state>/Transfers`), `-max-transfer-mb` (per-file cap, default
-2048).
+2048), `-term` (shell command line for the terminal channel, default
+`powershell.exe -NoProfile`; pass `""` to disable the terminal).
 
 ### HTTPS in one line (M3b)
 

@@ -153,3 +153,23 @@ controller dropped there (it is the owner's machine); download listing is
 flat (no subdirectories); large-file hashing holds the whole payload in
 controller memory for the digest (fine at the 2 GiB cap for typical
 assistance payloads, revisit with streaming if ever needed).
+
+## STRIDE-lite review — M4b (terminal)
+
+Scope: the or-term DataChannel (ADR-009): a real shell in a Windows
+pseudoconsole on the host, control-gated like input, xterm.js renderer.
+
+| Category | Current state | Disposition |
+| --- | --- | --- |
+| Spoofing | the terminal rides the established, password-gated peer connection; no new identifiers or trust decisions | OK |
+| Tampering | shell I/O is raw bytes over the session DataChannel; the shell command line is operator-configured (`-term`), not controller-influenced; resize is the only text frame and only carries two numbers | OK |
+| Repudiation | shell starts are audited with a loud host-side warning (`TERMINAL SESSION STARTED`) and counted in the session-close audit line (`term_sessions=N`) | OK |
+| Information disclosure | the controller sees exactly what a local console user would see (shell output, scrollback) — this is inherent to the feature and equivalent to granting input control; nothing beyond the session leaks | OK |
+| Denial of service | one shell per session, killed on channel close (ConPTY close + Terminate + handle cleanup are idempotent); pending stdin capped at 64 KiB; a shell exiting naturally closes the channel instead of hanging | OK |
+| Elevation of privilege | the shell runs with the agent's own (already local, interactive) privileges — no new privilege boundary is crossed; the terminal is control-gated (managed, or assisted + AllowInput) and explicitly disabled unless `-term` names a shell | OK |
+
+M4b-specific accepted risks: an approved terminal is full code execution
+on the host by definition — the consent gate and audit trail are the
+controls, nothing else; on Windows the shell inherits the agent console's
+elevation level, so an elevated agent grants an elevated terminal (the
+README documents running the agent as a normal user).
