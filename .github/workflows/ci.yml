@@ -23,12 +23,20 @@ jobs:
   go-test:
     strategy:
       fail-fast: false
-      # macos runner history on this repo: macos-latest (shared ARM pool)
-      # queued >15 min and got cancelled three runs in a row; pinned
-      # macos-14 turned out to be in a deprecation brownout (cancelled
-      # 1 s in). Pin macos-15 — the oldest image without either problem.
+      # macOS hosted runners are the one leg we cannot trust as a gate:
+      # macos-latest queued >15 min and got cancelled three runs in a
+      # row, pinned macos-14 turned out to be in a deprecation brownout
+      # (cancelled 1 s in), pinned macos-15 reproduced the queue cancel.
+      # The leg still runs and reports on every push — darwin regressions
+      # stay visible — but a hosted-runner cancel no longer turns HEAD
+      # red. Real darwin test failures show up the same way; the darwin
+      # build matrix below always gates the cross-compile.
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        include:
+          - { os: ubuntu-latest,  blocking: true }
+          - { os: windows-latest, blocking: true }
+          - { os: macos-15,       blocking: false }
+    continue-on-error: ${{ matrix.blocking == false }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
