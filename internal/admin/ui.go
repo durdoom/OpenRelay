@@ -29,6 +29,7 @@ const uiHTML = `<!doctype html>
   <p>Enter the 6-digit code from your authenticator app.</p>
   <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456">
   <button onclick="login()">Sign in</button>
+  <p><label><input type="checkbox" id="remember" checked> Remember this browser for 30 days</label></p>
   <p id="msg" class="err"></p>
 </div>
 <div id="app" hidden>
@@ -55,7 +56,7 @@ async function api(path, opts) {
 function showLogin() { $('login').hidden = false; $('app').hidden = true; }
 async function login() {
   try {
-    await api('login', {method: 'POST', body: JSON.stringify({code: $('code').value})});
+    await api('login', {method: 'POST', body: JSON.stringify({code: $('code').value, remember: $('remember').checked})});
     $('code').value = ''; $('msg').textContent = '';
     await boot();
   } catch (e) { $('msg').textContent = e.message; }

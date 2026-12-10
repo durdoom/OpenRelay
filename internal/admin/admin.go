@@ -87,17 +87,28 @@ func signCookie(secretB32, payload string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// SessionCookieTTL is how long one admin login lasts.
+// SessionCookieTTL is how long one admin login lasts by default.
 const SessionCookieTTL = 12 * time.Hour
 
-// NewSessionCookie returns the cookie value for a fresh admin session:
-// "<expiry-unix>:<nonce>:<hmac>".
+// TrustedCookieTTL is the "remember this browser" lifetime: one TOTP login
+// then thirty days of session cookies on that browser profile.
+const TrustedCookieTTL = 30 * 24 * time.Hour
+
+// NewSessionCookie returns the cookie value for a fresh admin session with
+// the default lifetime: "<expiry-unix>:<nonce>:<hmac>".
 func NewSessionCookie(secretB32 string, now time.Time) (string, error) {
+	return NewSessionCookieTTL(secretB32, now, SessionCookieTTL)
+}
+
+// NewSessionCookieTTL returns the cookie value for a session expiring
+// after ttl. The HMAC covers the expiry, so a client cannot extend its
+// own session; only the server can mint the long-lived variant.
+func NewSessionCookieTTL(secretB32 string, now time.Time, ttl time.Duration) (string, error) {
 	nonce := make([]byte, 8)
 	if _, err := rand.Read(nonce); err != nil {
 		return "", fmt.Errorf("random: %w", err)
 	}
-	expiry := now.Add(SessionCookieTTL).Unix()
+	expiry := now.Add(ttl).Unix()
 	payload := fmt.Sprintf("admin-session:%d:%s", expiry, hex.EncodeToString(nonce))
 	return fmt.Sprintf("%d:%s:%s", expiry, hex.EncodeToString(nonce), signCookie(secretB32, payload)), nil
 }

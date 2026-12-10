@@ -132,7 +132,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Code string `json:"code"`
+		Code     string `json:"code"`
+		Remember bool   `json:"remember"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
 		!VerifyCode(s.secret, body.Code, time.Now()) {
@@ -140,7 +141,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid code"})
 		return
 	}
-	val, err := NewSessionCookie(s.secret, time.Now())
+	ttl := SessionCookieTTL
+	details := "totp ok"
+	if body.Remember {
+		ttl = TrustedCookieTTL
+		details = "totp ok (trusted browser, 30d)"
+	}
+	val, err := NewSessionCookieTTL(s.secret, time.Now(), ttl)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "cookie"})
 		return
@@ -149,13 +156,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Name:     "or_admin",
 		Value:    val,
 		Path:     "/admin",
-		MaxAge:   int(SessionCookieTTL.Seconds()),
+		MaxAge:   int(ttl.Seconds()),
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
 		// Secure only for TLS requests; loopback-HTTP logins must work.
 		Secure: r.TLS != nil,
 	})
-	s.audit(r.Context(), "admin", "admin.login", "totp ok")
+	s.audit(r.Context(), "admin", "admin.login", details)
 	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": true})
 }
 
