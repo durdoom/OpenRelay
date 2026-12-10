@@ -121,6 +121,61 @@ func TestConcurrentUpserts(t *testing.T) {
 	}
 }
 
+func TestMetaAndAudit(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+
+	if _, err := s.MetaGet(ctx, "admin_totp_secret"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unset meta: %v, want ErrNotFound", err)
+	}
+	if err := s.MetaSet(ctx, "admin_totp_secret", "ABC234"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MetaSet(ctx, "admin_totp_secret", "XYZ789"); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.MetaGet(ctx, "admin_totp_secret")
+	if err != nil || v != "XYZ789" {
+		t.Fatalf("meta get: (%q, %v)", v, err)
+	}
+
+	if err := s.Audit(ctx, "admin", "admin.login", "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Audit(ctx, "admin-failed", "admin.login_failed", "bad code"); err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.ListAudit(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("audit rows %d, want 2", len(list))
+	}
+	if list[0].Action != "admin.login_failed" || list[0].Actor != "admin-failed" {
+		t.Fatalf("newest first expected, got %+v", list[0])
+	}
+}
+
+func TestResetDeviceKey(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	id := "77777777777777777777777777777777"
+	if err := s.SetDevicePubKey(ctx, id, []byte(strings.Repeat("k", 32))); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ResetDeviceKey(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	pk, err := s.DevicePubKey(ctx, id)
+	if err != nil || pk != nil {
+		t.Fatalf("after reset: (%v, %v), want (nil, nil)", pk, err)
+	}
+	if err := s.ResetDeviceKey(ctx, "no-such"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown id: %v", err)
+	}
+}
+
 func TestDevicePubKeyTOFU(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()

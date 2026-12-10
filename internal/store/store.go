@@ -52,6 +52,116 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
+// Audit appends one audit entry (ADR-008). Best-effort by callers: a
+// failed write must never block the action that produced it.
+func (s *Store) Audit(ctx context.Context, actor, action, details string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO audit (ts, actor, action, details) VALUES (?, ?, ?, ?)`,
+		nowFunc().Unix(), actor, action, details)
+	if err != nil {
+		return fmt.Errorf("audit insert: %w", err)
+	}
+	return nil
+}
+
+// AuditEntry is one row of the audit trail.
+type AuditEntry struct {
+	ID      int64  `json:"id"`
+	TS      int64  `json:"ts"`
+	Actor   string `json:"actor"`
+	Action  string `json:"action"`
+	Details string `json:"details"`
+}
+
+// ListAudit returns up to limit newest entries.
+func (s *Store) ListAudit(ctx context.Context, limit int) ([]AuditEntry, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 500
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, ts, actor, action, details FROM audit ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("audit list: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []AuditEntry
+	for rows.Next() {
+		var e AuditEntry
+		if err := rows.Scan(&e.ID, &e.TS, &e.Actor, &e.Action, &e.Details); err != nil {
+			return nil, fmt.Errorf("audit scan: %w", err)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// MetaGet returns a metadata value; ErrNotFound when unset.
+func (s *Store) MetaGet(ctx context.Context, key string) (string, error) {
+	var v string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("meta get %s: %w", key, err)
+	}
+	return v, nil
+}
+
+// MetaSet writes a metadata value (insert or update).
+func (s *Store) MetaSet(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO meta (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	if err != nil {
+		return fmt.Errorf("meta set %s: %w", key, err)
+	}
+	return nil
+}
+
+// ResetDeviceKey clears the stored public key so the next host connect
+// re-runs TOFU registration (ADR-008: the recovery path for a compromised
+// or replaced device key).
+func (s *Store) ResetDeviceKey(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE devices SET public_key = NULL WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("reset device key %s: %w", id, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RenameDevice sets a device's display name (ADR-008 admin action).
+func (s *Store) RenameDevice(ctx context.Context, id, name string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE devices SET name = ? WHERE id = ?`, name, id)
+	if err != nil {
+		return fmt.Errorf("rename device %s: %w", id, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetDeviceMode overrides a device's mode from the admin plane (ADR-008).
+// The agent refreshes it on the next registration; the registry is the
+// source of truth for display until live enforcement lands (M4).
+func (s *Store) SetDeviceMode(ctx context.Context, id, mode string) error {
+	if mode != "managed" && mode != "assisted" {
+		return fmt.Errorf("mode %q must be managed|assisted", mode)
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE devices SET mode = ? WHERE id = ?`, mode, id)
+	if err != nil {
+		return fmt.Errorf("set device mode %s: %w", id, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // Close releases the database handle.
 func (s *Store) Close() error { return s.db.Close() }
 
@@ -66,6 +176,19 @@ var migrations = []string{
 		public_key    BLOB,
 		first_seen_at INTEGER NOT NULL,
 		last_seen_at  INTEGER NOT NULL
+	)`,
+	// v2 (M3c): durable audit trail (ADR-008).
+	`CREATE TABLE IF NOT EXISTS audit (
+		id      INTEGER PRIMARY KEY AUTOINCREMENT,
+		ts      INTEGER NOT NULL,
+		actor   TEXT NOT NULL,
+		action  TEXT NOT NULL,
+		details TEXT NOT NULL DEFAULT ''
+	)`,
+	// v2 (M3c): key/value metadata (admin TOTP secret).
+	`CREATE TABLE IF NOT EXISTS meta (
+		key   TEXT PRIMARY KEY,
+		value TEXT NOT NULL
 	)`,
 }
 

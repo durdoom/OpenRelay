@@ -37,6 +37,10 @@ type Config struct {
 	WSRatePerMin int `yaml:"ws_rate_per_min"`
 	// WSBurst is the token-bucket burst depth for /ws requests.
 	WSBurst int `yaml:"ws_rate_burst"`
+	// AdminAddr enables the admin plane (ADR-008) on this listener;
+	// empty (default) keeps it disabled. Use a loopback address unless
+	// the LAN is trusted.
+	AdminAddr string `yaml:"admin_addr"`
 }
 
 // Defaults returns the built-in development configuration.
@@ -95,6 +99,7 @@ func applyEnv(c *Config) {
 	set("OR_DOMAIN", &c.Domain)
 	set("OR_HTTP_ADDR", &c.HTTPAddr)
 	set("OR_ACME_CACHE_DIR", &c.ACMECacheDir)
+	set("OR_ADMIN_ADDR", &c.AdminAddr)
 	setInt("OR_WS_RATE_PER_MIN", &c.WSRatePerMin)
 	setInt("OR_WS_RATE_BURST", &c.WSBurst)
 }
@@ -120,6 +125,11 @@ func (c Config) Validate() error {
 	}
 	if c.WSBurst > 0 && c.WSRatePerMin == 0 {
 		return errors.New("ws_rate_burst without ws_rate_per_min makes no sense")
+	}
+	if c.AdminAddr != "" {
+		if _, _, err := net.SplitHostPort(c.AdminAddr); err != nil {
+			return fmt.Errorf("admin_addr %q: %w", c.AdminAddr, err)
+		}
 	}
 	return nil
 }

@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"openrelay/internal/admin"
 	"openrelay/internal/autotls"
 	"openrelay/internal/config"
 	"openrelay/internal/httpapi"
@@ -35,12 +36,13 @@ func main() {
 
 func run() error {
 	var (
-		cfgPath  = flag.String("config", "", "path to openrelay.yaml (optional; OR_* env vars also apply)")
-		listen   = flag.String("listen", "", "override listen address (host:port)")
-		dataDir  = flag.String("data", "", "override data directory")
-		domain   = flag.String("domain", "", "enable TLS via Let's Encrypt for this domain (comma-separated list allowed)")
-		httpAddr = flag.String("http-addr", "", "plain-HTTP listener for ACME challenges + redirects (default :80, TLS mode only)")
-		showVer  = flag.Bool("version", false, "print version and exit")
+		cfgPath   = flag.String("config", "", "path to openrelay.yaml (optional; OR_* env vars also apply)")
+		listen    = flag.String("listen", "", "override listen address (host:port)")
+		dataDir   = flag.String("data", "", "override data directory")
+		domain    = flag.String("domain", "", "enable TLS via Let's Encrypt for this domain (comma-separated list allowed)")
+		httpAddr  = flag.String("http-addr", "", "plain-HTTP listener for ACME challenges + redirects (default :80, TLS mode only)")
+		adminAddr = flag.String("admin-addr", "", "enable the admin plane on this listener, e.g. 127.0.0.1:9090 (ADR-008)")
+		showVer   = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
 	if *showVer {
@@ -63,6 +65,9 @@ func run() error {
 	}
 	if *httpAddr != "" {
 		cfg.HTTPAddr = *httpAddr
+	}
+	if *adminAddr != "" {
+		cfg.AdminAddr = *adminAddr
 	}
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -100,6 +105,23 @@ func run() error {
 	}
 	defer func() { _ = st.Close() }()
 
+	// Admin plane (ADR-008): separate listener, TOTP login, audit log.
+	// Disabled until admin_addr is set; a fresh TOTP secret is created
+	// and its provisioning URI logged exactly once, here.
+	var adminSrv *http.Server
+	if cfg.AdminAddr != "" {
+		admin, err := admin.New(context.Background(), admin.Deps{Store: st, Log: log})
+		if err != nil {
+			return fmt.Errorf("admin plane: %w", err)
+		}
+		adminSrv = &http.Server{
+			Addr:              cfg.AdminAddr,
+			Handler:           admin.Handler(),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		log.Info("admin plane enabled", "addr", cfg.AdminAddr, "ui", "http://"+cfg.AdminAddr+"/admin/")
+	}
+
 	met := metrics.New()
 	hub := signaling.NewHub(st, met, log)
 
@@ -114,12 +136,13 @@ func run() error {
 			Handler:           handler,
 			ReadHeaderTimeout: 5 * time.Second,
 		}
-		errCh := make(chan error, 1)
+		errCh := make(chan error, 2)
 		go func() {
 			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- err
 			}
 		}()
+		startAdmin(adminSrv, errCh)
 		select {
 		case <-ctx.Done():
 			log.Info("shutdown signal received")
@@ -131,6 +154,7 @@ func run() error {
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Warn("graceful shutdown incomplete", "err", err)
 		}
+		stopAdmin(adminSrv, shutdownCtx, log)
 		log.Info("stopped")
 		return nil
 	}
@@ -152,7 +176,7 @@ func run() error {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go func() {
 		if err := tlsSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("tls server: %w", err)
@@ -163,6 +187,7 @@ func run() error {
 			errCh <- fmt.Errorf("http server: %w", err)
 		}
 	}()
+	startAdmin(adminSrv, errCh)
 	log.Info("TLS listeners up",
 		"tls", cfg.ListenAddr, "http", cfg.HTTPAddr, "http_redirects_to", "https")
 
@@ -181,6 +206,29 @@ func run() error {
 	}
 	shutdown(tlsSrv, "tls")
 	shutdown(httpSrv, "http")
+	stopAdmin(adminSrv, shutdownCtx, log)
 	log.Info("stopped")
 	return nil
+}
+
+// startAdmin serves the admin plane in the background when enabled.
+func startAdmin(srv *http.Server, errCh chan error) {
+	if srv == nil {
+		return
+	}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("admin server: %w", err)
+		}
+	}()
+}
+
+// stopAdmin shuts the admin plane down when enabled.
+func stopAdmin(srv *http.Server, shutdownCtx context.Context, log *slog.Logger) {
+	if srv == nil {
+		return
+	}
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Warn("graceful shutdown incomplete", "listener", "admin", "err", err)
+	}
 }
