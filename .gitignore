@@ -10,16 +10,15 @@ coverage.out
 # Runtime state (backing up <data_dir> is the deployment backup)
 /data/
 /agent-state/
+/.smoke/
 
 # Web toolchain
 node_modules/
 web/.vite/
 
-# Embedded web client build output.
-# A placeholder index.html is committed on purpose so `go build` works without
-# the Node toolchain; regenerate with: pnpm --dir web build
-internal/webui/dist/*
-!internal/webui/dist/index.html
+# The built web client is vendored into git (internal/webui/dist) so a plain
+# `go build` embeds the real UI without a Node toolchain; the web CI job
+# rebuilds it and fails if the vendored copy is stale.
 
 # Local toolchains / IDE / OS noise
 /.tools/
