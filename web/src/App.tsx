@@ -33,6 +33,10 @@ export function App() {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [pin, setPin] = useState("");
   const [streamNote, setStreamNote] = useState<string | null>(null);
+  const [streamStats, setStreamStats] = useState<{ frames: number; bytes: number }>({
+    frames: 0,
+    bytes: 0,
+  });
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sessionRef = useRef<ActiveSession | null>(null);
 
@@ -75,7 +79,14 @@ export function App() {
 
     const sig = new Signal();
     const pc = new RTCPeerConnection({ iceServers: [] });
-    const session = new ActiveSession(sig, pc, device.id, canvasRef.current, setStreamNote);
+    // The canvas mounts after the phase switch below, so resolve it lazily.
+    const session = new ActiveSession(
+      sig,
+      pc,
+      device.id,
+      () => canvasRef.current,
+      setStreamNote,
+    );
     sessionRef.current = session;
 
     sig.onEnvelope = (e) => session.onEnvelope(e);
@@ -83,6 +94,8 @@ export function App() {
     try {
       await sig.connect();
       session.onIce = (c) => sig.ice(device.id, c);
+      session.onOpen = () => setPhase({ kind: "streaming", device });
+      session.onStat = (frames, bytes) => setStreamStats({ frames, bytes });
       const dc = pc.createDataChannel("or1", { ordered: true });
       session.attachDataChannel(dc);
 
@@ -165,7 +178,11 @@ export function App() {
             <button onClick={stopSession}>Disconnect</button>
           </div>
           <canvas ref={canvasRef} width="1280" height="720" />
-          {streamNote && <p class="note">{streamNote}</p>}
+          <p class="note">
+            {streamNote ?? ""}
+            {streamStats.frames > 0 &&
+              ` · ${streamStats.frames} frames · ${(streamStats.bytes / 1048576).toFixed(1)} MB`}
+          </p>
         </section>
       )}
 
@@ -198,26 +215,30 @@ class ActiveSession {
   private pc: RTCPeerConnection;
   private sig: Signal;
   private peerID: string;
-  private canvas: HTMLCanvasElement | null;
+  private getCanvas: () => HTMLCanvasElement | null;
   private note: (s: string) => void;
   private reasm = new FrameReassembler();
   private pendingIce: RTCIceCandidateInit[] = [];
   private remoteSet = false;
   private stopped = false;
   private dc: RTCDataChannel | null = null;
+  private frames = 0;
+  private bytes = 0;
   onIce: ((c: string) => void) | null = null;
+  onOpen: (() => void) | null = null;
+  onStat: ((frames: number, bytes: number) => void) | null = null;
 
   constructor(
     sig: Signal,
     pc: RTCPeerConnection,
     peerID: string,
-    canvas: HTMLCanvasElement | null,
+    getCanvas: () => HTMLCanvasElement | null,
     note: (s: string) => void,
   ) {
     this.sig = sig;
     this.pc = pc;
     this.peerID = peerID;
-    this.canvas = canvas;
+    this.getCanvas = getCanvas;
     this.note = note;
 
     pc.onicecandidate = (ev) => {
@@ -232,7 +253,12 @@ class ActiveSession {
 
   attachDataChannel(dc: RTCDataChannel) {
     this.dc = dc;
-    dc.onopen = () => this.note("streaming…");
+    // Binary messages arrive as Blobs by default; we want ArrayBuffers.
+    dc.binaryType = "arraybuffer";
+    dc.onopen = () => {
+      this.note("streaming…");
+      this.onOpen?.();
+    };
     dc.onclose = () => this.note("data channel closed");
     dc.onmessage = (ev) => this.onMediaChunk(ev.data);
   }
@@ -281,11 +307,14 @@ class ActiveSession {
   private onMediaChunk(data: unknown) {
     if (!(data instanceof ArrayBuffer)) return;
     const frame = this.reasm.feed(new Uint8Array(data));
-    if (!frame || !this.canvas) return;
+    if (!frame) return;
+    this.frames++;
+    this.bytes += frame.byteLength;
+    this.onStat?.(this.frames, this.bytes);
     const blob = new Blob([frame.slice().buffer as ArrayBuffer], { type: "image/jpeg" });
     createImageBitmap(blob)
       .then((bmp) => {
-        const cv = this.canvas;
+        const cv = this.getCanvas();
         if (!cv) return;
         // Fit the stream into the canvas; the canvas element scales via CSS.
         if (cv.width !== bmp.width || cv.height !== bmp.height) {
@@ -296,7 +325,7 @@ class ActiveSession {
         ctx?.drawImage(bmp, 0, 0);
         bmp.close();
       })
-      .catch(() => {});
+      .catch((err) => this.note(`frame decode failed: ${String(err)}`));
   }
 
   stop() {
