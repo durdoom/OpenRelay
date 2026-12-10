@@ -50,3 +50,24 @@ M1-specific accepted risks: PIN is printed to the agent log (should be shown
 securely to the owner only); PIN never touches disk; a view session is
 replaced, not multiplexed, when a second controller offers.
 
+## STRIDE-lite review — M2 (input control)
+
+Scope: mouse/keyboard injection via `user32!SendInput` (ADR-004), input
+events as text frames on the media DataChannel, managed/assisted consent
+rules, host-side audit logging.
+
+| Category | Current state | Disposition |
+| --- | --- | --- |
+| Spoofing | unchanged: device ids client-generated, PIN gates sessions | M3 device keys; the PIN now guards *typing*, raising its value |
+| Tampering | input events share the DTLS-encrypted channel; host validates every event (kind, ranges, known keys) and drops bad ones by counter | OK; injection failures never crash the session |
+| Repudiation | host audit trail: `INPUT CONTROL ENABLED` (Warn) at session start, `input_events`/`input_bad` counters at close; mode + consent flag logged at agent start | keystroke-level logging deliberately omitted (a log keylogger is its own risk) |
+| Information disclosure | no new disclosures; `/api/devices` now carries the mode the agent advertises | OK |
+| Denial of service | input events are rate-bounded by the DataChannel; malformed events cost a parse + counter | dedicated input rate limiting deferred to M3 |
+| Elevation of privilege | **the M2 risk**: a PIN holder can type into the host. Mitigations: host-side authorization (managed = owner's choice, assisted = explicit `-allow-input` consent), red CONTROL badge, audit log | M3 per-device credentials + session capability tokens (ADR-004 §Consequences) |
+
+M2-specific accepted risks: the consent "UI" is a command-line flag plus a
+controller-side badge — a real host-side consent prompt (tray/notification)
+is future work; Windows only (other platforms cannot inject yet); wheel and
+mouse-button range checks exist but injection itself trusts the desktop
+session the agent runs in.
+

@@ -4,11 +4,12 @@ Self-hosted remote desktop for one technical owner: your machines
 (**managed**) and your relatives' machines (**assisted**), all through your
 own server. No third-party cloud, no telemetry, no accounts.
 
-**Status: M1 — view-only remote desktop, works.** Screen streaming over
-WebRTC (encrypted end to end), gated by a pairing PIN. Roadmap: M2 input
-control → M3 security hardening (device keys, argon2id passwords, TLS
-autocert, admin UI) → M4 terminal / files / audio / recording → M5 more host
-platforms → M6 stretch.
+**Status: M2 — view + input control, works.** Screen streaming over WebRTC
+(encrypted end to end) plus mouse/keyboard injection on Windows hosts, gated
+by a pairing PIN and the managed/assisted consent rules (ADR-004). Roadmap:
+M3 security hardening (device keys, argon2id passwords, TLS autocert, admin
+UI) → M4 terminal / files / audio / recording → M5 more host platforms → M6
+stretch.
 
 - Docs: [ADRs](docs/adr/), [security model](docs/SECURITY.md),
   [risks](docs/RISKS.md), [Russian README](docs/ru/README.ru.md)
@@ -31,6 +32,14 @@ platforms → M6 stretch.
   gated by a **pairing PIN** (printed by the agent, constant-time checked,
   replaced per session — see [ADR-003](docs/adr/ADR-003-m1-media.md); proper
   argon2id passwords land in M3).
+- **Input control (M2)**: the controller's mouse and keyboard reach the
+  host via `user32!SendInput` (pure Go, no CGO). Events are text frames on
+  the same DataChannel ([ADR-004](docs/adr/ADR-004-m2-input.md)). The
+  **Control** toggle in the web UI is opt-in per session and shows a red
+  CONTROL badge while active. Authorization is host-side:
+  **managed** hosts accept input for PIN-valid sessions; **assisted** hosts
+  require the operator's explicit `-allow-input` consent flag. Enablement
+  and event counts are audit-logged on the host.
 - **Signaling protocol v1** (ADR-001): JSON envelopes over WebSocket,
   `hello/welcome/offer/answer/ice/bye/ctrl/error`, opaque relay of SDP/ICE,
   reconnect-replaces-session semantics.
@@ -50,29 +59,37 @@ only for UI changes).
 
 Second terminal — a host agent:
 
-    ./bin/openrelay-agent -server ws://127.0.0.1:8080/ws -state ./agent-state -name my-laptop
+    ./bin/openrelay-agent -server ws://127.0.0.1:8080/ws -state ./agent-state -name my-laptop -mode managed
 
-### Demo (view a real screen)
+### Demo (view and control a real screen)
 
 1. Start the server and the agent as above; note the **pairing PIN** in the
    agent log.
 2. Open **http://127.0.0.1:8080/** — the device list shows `my-laptop`
-   (online dot). Press **View**, enter the PIN, and the host's live screen
-   starts streaming to the canvas (view-only; nothing you click reaches the
-   host).
-3. **Disconnect** ends the session (`bye` → the agent stops capturing).
-4. Check **http://127.0.0.1:8080/stats** — gauges for hosts/controllers and
+   (online dot, mode). Press **View**, enter the PIN, and the host's live
+   screen starts streaming to the canvas.
+3. **View-only is the default**: nothing you click reaches the host until
+   you press **Control: off**. While control is on, a red **CONTROL** badge
+   is shown, your clicks/keys go to the host (the agent logs
+   `INPUT CONTROL ENABLED` and per-session event counts). Press the toggle
+   again to drop back to view-only.
+4. On an **assisted** host (the default mode), input stays denied until the
+   operator at the console starts the agent with `-allow-input`.
+5. **Disconnect** ends the session (`bye` → the agent stops capturing).
+6. Check **http://127.0.0.1:8080/stats** — gauges for hosts/controllers and
    relayed signaling messages.
-5. Kill the agent mid-run and restart it — it reconnects and the server
+7. Kill the agent mid-run and restart it — it reconnects and the server
    replaces the stale session (ADR-001 rule 2).
-6. `./data/openrelay.db` is the whole server state; stop the server and copy
+8. `./data/openrelay.db` is the whole server state; stop the server and copy
    the file to back everything up.
 
 Agent flags worth knowing: `-pin` (fix the PIN instead of generating),
-`-fps` (default 15), `-jpeg-quality` (default 70).
+`-fps` (default 15), `-jpeg-quality` (default 70), `-mode`
+(`managed`|`assisted`, default assisted), `-allow-input` (enable input
+control on an assisted host — the operator's explicit consent).
 
-> ⚠ M1 is LAN-only by design: the PIN is strong-ish, but transport security
-> (TLS) and device authentication arrive in M3.
+> ⚠ M2 is LAN-only by design: the PIN now guards typing into the host, but
+> transport security (TLS) and device authentication arrive in M3.
 
 ### Docker compose (dev)
 

@@ -3,6 +3,28 @@
 Updated every milestone. "Accepted" means consciously shipped in that
 milestone with a scheduled fix.
 
+## M2
+
+- **PIN guards typing now.** Whoever holds the pairing PIN can control a
+  managed host's mouse and keyboard (or an assisted host started with
+  `-allow-input`). Accepted for M2; M3 replaces the shared PIN with
+  per-device argon2id credentials and session capabilities.
+- **Consent is a flag, not a prompt.** On assisted hosts, `-allow-input` is
+  checked once at agent start; there is no per-session host-side consent
+  prompt yet (tray/notification flow planned with the host UI in M3+).
+  The controller always shows a red CONTROL badge while control is on, and
+  the host audit-logs every enable + event count.
+- **Windows-only injection.** `input.NewInjector` returns nil elsewhere and
+  input stays disabled (visible in the agent log); Linux/macOS injection
+  (uinput/CGEvent) lands with M5 platform work.
+- **No per-event rate limiting.** A hostile controller could flood input
+  events; the DataChannel bound and cheap validation keep the cost small.
+  Dedicated limiting rides with M3 hardening.
+- **KeyboardEvent.code → VK table.** Physical-key mapping matches the US
+  layout; non-US keyboard layouts will see wrong characters for punctuation
+  keys (letters/digits are stable). A scancode-set or UNICODE injection path
+  is the M5 fix if it matters in practice.
+
 ## M1
 
 - **Unauthenticated signaling.** Any client can claim any device id and
