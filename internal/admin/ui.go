@@ -479,8 +479,9 @@ function renderCmd() {
     cmd = '$dir = "$env:ProgramData\\OpenRelay"\n' +
       'New-Item -ItemType Directory -Force $dir | Out-Null\n' +
       'Invoke-WebRequest -UseBasicParsing "' + url + '" -OutFile "$dir\\openrelay-agent.exe"\n' +
-      'New-Service -Name OpenRelayAgent -DisplayName "OpenRelay Agent" -StartupMode Automatic ' +
+      'New-Service -Name OpenRelayAgent -DisplayName "OpenRelay Agent" -StartupType Automatic ' +
         '-BinaryPathName "$dir\\openrelay-agent.exe -server ' + ws + ' -state $dir\\state -mode managed' + pwArg + '"\n' +
+      'sc.exe failure OpenRelayAgent reset= 86400 actions= restart/5000/restart/5000/restart/5000\n' +
       'Start-Service OpenRelayAgent';
   } else if (deployOS === 'linux') {
     cmd = 'sudo mkdir -p /opt/openrelay\n' +
