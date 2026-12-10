@@ -4,6 +4,7 @@ import { FrameReassembler } from "./frames";
 import { FileTransfer, fmtBytes, initialFilesState, type FilesState } from "./files";
 import { TermSession, initialTermState, type TermState } from "./term";
 import { AudioSession, initialAudioState, type AudioState } from "./audio";
+import { Recorder, initialRecState, type RecState } from "./recorder";
 
 type Stats = {
   version: string;
@@ -44,12 +45,14 @@ export function App() {
   const [files, setFiles] = useState<FilesState>(initialFilesState());
   const [term, setTerm] = useState<TermState>(initialTermState());
   const [audio, setAudio] = useState<AudioState>(initialAudioState());
+  const [rec, setRec] = useState<RecState>(initialRecState());
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sessionRef = useRef<ActiveSession | null>(null);
   const ftRef = useRef<FileTransfer | null>(null);
   const termRef = useRef<TermSession | null>(null);
   const termHostRef = useRef<HTMLDivElement>(null);
   const audioRef = useRef<AudioSession | null>(null);
+  const recRef = useRef<Recorder | null>(null);
 
   // Server status + device list poll.
   useEffect(() => {
@@ -140,6 +143,12 @@ export function App() {
       };
       audioRef.current = au;
 
+      // Recording (ADR-009 M4d) captures the canvas locally; the host
+      // never learns about it.
+      const rc = new Recorder();
+      rc.onState = (s) => setRec(s);
+      recRef.current = rc;
+
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       sig.offer(device.id, pc.localDescription!.sdp, pinValue);
@@ -159,12 +168,15 @@ export function App() {
     termRef.current = null;
     audioRef.current?.close();
     audioRef.current = null;
+    recRef.current?.stop(); // finalize + download any in-progress clip
+    recRef.current = null;
     setPhase({ kind: "idle" });
     setStreamNote(null);
     setControlOn(false);
     setFiles(initialFilesState());
     setTerm(initialTermState());
     setAudio(initialAudioState());
+    setRec(initialRecState());
   };
 
   // Mount the xterm panel on demand (creates the or-term channel, which
@@ -312,6 +324,22 @@ export function App() {
               >
                 {controlOn ? "Control: ON" : "Control: off"}
               </button>
+              <button
+                class={rec.rec ? "ctl rec" : "ctl"}
+                onClick={() => {
+                  const rc = recRef.current;
+                  const cv = canvasRef.current;
+                  if (!rc || !cv) return;
+                  if (rc.active) {
+                    rc.stop();
+                  } else {
+                    rc.start(cv, audioRef.current?.mediaTrack ?? null);
+                  }
+                }}
+                title="Record the view to a .webm (browser-side only)"
+              >
+                {rec.rec ? "Stop REC" : "REC"}
+              </button>
               <button onClick={stopSession}>Disconnect</button>
             </span>
           </div>
@@ -320,6 +348,7 @@ export function App() {
             {controlOn && (
               <div class="ctlbadge">CONTROL — clicks and keys go to the host</div>
             )}
+            {rec.rec && <div class="recbadge">● REC</div>}
           </div>
           <p class="note">
             {streamNote ?? ""}
@@ -427,10 +456,10 @@ export function App() {
       )}
 
       <footer>
-        M4c — view + input control + files + terminal + audio. Managed hosts accept control with
-        the device password; assisted hosts need -allow-input at the agent. Files live in the
-        agent's Transfers directory; the terminal runs the agent's -term shell; audio mirrors the
-        host's playback (ADR-009).
+        M4d — view + input control + files + terminal + audio + recording. Managed hosts accept
+        control with the device password; assisted hosts need -allow-input at the agent. Files
+        live in the agent's Transfers directory; the terminal runs the agent's -term shell; audio
+        mirrors the host's playback; REC captures the view browser-side (ADR-009).
       </footer>
     </main>
   );

@@ -339,3 +339,18 @@ canvas {
 .aon { margin-left: auto; color: #6fe39a; font-variant-numeric: tabular-nums; }
 .anote { color: #e3a86f; }
 .anote2 { margin: 8px 0 0; color: #67788f; font-size: 12px; }
+
+/* Recording badge (ADR-009 M4d) */
+.recbadge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  padding: 4px 10px;
+  background: rgba(200, 40, 40, 0.85);
+  color: #fff;
+  font-weight: 700;
+  font-size: 12px;
+  border-radius: 6px;
+  letter-spacing: 0.5px;
+}
+.ctl.rec { background: #c82828; border-color: #c82828; color: #fff; }
