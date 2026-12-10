@@ -60,6 +60,11 @@ type Config struct {
 	// M4a): uploads land in the store's directory, downloads come from
 	// it. Control-grade — requires the same consent as input injection.
 	Files *files.Store
+	// TermShell is the command line for the or-terminal channel (ADR-009
+	// M4b), e.g. "powershell.exe -NoProfile". Empty disables the
+	// terminal. Control-grade — requires the same consent as input
+	// injection; the shell dies with the session.
+	TermShell string
 	// Mode is this device's mode: "managed" or "assisted" ("" = assisted).
 	// Input control requires managed mode, or assisted + AllowInput.
 	Mode string
@@ -106,6 +111,7 @@ type activeSession struct {
 	bad       atomic.Int64 // malformed/injected-failed events
 	actions   atomic.Int64 // §5 action envelopes received
 	transfers atomic.Int64 // completed file transfers (up+down, ADR-009)
+	terms     atomic.Int64 // terminal shells started (ADR-009 M4b)
 }
 
 // NewManager builds a Manager with defaults for zero fields.
@@ -269,6 +275,17 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 				return
 			}
 			m.serveFiles(act, dc)
+		case "or-term":
+			if m.cfg.TermShell == "" {
+				m.log.Debug("terminal unsupported on this host", "from", from)
+				return
+			}
+			if !act.inputOK {
+				m.log.Warn("terminal denied (input control disabled)", "from", from)
+				dc.OnOpen(func() { sendTermDenied(dc, "input-consent-required") })
+				return
+			}
+			m.serveTerm(act, dc)
 		default:
 			m.log.Debug("ignoring unknown data channel", "from", from, "label", dc.Label())
 		}
@@ -484,6 +501,7 @@ func (m *Manager) closeLocked(reason string) {
 		"from", act.peerID, "reason", reason,
 		"input_events", act.events.Load(), "input_bad", act.bad.Load(),
 		"actions", act.actions.Load(), "transfers", act.transfers.Load(),
+		"term_sessions", act.terms.Load(),
 		"offers_rate_limited_total", m.rateLimited.Load())
 	go func(pc *webrtc.PeerConnection) {
 		_ = pc.Close()

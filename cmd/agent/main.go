@@ -45,6 +45,7 @@ func run() error {
 		allowInput = flag.Bool("allow-input", false, "enable input control on an ASSISTED host (managed hosts always have it)")
 		filesOn    = flag.Bool("files", true, "serve the file-transfer channel (uploads/downloads in <state>/Transfers, ADR-009)")
 		maxTransMB = flag.Int("max-transfer-mb", 2048, "per-file transfer size cap in MiB")
+		termShell  = flag.String("term", "powershell.exe -NoProfile", "shell command line for the terminal channel, \"\" disables it (ADR-009)")
 		showVer    = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
@@ -127,6 +128,7 @@ func run() error {
 		Log:          log,
 		Injector:     injector,
 		Files:        filesStore,
+		TermShell:    *termShell,
 		Mode:         *mode,
 		AllowInput:   *allowInput,
 	})
@@ -134,7 +136,8 @@ func run() error {
 	log.Info("agent starting",
 		"version", version.String(), "server", *server, "device", id.DeviceID, "name", id.Name,
 		"mode", *mode, "input", map[bool]string{true: "enabled", false: "disabled"}[inputEnabled],
-		"files", map[bool]string{true: filesStore.Dir(), false: "disabled"}[filesStore != nil])
+		"files", map[bool]string{true: filesStore.Dir(), false: "disabled"}[filesStore != nil],
+		"term", map[bool]string{true: "enabled", false: "disabled"}[*termShell != ""])
 	log.Info("device password (needed by the controller to start a view session)",
 		"password", pw, "source", pwSource)
 

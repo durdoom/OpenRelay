@@ -523,6 +523,18 @@ func TestSessionFileTransferDownload(t *testing.T) {
 			continue
 		case r := <-results:
 			if strings.Contains(r, `"file-complete"`) {
+				// Drain the ordered chunks that are already queued:
+				// select picks randomly among ready cases, so the
+				// complete notice can be read before the byte drain.
+				for {
+					select {
+					case chunk := <-binary:
+						got = append(got, chunk...)
+						continue
+					case <-time.After(200 * time.Millisecond):
+					}
+					break
+				}
 				want := sha256.Sum256(payload)
 				if !strings.Contains(r, hex.EncodeToString(want[:])) {
 					t.Fatalf("digest mismatch in %s", r)
