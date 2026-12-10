@@ -3,6 +3,7 @@ import { listDevices, Signal, type Device, type Envelope } from "./signal";
 import { FrameReassembler } from "./frames";
 import { FileTransfer, fmtBytes, initialFilesState, type FilesState } from "./files";
 import { TermSession, initialTermState, type TermState } from "./term";
+import { AudioSession, initialAudioState, type AudioState } from "./audio";
 
 type Stats = {
   version: string;
@@ -42,11 +43,13 @@ export function App() {
   const [controlOn, setControlOn] = useState(false);
   const [files, setFiles] = useState<FilesState>(initialFilesState());
   const [term, setTerm] = useState<TermState>(initialTermState());
+  const [audio, setAudio] = useState<AudioState>(initialAudioState());
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sessionRef = useRef<ActiveSession | null>(null);
   const ftRef = useRef<FileTransfer | null>(null);
   const termRef = useRef<TermSession | null>(null);
   const termHostRef = useRef<HTMLDivElement>(null);
+  const audioRef = useRef<AudioSession | null>(null);
 
   // Server status + device list poll.
   useEffect(() => {
@@ -126,6 +129,17 @@ export function App() {
       };
       termRef.current = ts;
 
+      // Audio (ADR-009 M4c) is explicit and lazy: the or-audio channel
+      // is only created when the operator clicks Start audio (browsers
+      // also require a gesture before any sound).
+      const au = new AudioSession();
+      au.onState = (s) => setAudio(s);
+      au.factory = () => {
+        if (pc.connectionState === "closed") return null;
+        return pc.createDataChannel("or-audio", { ordered: true });
+      };
+      audioRef.current = au;
+
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       sig.offer(device.id, pc.localDescription!.sdp, pinValue);
@@ -143,11 +157,14 @@ export function App() {
     ftRef.current = null;
     termRef.current?.close();
     termRef.current = null;
+    audioRef.current?.close();
+    audioRef.current = null;
     setPhase({ kind: "idle" });
     setStreamNote(null);
     setControlOn(false);
     setFiles(initialFilesState());
     setTerm(initialTermState());
+    setAudio(initialAudioState());
   };
 
   // Mount the xterm panel on demand (creates the or-term channel, which
@@ -351,6 +368,21 @@ export function App() {
               )}
             </ul>
           </div>
+          <div class="audiopanel">
+            <div class="ahead">
+              <span>Audio</span>
+              {audio.note && <span class="anote">{audio.note}</span>}
+              {!audio.on && !audio.note && (
+                <button class="abtn" onClick={() => audioRef.current?.start()}>
+                  Start audio
+                </button>
+              )}
+              {audio.on && <span class="aon">live · {audio.frames} frames</span>}
+            </div>
+            <p class="anote2">
+              hears the host's playback in real time (session-grade consent, ADR-009)
+            </p>
+          </div>
           <div class="termpanel">
             <div class="thead">
               <span>Terminal</span>
@@ -395,9 +427,10 @@ export function App() {
       )}
 
       <footer>
-        M4b — view + input control + file transfer + terminal. Managed hosts accept control with
+        M4c — view + input control + files + terminal + audio. Managed hosts accept control with
         the device password; assisted hosts need -allow-input at the agent. Files live in the
-        agent's Transfers directory; the terminal runs the agent's -term shell (ADR-009).
+        agent's Transfers directory; the terminal runs the agent's -term shell; audio mirrors the
+        host's playback (ADR-009).
       </footer>
     </main>
   );

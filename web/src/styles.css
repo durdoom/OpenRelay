@@ -315,3 +315,27 @@ canvas {
   color: #7a8794;
   font-size: 12px;
 }
+
+/* Audio panel (ADR-009 M4c) */
+.audiopanel {
+  margin-top: 16px;
+  padding: 14px 16px;
+  background: #12161d;
+  border: 1px solid #232a35;
+  border-radius: 10px;
+}
+.ahead { display: flex; align-items: center; gap: 12px; }
+.ahead > span:first-child { font-weight: 600; }
+.abtn {
+  margin-left: auto;
+  padding: 6px 14px;
+  background: #2f7bd9;
+  color: #fff;
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.abtn:hover { background: #3d8ae8; }
+.aon { margin-left: auto; color: #6fe39a; font-variant-numeric: tabular-nums; }
+.anote { color: #e3a86f; }
+.anote2 { margin: 8px 0 0; color: #67788f; font-size: 12px; }
