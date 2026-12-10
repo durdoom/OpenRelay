@@ -23,7 +23,11 @@ type termState struct {
 
 	mu  sync.Mutex
 	tm  *term.Terminal
-	bad atomic.Int64
+	// pending holds stdin bytes that arrived while the shell was still
+	// starting (the controller may type the moment the channel opens);
+	// flushed into the PTY once Start returns. Capped defensively.
+	pending [][]byte
+	bad     atomic.Int64
 }
 
 // termCtl is the one inbound control envelope: {"kind":"resize",...}.
@@ -56,7 +60,15 @@ func (m *Manager) serveTerm(act *activeSession, dc *webrtc.DataChannel) {
 		}
 		st.mu.Lock()
 		st.tm = tm
+		buf := st.pending
+		st.pending = nil
 		st.mu.Unlock()
+		// Replay keystrokes typed while the shell was spawning.
+		for _, b := range buf {
+			if _, err := tm.Write(b); err != nil {
+				break
+			}
+		}
 		act.terms.Add(1)
 		m.log.Warn("TERMINAL SESSION STARTED: controller has a shell on this host",
 			"from", act.peerID, "shell", m.cfg.TermShell)
@@ -136,15 +148,21 @@ func (st *termState) onControl(data []byte) {
 	}
 }
 
-// write feeds one binary frame to the shell's stdin.
+// write feeds one binary frame to the shell's stdin, or holds it while
+// the shell is still starting.
 func (st *termState) write(data []byte) {
 	st.mu.Lock()
 	tm := st.tm
-	st.mu.Unlock()
 	if tm == nil {
-		st.bad.Add(1)
+		if len(st.pending) < 64*1024 {
+			b := make([]byte, len(data))
+			copy(b, data)
+			st.pending = append(st.pending, b)
+		}
+		st.mu.Unlock()
 		return
 	}
+	st.mu.Unlock()
 	if _, err := tm.Write(data); err != nil {
 		st.m.log.Debug("terminal write failed", "from", st.act.peerID, "err", err)
 	}
@@ -156,6 +174,7 @@ func (st *termState) cleanup() {
 	st.mu.Lock()
 	tm := st.tm
 	st.tm = nil
+	st.pending = nil
 	st.mu.Unlock()
 	if tm == nil {
 		return
