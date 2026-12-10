@@ -17,6 +17,7 @@ import (
 	"openrelay/agent/frames"
 	"openrelay/agent/input"
 	"openrelay/agent/passcred"
+	"openrelay/internal/ratelimit"
 	"openrelay/internal/signaling"
 )
 
@@ -61,8 +62,10 @@ type Manager struct {
 	src  capture.Source
 	peer PeerFactory
 
-	mu     sync.Mutex
-	active *activeSession
+	mu          sync.Mutex
+	active      *activeSession
+	offers      *ratelimit.Limiter // per-controller offer budget (ADR-007)
+	rateLimited atomic.Int64
 }
 
 type activeSession struct {
@@ -100,7 +103,13 @@ func NewManager(cfg Config) *Manager {
 	if cfg.Mode == "" {
 		cfg.Mode = signaling.ModeAssisted
 	}
-	return &Manager{cfg: cfg, log: cfg.Log, src: cfg.Source, peer: cfg.Peer}
+	m := &Manager{cfg: cfg, log: cfg.Log, src: cfg.Source, peer: cfg.Peer}
+	// Offer budget (ADR-007): each controller may attempt 6 offers per
+	// minute, burst 6 — hashing every offer costs ~100 ms of argon2id CPU,
+	// so floods must die before verification. Deliberately counts failed
+	// attempts too (guessing is not free).
+	m.offers = ratelimit.New(6, 6, nil)
+	return m
 }
 
 // inputAllowed reports whether input control may be enabled for sessions
@@ -130,6 +139,19 @@ func newPeer() (*webrtc.PeerConnection, error) {
 func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Reply) {
 	m.mu.Lock()
 	m.closeLocked("replaced by newer offer")
+
+	// Offer budget check first: an over-budget controller costs nothing
+	// (no argon2id, no peer connection).
+	if !m.offers.Allow(from) {
+		n := m.rateLimited.Add(1)
+		m.mu.Unlock()
+		m.log.Warn("offer rate-limited", "from", from, "total", n)
+		_ = reply(signaling.TypeCtrl, signaling.CtrlPayload{
+			Event:  signaling.CtrlEventSessionDenied,
+			Reason: "rate-limited",
+		})
+		return
+	}
 
 	if m.cfg.PasswordHash != "" && passcred.Verify(m.cfg.PasswordHash, op.Password) != nil {
 		m.mu.Unlock()
@@ -357,7 +379,8 @@ func (m *Manager) closeLocked(reason string) {
 	}
 	m.log.Info("session closed",
 		"from", act.peerID, "reason", reason,
-		"input_events", act.events.Load(), "input_bad", act.bad.Load())
+		"input_events", act.events.Load(), "input_bad", act.bad.Load(),
+		"offers_rate_limited_total", m.rateLimited.Load())
 	go func(pc *webrtc.PeerConnection) {
 		_ = pc.Close()
 	}(act.pc)

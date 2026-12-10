@@ -45,7 +45,7 @@ func newRecorder(t *testing.T) *recorder {
 		t:       t,
 		answers: make(chan signaling.AnswerPayload, 4),
 		ice:     make(chan signaling.ICESignalPayload, 64),
-		ctrl:    make(chan signaling.CtrlPayload, 4),
+		ctrl:    make(chan signaling.CtrlPayload, 16),
 	}
 }
 
@@ -269,6 +269,52 @@ func TestSessionPasswordExact(t *testing.T) {
 		t.Fatal("the exact password must be accepted")
 	case <-time.After(5 * time.Second):
 		t.Fatal("no reply within 5s")
+	}
+}
+
+// TestSessionOfferBudget proves the per-controller offer budget denies
+// floods before any hashing work beyond the bucket depth (ADR-007).
+func TestSessionOfferBudget(t *testing.T) {
+	rec := newRecorder(t)
+	hash, err := passcred.Hash("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := session.NewManager(session.Config{
+		PasswordHash: hash,
+		Source:       &stubSource{},
+	})
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pc.Close() }()
+	if _, err := pc.CreateDataChannel("or1", nil); err != nil {
+		t.Fatal(err)
+	}
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	offer = *pc.LocalDescription()
+
+	// Budget is 6; the next two must be rate-limited without hashing.
+	var rateLimited int
+	for i := 0; i < 8; i++ {
+		mgr.HandleOffer("flood-ctrl", signaling.OfferPayload{SDP: offer.SDP, Password: "nope"}, rec.reply)
+	}
+	// Drain ctrl events asynchronously recorded by rec: count reasons.
+	close(rec.ctrl)
+	for c := range rec.ctrl {
+		if c.Reason == "rate-limited" {
+			rateLimited++
+		}
+	}
+	if rateLimited != 2 {
+		t.Fatalf("rate-limited replies %d, want 2", rateLimited)
 	}
 }
 
