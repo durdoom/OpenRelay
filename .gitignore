@@ -10,6 +10,12 @@ coverage.out
 # Release tooling output
 /dist/
 
+# Embedded agent binaries for the server /dl endpoints: built by
+# cmd/gen-dist before the server build, never committed (.gitkeep keeps
+# the directory so `go build ./...` works on a fresh checkout).
+/internal/dist/files/*
+!/internal/dist/files/.gitkeep
+
 # Runtime state (backing up <data_dir> is the deployment backup)
 /data/
 /agent-state/

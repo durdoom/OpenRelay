@@ -18,6 +18,7 @@ import (
 	"openrelay/internal/admin"
 	"openrelay/internal/autotls"
 	"openrelay/internal/config"
+	"openrelay/internal/dist"
 	"openrelay/internal/httpapi"
 	"openrelay/internal/logging"
 	"openrelay/internal/metrics"
@@ -136,7 +137,7 @@ func run() error {
 		log.Info("admin plane enabled", "addr", cfg.AdminAddr, "ui", "http://"+cfg.AdminAddr+"/admin/")
 	}
 
-	handler := httpapi.NewRouter(httpapi.Deps{Hub: hub, Metrics: met, Registry: st, WSLimit: wsLimit})
+	handler := httpapi.NewRouter(httpapi.Deps{Hub: hub, Metrics: met, Registry: st, WSLimit: wsLimit, Dist: dist.FS()})
 	root := http.NewServeMux()
 	root.Handle("/admin", adminSrv.Handler())
 	root.Handle("/admin/", adminSrv.Handler())

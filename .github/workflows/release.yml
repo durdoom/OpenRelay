@@ -31,6 +31,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      # Embed the agents into the server so its /dl endpoints hand out
+      # exactly this release's binaries (one-line deploy in the admin UI).
+      - name: Build the embedded agent dist
+        env:
+          OR_DIST_VERSION: ${{ github.ref_name }}
+        run: go run ./cmd/gen-dist
       - uses: goreleaser/goreleaser-action@v6
         with:
           args: release --clean

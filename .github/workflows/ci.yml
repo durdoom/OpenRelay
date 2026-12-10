@@ -61,6 +61,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      # Embed matching agent binaries so the built server serves /dl.
+      - run: go run ./cmd/gen-dist
       - name: Build server and agent
         shell: bash
         env:
@@ -167,6 +169,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      # Embed matching agents so the snapshot server serves /dl.
+      - run: go run ./cmd/gen-dist
       - uses: goreleaser/goreleaser-action@v6
         with:
           args: release --snapshot --clean

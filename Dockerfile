@@ -14,6 +14,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG VERSION=dev
+# Embed matching agent binaries so the containerized server serves /dl.
+RUN CGO_ENABLED=0 go run ./cmd/gen-dist
 RUN CGO_ENABLED=0 go build -trimpath \
       -ldflags "-s -w -X openrelay/internal/version.Version=${VERSION}" \
       -o /out/openrelay-server ./cmd/server && \

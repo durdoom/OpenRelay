@@ -5,10 +5,14 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
 	"path"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -33,6 +37,9 @@ type Deps struct {
 	Registry DeviceRegistry
 	// WSLimit, when non-nil, bounds /ws attempts per remote IP (ADR-007).
 	WSLimit *ratelimit.Limiter
+	// Dist carries the embedded agent artifacts served at /dl/...
+	// (internal/dist); nil or empty means the endpoints respond 404.
+	Dist fs.FS
 }
 
 // NewRouter builds the root http.Handler.
@@ -47,6 +54,8 @@ func NewRouter(d Deps) http.Handler {
 	r.Get("/healthz", handleHealthz)
 	r.Get("/stats", handleStats(d.Metrics))
 	r.Get("/api/devices", handleDevices(d.Registry, d.Hub))
+	r.Get("/dl", handleDistroIndex(d.Dist))
+	r.Get("/dl/{name}", handleDistroFile(d.Dist))
 	r.With(wsRateLimit(d.WSLimit)).Get("/ws", handleWS(d.Hub))
 	r.NotFound(handleWebUI())
 	return r
@@ -136,6 +145,64 @@ func handleWS(hub *signaling.Hub) http.HandlerFunc {
 			return // Upgrade already wrote the HTTP error response
 		}
 		hub.HandleConn(r.Context(), c)
+	}
+}
+
+// distNameRe admits only the exact artifact shapes gen-dist produces,
+// so the URL parameter can never traverse out of the embedded FS.
+var distNameRe = regexp.MustCompile(`^openrelay-agent-(windows|linux|darwin)-(amd64|arm64)(\.exe)?$`)
+
+// handleDistroIndex lists the agents embedded in this server build —
+// the admin deploy dialog and curl users discover the URLs here.
+func handleDistroIndex(root fs.FS) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if root == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no agents embedded in this server build"})
+			return
+		}
+		ents, err := fs.ReadDir(root, ".")
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no agents embedded in this server build"})
+			return
+		}
+		names := make([]string, 0, len(ents))
+		for _, e := range ents {
+			if !e.IsDir() && distNameRe.MatchString(e.Name()) {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Strings(names)
+		writeJSON(w, http.StatusOK, map[string][]string{"agents": names})
+	}
+}
+
+// handleDistroFile streams one embedded agent binary. Unauthenticated by
+// design: the artifacts are the same public binaries goreleaser ships,
+// and enrolling hosts fetch them before they have any identity.
+func handleDistroFile(root fs.FS) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		name := chi.URLParam(r, "name")
+		if root == nil || !distNameRe.MatchString(name) {
+			http.NotFound(w, r)
+			return
+		}
+		f, err := root.Open(name)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{
+				"error": "no embedded agent " + name + " in this build; run go run ./cmd/gen-dist before building the server",
+			})
+			return
+		}
+		defer func() { _ = f.Close() }()
+		info, err := f.Stat()
+		if err != nil || info.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+		_, _ = io.Copy(w, f)
 	}
 }
 
