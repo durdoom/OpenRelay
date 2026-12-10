@@ -3,6 +3,7 @@ package session_test
 import (
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,18 +15,25 @@ import (
 )
 
 // collectTerm streams binary or-term frames into a buffer for the whole
-// duration, then returns everything received. The typed command goes in
-// parallel via dc.Send (PTY stdin).
-func collectTerm(dc *webrtc.DataChannel, dur time.Duration) *strings.Builder {
+// duration, then returns everything received as a string. The typed
+// command goes in parallel via dc.Send (PTY stdin). The mutex guards
+// the builder: pion fires OnMessage on its own goroutine, so both the
+// writes and the final read are serialized.
+func collectTerm(dc *webrtc.DataChannel, dur time.Duration) string {
+	var mu sync.Mutex
 	var sb strings.Builder
 	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 		if msg.IsString {
 			return
 		}
+		mu.Lock()
 		sb.Write(msg.Data)
+		mu.Unlock()
 	})
 	time.Sleep(dur)
-	return &sb
+	mu.Lock()
+	defer mu.Unlock()
+	return sb.String()
 }
 
 // TestSessionTerminalRoundtrip proves the or-term channel end to end:
@@ -43,7 +51,7 @@ func TestSessionTerminalRoundtrip(t *testing.T) {
 	if err := dc.Send([]byte("echo TERM-OK-42\r\n")); err != nil {
 		t.Fatalf("send command: %v", err)
 	}
-	out := collectTerm(dc, 3*time.Second).String()
+	out := collectTerm(dc, 3*time.Second)
 	if !strings.Contains(out, "TERM-OK-42") {
 		t.Fatalf("no shell output with marker; got %.400q", out)
 	}
@@ -56,7 +64,7 @@ func TestSessionTerminalRoundtrip(t *testing.T) {
 	if err := dc.Send([]byte("echo MORE-OK\r\n")); err != nil {
 		t.Fatalf("post-resize write: %v", err)
 	}
-	out = collectTerm(dc, 3*time.Second).String()
+	out = collectTerm(dc, 3*time.Second)
 	if !strings.Contains(out, "MORE-OK") {
 		t.Fatalf("no output after resize; got %.400q", out)
 	}

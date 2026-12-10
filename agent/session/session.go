@@ -108,6 +108,7 @@ type activeSession struct {
 	peerID    string
 	pc        *webrtc.PeerConnection
 	dc        *webrtc.DataChannel // set on controller-created or1; action replies
+	cancelMu  sync.Mutex          // guards cancel: written by stream (OnOpen), read by closeLocked
 	cancel    context.CancelFunc  // stops the capture loop
 	done      chan struct{}       // closed when the capture loop exited
 	remoteOK  bool
@@ -344,7 +345,18 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 // Frames are dropped whole when the DataChannel is congested (ADR-003).
 func (m *Manager) stream(act *activeSession, dc *webrtc.DataChannel) {
 	ctx, cancel := context.WithCancel(context.Background())
+	// act.cancel is written here (the view channel's OnOpen) and read in
+	// closeLocked (session teardown) — these race, so both sides take
+	// act.cancelMu. If teardown already ran (cancel published?), stop
+	// the capture right away.
+	act.cancelMu.Lock()
+	if act.cancel != nil { // torn down while we were starting
+		act.cancelMu.Unlock()
+		cancel()
+		return
+	}
 	act.cancel = cancel
+	act.cancelMu.Unlock()
 	enc := capture.NewEncoder(m.cfg.Quality)
 	var seq uint32
 	var dropped uint64
@@ -504,8 +516,18 @@ func (m *Manager) closeLocked(reason string) {
 		return
 	}
 	m.active = nil
-	if act.cancel != nil {
-		act.cancel()
+	// Take the cancel lock: stream() may still be starting up on the
+	// view channel's OnOpen goroutine. Publishing a cancel when stream
+	// has not run yet makes stream() stop itself immediately.
+	act.cancelMu.Lock()
+	cancel := act.cancel
+	published := cancel != nil
+	if !published {
+		act.cancel = func() {} // stream will see this and self-stop
+	}
+	act.cancelMu.Unlock()
+	if published {
+		cancel()
 	}
 	if act.done != nil {
 		<-act.done
