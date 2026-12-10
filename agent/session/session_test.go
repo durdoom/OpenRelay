@@ -13,6 +13,7 @@ import (
 
 	"openrelay/agent/frames"
 	"openrelay/agent/input"
+	"openrelay/agent/passcred"
 	"openrelay/agent/session"
 	"openrelay/internal/signaling"
 )
@@ -63,14 +64,18 @@ func (r *recorder) reply(typ string, payload any) error {
 }
 
 // TestSessionLoopback runs the full media path in-process: controller offer
-// → agent PIN check → answer → ICE exchange → DataChannel → JPEG frames.
+// → agent password check → answer → ICE exchange → DataChannel → JPEG frames.
 func TestSessionLoopback(t *testing.T) {
 	rec := newRecorder(t)
+	hash, err := passcred.Hash("loop-pw")
+	if err != nil {
+		t.Fatal(err)
+	}
 	mgr := session.NewManager(session.Config{
-		PIN:     "1234",
-		FPS:     30,
-		Quality: 60,
-		Source:  &stubSource{},
+		PasswordHash: hash,
+		FPS:          30,
+		Quality:      60,
+		Source:       &stubSource{},
 	})
 
 	offerPC, err := webrtc.NewPeerConnection(webrtc.Configuration{})
@@ -108,7 +113,7 @@ func TestSessionLoopback(t *testing.T) {
 	}
 	offer = *offerPC.LocalDescription()
 
-	go mgr.HandleOffer("ctrl-1", signaling.OfferPayload{SDP: offer.SDP, PIN: "1234"}, rec.reply)
+	go mgr.HandleOffer("ctrl-1", signaling.OfferPayload{SDP: offer.SDP, Password: "loop-pw"}, rec.reply)
 
 	// The answer must arrive.
 	var answer signaling.AnswerPayload
@@ -173,11 +178,15 @@ func TestSessionLoopback(t *testing.T) {
 	mgr.Drop("ctrl-1")
 }
 
-func TestSessionBadPIN(t *testing.T) {
+func TestSessionBadPassword(t *testing.T) {
 	rec := newRecorder(t)
+	badHash, err := passcred.Hash("right-password")
+	if err != nil {
+		t.Fatal(err)
+	}
 	mgr := session.NewManager(session.Config{
-		PIN:    "9999",
-		Source: &stubSource{},
+		PasswordHash: badHash,
+		Source:       &stubSource{},
 	})
 
 	offerPC, err := webrtc.NewPeerConnection(webrtc.Configuration{})
@@ -197,13 +206,13 @@ func TestSessionBadPIN(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		mgr.HandleOffer("ctrl-2", signaling.OfferPayload{SDP: offer.SDP, PIN: "1111"}, rec.reply)
+		mgr.HandleOffer("ctrl-2", signaling.OfferPayload{SDP: offer.SDP, Password: "wrong-pw"}, rec.reply)
 	}()
 
 	select {
 	case c := <-rec.ctrl:
-		if c.Event != signaling.CtrlEventSessionDenied || c.Reason != "bad-pin" {
-			t.Fatalf("ctrl event %+v, want session-denied/bad-pin", c)
+		if c.Event != signaling.CtrlEventSessionDenied || c.Reason != "bad-password" {
+			t.Fatalf("ctrl event %+v, want session-denied/bad-password", c)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("no denial within 5s")
@@ -222,12 +231,17 @@ func TestSessionBadPIN(t *testing.T) {
 	}
 }
 
-// TestSessionPinSpaces proves the PIN is whitespace-normalized on check.
-func TestSessionPinSpaces(t *testing.T) {
+// TestSessionPasswordExact proves passwords match exactly: argon2id
+// verification normalizes nothing (ADR-005).
+func TestSessionPasswordExact(t *testing.T) {
 	rec := newRecorder(t)
+	hash, err := passcred.Hash("s3cret pw")
+	if err != nil {
+		t.Fatal(err)
+	}
 	mgr := session.NewManager(session.Config{
-		PIN:    "12 34",
-		Source: &stubSource{},
+		PasswordHash: hash,
+		Source:       &stubSource{},
 	})
 	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
@@ -245,14 +259,14 @@ func TestSessionPinSpaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	offer = *pc.LocalDescription()
-	go mgr.HandleOffer("ctrl-3", signaling.OfferPayload{SDP: offer.SDP, PIN: "1 2 34"}, rec.reply)
+	go mgr.HandleOffer("ctrl-3", signaling.OfferPayload{SDP: offer.SDP, Password: "s3cret pw"}, rec.reply)
 	select {
 	case a := <-rec.answers:
 		if a.SDP == "" {
 			t.Fatal("empty answer sdp")
 		}
 	case <-rec.ctrl:
-		t.Fatal("PIN with matching digits after whitespace trim must be accepted")
+		t.Fatal("the exact password must be accepted")
 	case <-time.After(5 * time.Second):
 		t.Fatal("no reply within 5s")
 	}
@@ -264,7 +278,11 @@ func TestSessionPinSpaces(t *testing.T) {
 func inputLoopback(t *testing.T, cfg session.Config) (*webrtc.DataChannel, *recorder) {
 	t.Helper()
 	rec := newRecorder(t)
-	cfg.PIN = "1234"
+	hash, err := passcred.Hash("pw-1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.PasswordHash = hash
 	cfg.Source = &stubSource{}
 	cfg.FPS = 30
 	mgr := session.NewManager(cfg)
@@ -291,7 +309,7 @@ func inputLoopback(t *testing.T, cfg session.Config) (*webrtc.DataChannel, *reco
 	}
 	offer = *pc.LocalDescription()
 
-	go mgr.HandleOffer("ctrl-in", signaling.OfferPayload{SDP: offer.SDP, PIN: "1234"}, rec.reply)
+	go mgr.HandleOffer("ctrl-in", signaling.OfferPayload{SDP: offer.SDP, Password: "pw-1234"}, rec.reply)
 	select {
 	case a := <-rec.answers:
 		if err := pc.SetRemoteDescription(webrtc.SessionDescription{

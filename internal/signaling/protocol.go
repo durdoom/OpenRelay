@@ -3,6 +3,10 @@
 package signaling
 
 import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +28,7 @@ var HelloTimeout = 10 * time.Second
 const (
 	TypeHello   = "hello"
 	TypeWelcome = "welcome"
+	TypeAuth    = "auth"
 	TypeOffer   = "offer"
 	TypeAnswer  = "answer"
 	TypeICE     = "ice"
@@ -46,6 +51,7 @@ const (
 	CodeNotRegistered      = "not-registered"
 	CodePeerOffline        = "peer-offline"
 	CodeDeviceConflict     = "device-conflict"
+	CodeBadAuth            = "bad-auth"
 )
 
 // Envelope is the outer frame of every message.
@@ -66,8 +72,11 @@ type HelloPayload struct {
 	Platform string `json:"platform,omitempty"`
 	// Mode is the host's device mode (ADR-004): "managed" or "assisted".
 	// Empty means assisted (the conservative default).
-	Mode  string `json:"mode,omitempty"`
-	Proto int    `json:"proto"`
+	Mode string `json:"mode,omitempty"`
+	// PubKey is the host's Ed25519 public key, base64 (raw 32 bytes).
+	// Required for hosts (ADR-005); controllers must not send it.
+	PubKey string `json:"pubkey,omitempty"`
+	Proto  int    `json:"proto"`
 }
 
 // Device modes for hosts (ADR-004). Assisted hosts may have a person at
@@ -82,12 +91,31 @@ func ValidMode(s string) bool {
 	return s == "" || s == ModeManaged || s == ModeAssisted
 }
 
-// WelcomePayload is the server's reply to hello.
+// WelcomePayload is the server's reply to hello. Known hosts get a
+// challenge to sign (ADR-005); first-use hosts (TOFU) get none.
 type WelcomePayload struct {
-	DeviceID string      `json:"device_id"`
-	Proto    int         `json:"proto"`
-	Server   string      `json:"server"`
-	ICE      []ICEServer `json:"ice"`
+	DeviceID  string      `json:"device_id"`
+	Proto     int         `json:"proto"`
+	Server    string      `json:"server"`
+	ICE       []ICEServer `json:"ice"`
+	Challenge string      `json:"challenge,omitempty"` // hex, sign me
+}
+
+// authPrefix domain-separates device-authentication signatures so they can
+// never be replayed into another protocol.
+const authPrefix = "openrelay/auth\x00"
+
+// AuthMessage builds the exact byte string hosts sign for a challenge.
+func AuthMessage(deviceID, nonceHex string) []byte {
+	return []byte(authPrefix + deviceID + ":" + nonceHex)
+}
+
+// AuthPayload is the host's reply to a welcome carrying a challenge
+// (ADR-005): the challenge echoed back plus the Ed25519 signature over
+// AuthMessage(deviceID, nonce).
+type AuthPayload struct {
+	Nonce string `json:"nonce"`
+	Sig   string `json:"sig"`
 }
 
 // ICEServer describes one STUN/TURN server. TURN entries carry ephemeral
@@ -105,11 +133,12 @@ type ErrorPayload struct {
 }
 
 // OfferPayload is sent by a controller to a host to start a media session
-// (ADR-003). The PIN is the interim M1 pairing secret verified by the host;
-// M3 replaces it with per-device argon2id passwords.
+// (ADR-003). The password is verified host-side against the stored
+// argon2id hash and never persists anywhere but the host's memory
+// (ADR-005); M1/M2 called this field "pin".
 type OfferPayload struct {
-	SDP string `json:"sdp"`
-	PIN string `json:"pin,omitempty"`
+	SDP      string `json:"sdp"`
+	Password string `json:"password,omitempty"`
 }
 
 // AnswerPayload is the host's reply to a valid offer.
@@ -139,7 +168,9 @@ var deviceIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // ErrBadEnvelope marks a structurally invalid envelope or missing payload.
 var ErrBadEnvelope = errors.New("invalid envelope")
 
-// ValidateHello checks role, device id, and protocol version.
+// ValidateHello checks role, device id, protocol version, and the host
+// public key binding (ADR-005): the device id must be derived from the
+// presented key, so a hello can never claim an id it cannot prove.
 func ValidateHello(h *HelloPayload) error {
 	if h.Role != RoleHost && h.Role != RoleController {
 		return fmt.Errorf("role %q must be %q or %q", h.Role, RoleHost, RoleController)
@@ -152,6 +183,24 @@ func ValidateHello(h *HelloPayload) error {
 	}
 	if !ValidMode(h.Mode) {
 		return fmt.Errorf("mode %q must be %q or %q", h.Mode, ModeManaged, ModeAssisted)
+	}
+	switch h.Role {
+	case RoleHost:
+		pub, err := base64.StdEncoding.DecodeString(h.PubKey)
+		if err != nil {
+			return fmt.Errorf("bad host pubkey: %w", err)
+		}
+		if len(pub) != ed25519.PublicKeySize {
+			return fmt.Errorf("host pubkey must be %d bytes, got %d", ed25519.PublicKeySize, len(pub))
+		}
+		sum := sha256.Sum256(pub)
+		if got := hex.EncodeToString(sum[:16]); got != h.DeviceID {
+			return errors.New("device_id does not match pubkey (sha256(pub)[:16])")
+		}
+	case RoleController:
+		if h.PubKey != "" {
+			return errors.New("controllers must not send pubkey")
+		}
 	}
 	return nil
 }

@@ -108,6 +108,26 @@ func (id *Identity) PublicKey() (ed25519.PublicKey, error) {
 	return ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey), nil
 }
 
+// PublicKeyBase64 returns the raw 32-byte public key, base64 encoded (the
+// hello wire format, ADR-005).
+func (id *Identity) PublicKeyBase64() (string, error) {
+	pub, err := id.PublicKey()
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(pub), nil
+}
+
+// Sign returns the Ed25519 signature over data using the device key.
+func (id *Identity) Sign(data []byte) ([]byte, error) {
+	seed, err := id.Seed()
+	if err != nil {
+		return nil, err
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	return ed25519.Sign(priv, data), nil
+}
+
 // Validate checks structural integrity: the stored device id must match the
 // stored key.
 func (id *Identity) Validate() error {

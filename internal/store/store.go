@@ -141,6 +141,40 @@ func (s *Store) UpsertHost(ctx context.Context, id, name, platform, mode string)
 	return s.UpsertDevice(ctx, Device{ID: id, Name: name, Platform: platform, Mode: mode})
 }
 
+// DevicePubKey returns the stored public key for a device: (nil, nil) when
+// the device is unknown or has no key registered yet (both are the TOFU
+// first-use path, ADR-005); a real error only on storage failures.
+func (s *Store) DevicePubKey(ctx context.Context, id string) ([]byte, error) {
+	var pk []byte
+	err := s.db.QueryRowContext(ctx,
+		`SELECT public_key FROM devices WHERE id = ?`, id).Scan(&pk)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("device pubkey %s: %w", id, err)
+	}
+	return pk, nil
+}
+
+// SetDevicePubKey records the public key, creating the device row if needed
+// (TOFU first use, ADR-005). The rest of the row is filled by the next
+// UpsertHost.
+func (s *Store) SetDevicePubKey(ctx context.Context, id string, pub []byte) error {
+	if len(pub) == 0 {
+		return errors.New("empty public key")
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO devices (id, public_key, first_seen_at, last_seen_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET public_key = excluded.public_key`,
+		id, pub, nowFunc().Unix(), nowFunc().Unix())
+	if err != nil {
+		return fmt.Errorf("set device pubkey %s: %w", id, err)
+	}
+	return nil
+}
+
 func scanDevice(row interface{ Scan(...any) error }) (Device, error) {
 	var d Device
 	var mode string

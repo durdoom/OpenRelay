@@ -2,11 +2,14 @@ package signaling
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
 	"os"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,11 +18,77 @@ import (
 	"openrelay/internal/version"
 )
 
+// Fixed test identities: device ids are derived from the keys (the binding
+// ValidateHello enforces), so the ids are stable across runs.
 var (
-	testHostID = strings.Repeat("a", 32)
-	testCtrlID = strings.Repeat("b", 32)
-	testPeerID = strings.Repeat("c", 32)
+	hostKey, ctrlKey, peerKey          ed25519.PrivateKey
+	testHostID, testCtrlID, testPeerID string
 )
+
+func init() {
+	hostKey, testHostID = mustIdentity(0xa1)
+	ctrlKey, testCtrlID = mustIdentity(0xb2)
+	peerKey, testPeerID = mustIdentity(0xc3)
+}
+
+func mustIdentity(seed byte) (ed25519.PrivateKey, string) {
+	priv := ed25519.NewKeyFromSeed([]byte{
+		seed, seed, seed, seed, seed, seed, seed, seed,
+		seed, seed, seed, seed, seed, seed, seed, seed,
+		seed, seed, seed, seed, seed, seed, seed, seed,
+		seed, seed, seed, seed, seed, seed, seed, seed,
+	})
+	sum := sha256.Sum256(priv.Public().(ed25519.PublicKey))
+	return priv, hex.EncodeToString(sum[:16])
+}
+
+func pubB64(k ed25519.PrivateKey) string {
+	return base64.StdEncoding.EncodeToString(k.Public().(ed25519.PublicKey))
+}
+
+// fakeRegistry is a store-backed HostRegistry for hub tests.
+type fakeRegistry struct {
+	mu      sync.Mutex
+	keys    map[string][]byte
+	upserts []string
+}
+
+func newFakeRegistry() *fakeRegistry {
+	return &fakeRegistry{keys: map[string][]byte{}}
+}
+
+func (f *fakeRegistry) UpsertHost(_ context.Context, id, _, _, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.upserts = append(f.upserts, id)
+	return nil
+}
+
+func (f *fakeRegistry) DevicePubKey(_ context.Context, id string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.keys[id], nil
+}
+
+func (f *fakeRegistry) SetDevicePubKey(_ context.Context, id string, pub []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := make([]byte, len(pub))
+	copy(cp, pub)
+	f.keys[id] = cp
+	return nil
+}
+
+func (f *fakeRegistry) hasUpsert(id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, u := range f.upserts {
+		if u == id {
+			return true
+		}
+	}
+	return false
+}
 
 // fakeConn is a scriptable Conn for hub tests: pre-scripted reads via queue,
 // later reads via feed, all writes land in out.
@@ -95,15 +164,37 @@ func newTestHub(t *testing.T) (*Hub, *metrics.Metrics) {
 }
 
 func helloEnv(role, id string) *Envelope {
+	hp := HelloPayload{
+		Role:     role,
+		DeviceID: id,
+		Name:     "n-" + id[:4],
+		Platform: "test",
+		Proto:    ProtoVersion,
+	}
+	if role == RoleHost {
+		switch id {
+		case testPeerID:
+			hp.PubKey = pubB64(peerKey)
+		default:
+			hp.PubKey = pubB64(hostKey)
+		}
+	}
+	return &Envelope{
+		V:       ProtoVersion,
+		Type:    TypeHello,
+		Payload: MustPayload(hp),
+	}
+}
+
+// authEnv signs a challenge the way the agent client does.
+func authEnv(deviceID, challenge string, key ed25519.PrivateKey) *Envelope {
+	sig := ed25519.Sign(key, AuthMessage(deviceID, challenge))
 	return &Envelope{
 		V:    ProtoVersion,
-		Type: TypeHello,
-		Payload: MustPayload(HelloPayload{
-			Role:     role,
-			DeviceID: id,
-			Name:     "n-" + id[:4],
-			Platform: "test",
-			Proto:    ProtoVersion,
+		Type: TypeAuth,
+		Payload: MustPayload(AuthPayload{
+			Nonce: challenge,
+			Sig:   base64.StdEncoding.EncodeToString(sig),
 		}),
 	}
 }
@@ -332,4 +423,135 @@ func TestHubDeviceConflictReplacesSession(t *testing.T) {
 	})
 
 	_ = b.Close()
+}
+
+// runHostHandshake drives one host hello against a hub with the given
+// registry and returns the connection and the decoded welcome payload.
+func runHostHandshake(t *testing.T, reg *fakeRegistry, key ed25519.PrivateKey, id string) (*fakeConn, *WelcomePayload) {
+	t.Helper()
+	hub, _ := newTestHub(t)
+	hub.store = reg
+	fc := newFakeConn()
+	fc.queue = []*Envelope{helloEnv(RoleHost, id)}
+	go hub.HandleConn(context.Background(), fc)
+	w := recvEnvelope(t, fc)
+	if w.Type != TypeWelcome {
+		t.Fatalf("expected welcome, got %q", w.Type)
+	}
+	var wp WelcomePayload
+	if err := DecodePayload(w, &wp); err != nil {
+		t.Fatal(err)
+	}
+	return fc, &wp
+}
+
+func TestHubTOFURegistersDeviceKey(t *testing.T) {
+	reg := newFakeRegistry()
+	fc, wp := runHostHandshake(t, reg, hostKey, testHostID)
+	if wp.Challenge != "" {
+		t.Fatal("first use must not be challenged (TOFU)")
+	}
+	if got := reg.keys[testHostID]; len(got) != ed25519.PublicKeySize {
+		t.Fatalf("pubkey not registered: %d bytes", len(got))
+	}
+	waitFor(t, func() bool { return reg.hasUpsert(testHostID) })
+	_ = fc.Close()
+}
+
+func TestHubChallengeAuthAccepted(t *testing.T) {
+	reg := newFakeRegistry()
+	if err := reg.SetDevicePubKey(context.Background(), testHostID, hostKey.Public().(ed25519.PublicKey)); err != nil {
+		t.Fatal(err)
+	}
+	fc, wp := runHostHandshake(t, reg, hostKey, testHostID)
+	if wp.Challenge == "" {
+		t.Fatal("known key must be challenged")
+	}
+	if len(wp.Challenge) != 64 {
+		t.Fatalf("challenge %q must be 32-byte hex", wp.Challenge)
+	}
+	// The hub now waits for the auth envelope.
+	fc.feed <- authEnv(testHostID, wp.Challenge, hostKey)
+	waitFor(t, func() bool { return reg.hasUpsert(testHostID) })
+	select {
+	case e := <-fc.out:
+		t.Fatalf("unexpected envelope after valid auth: %+v", e)
+	default:
+	}
+	_ = fc.Close()
+}
+
+func TestHubBadSignatureRejected(t *testing.T) {
+	reg := newFakeRegistry()
+	_ = reg.SetDevicePubKey(context.Background(), testHostID, hostKey.Public().(ed25519.PublicKey))
+	fc, wp := runHostHandshake(t, reg, hostKey, testHostID)
+	// Sign with the WRONG key (peer's).
+	fc.feed <- authEnv(testHostID, wp.Challenge, peerKey)
+	e := recvEnvelope(t, fc)
+	if e.Type != TypeError {
+		t.Fatalf("expected error, got %q", e.Type)
+	}
+	var ep ErrorPayload
+	if err := DecodePayload(e, &ep); err != nil || ep.Code != CodeBadAuth {
+		t.Fatalf("expected bad-auth, got %+v", ep)
+	}
+	waitFor(t, func() bool {
+		select {
+		case <-fc.closed:
+			return true
+		default:
+			return false
+		}
+	})
+	if reg.hasUpsert(testHostID) {
+		t.Fatal("rejected session must not be registered")
+	}
+}
+
+func TestHubKeyMismatchRejected(t *testing.T) {
+	reg := newFakeRegistry()
+	// The id is registered under the peer's key; the host presents its own.
+	_ = reg.SetDevicePubKey(context.Background(), testHostID, peerKey.Public().(ed25519.PublicKey))
+	hub, _ := newTestHub(t)
+	hub.store = reg
+	fc := newFakeConn()
+	fc.queue = []*Envelope{helloEnv(RoleHost, testHostID)}
+	go hub.HandleConn(context.Background(), fc)
+	e := recvEnvelope(t, fc)
+	if e.Type != TypeError {
+		t.Fatalf("expected error, got %q", e.Type)
+	}
+	var ep ErrorPayload
+	if err := DecodePayload(e, &ep); err != nil || ep.Code != CodeBadAuth {
+		t.Fatalf("expected bad-auth on key mismatch, got %+v", ep)
+	}
+	waitFor(t, func() bool {
+		select {
+		case <-fc.closed:
+			return true
+		default:
+			return false
+		}
+	})
+}
+
+func TestHubControllerWithPubkeyRejected(t *testing.T) {
+	hub, _ := newTestHub(t)
+	fc := newFakeConn()
+	env := helloEnv(RoleController, testCtrlID)
+	var hp HelloPayload
+	if err := DecodePayload(env, &hp); err != nil {
+		t.Fatal(err)
+	}
+	hp.PubKey = pubB64(hostKey)
+	fc.queue = []*Envelope{{V: ProtoVersion, Type: TypeHello, Payload: MustPayload(hp)}}
+	go hub.HandleConn(context.Background(), fc)
+	e := recvEnvelope(t, fc)
+	if e.Type != TypeError {
+		t.Fatalf("expected error, got %q", e.Type)
+	}
+	var ep ErrorPayload
+	if err := DecodePayload(e, &ep); err != nil || ep.Code != CodeBadPayload {
+		t.Fatalf("expected bad-payload, got %+v", ep)
+	}
 }

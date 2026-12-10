@@ -1,14 +1,13 @@
 // Command agent is the OpenRelay host agent. M0 scope: persistent identity
-// and the signaling session; M1 adds view-only screen streaming over WebRTC
-// DataChannel guarded by a pairing PIN (ADR-003).
+// and the signaling session; M1 adds view-only screen streaming; M3
+// hardens access with argon2id device passwords and key-authenticated
+// registration (ADR-005).
 package main
 
 import (
 	"context"
-	"crypto/rand"
 	"flag"
 	"fmt"
-	"math/big"
 	"os"
 	"os/signal"
 	"runtime"
@@ -16,6 +15,7 @@ import (
 	"openrelay/agent/client"
 	"openrelay/agent/identity"
 	"openrelay/agent/input"
+	"openrelay/agent/passcred"
 	"openrelay/agent/session"
 	"openrelay/internal/logging"
 	"openrelay/internal/signaling"
@@ -35,7 +35,8 @@ func run() error {
 		stateDir   = flag.String("state", "", "agent state directory (default ./agent-state; env OR_AGENT_STATE)")
 		name       = flag.String("name", "", "device name (default hostname; env OR_AGENT_NAME)")
 		logLevel   = flag.String("log-level", "info", "debug|info|warn|error")
-		pin        = flag.String("pin", "", "pairing PIN for view sessions (default: generated, printed once)")
+		password   = flag.String("password", "", "device password for view sessions (default: generated once, stored in <state>/password.json)")
+		pin        = flag.String("pin", "", "deprecated alias for -password")
 		fps        = flag.Int("fps", 15, "screen capture frame rate")
 		quality    = flag.Int("jpeg-quality", 70, "JPEG quality 1..100")
 		mode       = flag.String("mode", signaling.ModeAssisted, "device mode: managed or assisted (ADR-004)")
@@ -76,9 +77,29 @@ func run() error {
 		return err
 	}
 
-	pairingPIN := *pin
-	if pairingPIN == "" {
-		pairingPIN = generatedPIN()
+	// Device password (ADR-005): explicit flag wins (and is persisted so
+	// restarts keep it), otherwise load-or-generate from password.json.
+	var pw, pwHash, pwSource string
+	switch {
+	case *password != "" && *pin != "":
+		return fmt.Errorf("-password and -pin are mutually exclusive")
+	case *password != "":
+		pw, pwSource = *password, "-password flag"
+	case *pin != "":
+		log.Warn("-pin is deprecated, use -password (same semantics)")
+		pw, pwSource = *pin, "-pin flag (deprecated)"
+	default:
+		var generated bool
+		pw, pwHash, generated, err = passcred.LoadOrCreate(*stateDir)
+		if err != nil {
+			return err
+		}
+		pwSource = map[bool]string{true: "generated (stored in password.json)", false: "stored (password.json)"}[generated]
+	}
+	if pwHash == "" {
+		if pwHash, err = passcred.Store(*stateDir, pw); err != nil {
+			return err
+		}
 	}
 	if *mode != signaling.ModeManaged && *mode != signaling.ModeAssisted {
 		return fmt.Errorf("-mode must be %q or %q", signaling.ModeManaged, signaling.ModeAssisted)
@@ -89,20 +110,20 @@ func run() error {
 	}
 	inputEnabled := injector != nil && (*mode == signaling.ModeManaged || *allowInput)
 	mgr := session.NewManager(session.Config{
-		PIN:        pairingPIN,
-		FPS:        *fps,
-		Quality:    *quality,
-		Log:        log,
-		Injector:   injector,
-		Mode:       *mode,
-		AllowInput: *allowInput,
+		PasswordHash: pwHash,
+		FPS:          *fps,
+		Quality:      *quality,
+		Log:          log,
+		Injector:     injector,
+		Mode:         *mode,
+		AllowInput:   *allowInput,
 	})
 
 	log.Info("agent starting",
 		"version", version.String(), "server", *server, "device", id.DeviceID, "name", id.Name,
 		"mode", *mode, "input", map[bool]string{true: "enabled", false: "disabled"}[inputEnabled])
-	log.Info("pairing PIN (needed by the controller to start a view session)",
-		"pin", pairingPIN, "source", map[bool]string{true: "-pin flag", false: "generated"}[*pin != ""])
+	log.Info("device password (needed by the controller to start a view session)",
+		"password", pw, "source", pwSource)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -114,14 +135,4 @@ func run() error {
 		Log:       log,
 		Manager:   mgr,
 	}).Run(ctx)
-}
-
-// generatedPIN returns a random 6-digit PIN. The agent only calls this when
-// the operator did not pin one via -pin.
-func generatedPIN() string {
-	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
-	if err != nil {
-		return "000000"
-	}
-	return fmt.Sprintf("%06d", n.Int64())
 }

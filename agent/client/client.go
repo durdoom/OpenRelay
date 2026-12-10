@@ -4,6 +4,7 @@ package client
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"math/rand"
@@ -137,6 +138,10 @@ func (c *Client) session(ctx context.Context) error {
 	}
 	defer func() { _ = conn.Close() }()
 
+	pubKey, err := c.opts.Identity.PublicKeyBase64()
+	if err != nil {
+		return fmt.Errorf("pubkey: %w", err)
+	}
 	hello := &signaling.Envelope{
 		V:    signaling.ProtoVersion,
 		Type: signaling.TypeHello,
@@ -146,6 +151,7 @@ func (c *Client) session(ctx context.Context) error {
 			Name:     c.opts.Identity.Name,
 			Platform: c.opts.Platform,
 			Mode:     c.opts.Mode,
+			PubKey:   pubKey,
 			Proto:    signaling.ProtoVersion,
 		}),
 	}
@@ -167,6 +173,26 @@ func (c *Client) session(ctx context.Context) error {
 			var wp signaling.WelcomePayload
 			if err := signaling.DecodePayload(env, &wp); err != nil {
 				return fmt.Errorf("welcome payload: %w", err)
+			}
+			// Device authentication (ADR-005): sign the challenge.
+			if wp.Challenge != "" {
+				msg := signaling.AuthMessage(wp.DeviceID, wp.Challenge)
+				sig, err := c.opts.Identity.Sign(msg)
+				if err != nil {
+					return fmt.Errorf("sign challenge: %w", err)
+				}
+				auth := &signaling.Envelope{
+					V:    signaling.ProtoVersion,
+					Type: signaling.TypeAuth,
+					Payload: signaling.MustPayload(signaling.AuthPayload{
+						Nonce: wp.Challenge,
+						Sig:   base64.StdEncoding.EncodeToString(sig),
+					}),
+				}
+				if err := conn.WriteEnvelope(auth); err != nil {
+					return fmt.Errorf("send auth: %w", err)
+				}
+				c.log.Info("device authenticated (challenge signed)")
 			}
 			c.log.Info("registered with server", "server", wp.Server, "device", wp.DeviceID)
 		case signaling.TypeError:

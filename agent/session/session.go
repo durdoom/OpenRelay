@@ -1,6 +1,6 @@
-// Package session implements the agent side of an M1 view session
-// (ADR-003): accept a controller offer after a PIN check, run the WebRTC
-// peer connection, and stream chunked JPEG frames over the "or1"
+// Package session implements the agent side of a view session
+// (ADR-003): accept a controller offer after a password check, run the
+// WebRTC peer connection, and stream chunked JPEG frames over the "or1"
 // DataChannel. One controller at a time; a new offer replaces the active
 // session.
 package session
@@ -16,7 +16,7 @@ import (
 	"openrelay/agent/capture"
 	"openrelay/agent/frames"
 	"openrelay/agent/input"
-	"openrelay/agent/pin"
+	"openrelay/agent/passcred"
 	"openrelay/internal/signaling"
 )
 
@@ -29,9 +29,12 @@ type PeerFactory func() (*webrtc.PeerConnection, error)
 
 // Config tunes a Manager.
 type Config struct {
-	PIN     string
-	FPS     int
-	Quality int
+	// PasswordHash is the argon2id PHC hash of the view-session password
+	// (ADR-005). Empty disables sessions entirely. The M1/M2 PIN flag feeds
+	// the same field.
+	PasswordHash string
+	FPS          int
+	Quality      int
 	// BufferedAmountLimit stops sending new frames once the DataChannel has
 	// this many bytes queued; frames are dropped whole (never queued) past it.
 	BufferedAmountLimit uint64
@@ -121,19 +124,19 @@ func newPeer() (*webrtc.PeerConnection, error) {
 	})
 }
 
-// HandleOffer processes one controller offer: verify the PIN, answer, and
+// HandleOffer processes one controller offer: verify the password, answer, and
 // stream frames once the DataChannel opens. Any previous session is closed
 // first (latest offer wins).
 func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Reply) {
 	m.mu.Lock()
 	m.closeLocked("replaced by newer offer")
 
-	if m.cfg.PIN != "" && !pin.Check(m.cfg.PIN, op.PIN) {
+	if m.cfg.PasswordHash != "" && passcred.Verify(m.cfg.PasswordHash, op.Password) != nil {
 		m.mu.Unlock()
-		m.log.Warn("session denied: bad pairing PIN", "from", from)
+		m.log.Warn("session denied: bad device password", "from", from)
 		_ = reply(signaling.TypeCtrl, signaling.CtrlPayload{
 			Event:  signaling.CtrlEventSessionDenied,
-			Reason: "bad-pin",
+			Reason: "bad-password",
 		})
 		return
 	}

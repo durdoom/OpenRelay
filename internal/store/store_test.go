@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,7 +29,6 @@ func TestDeviceLifecycle(t *testing.T) {
 	if _, err := s.GetDevice(ctx, "gone"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
-
 	id := "11111111111111111111111111111111"
 	if err := s.UpsertDevice(ctx, Device{ID: id, Name: "first", Platform: "windows"}); err != nil {
 		t.Fatalf("upsert: %v", err)
@@ -117,5 +118,49 @@ func TestConcurrentUpserts(t *testing.T) {
 	}
 	if len(list) != 25 {
 		t.Fatalf("want 25 devices, got %d", len(list))
+	}
+}
+
+func TestDevicePubKeyTOFU(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	id := "99999999999999999999999999999999"
+
+	// Unknown device: (nil, nil) — the TOFU path, not an error.
+	pk, err := s.DevicePubKey(ctx, id)
+	if err != nil || pk != nil {
+		t.Fatalf("unknown device: (%v, %v), want (nil, nil)", pk, err)
+	}
+
+	first := []byte(strings.Repeat("a", 32))
+	if err := s.SetDevicePubKey(ctx, id, first); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	pk, err = s.DevicePubKey(ctx, id)
+	if err != nil || !bytes.Equal(pk, first) {
+		t.Fatalf("after set: (%v, %v)", pk, err)
+	}
+
+	// Rotation (operator-approved reset path): overwrite wins.
+	second := []byte(strings.Repeat("b", 32))
+	if err := s.SetDevicePubKey(ctx, id, second); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	pk, _ = s.DevicePubKey(ctx, id)
+	if !bytes.Equal(pk, second) {
+		t.Fatalf("rotation must overwrite, got %x", pk)
+	}
+
+	// A later UpsertHost (hub registration) must preserve the key.
+	if err := s.UpsertHost(ctx, id, "lab", "windows", "managed"); err != nil {
+		t.Fatalf("upsert host: %v", err)
+	}
+	pk, _ = s.DevicePubKey(ctx, id)
+	if !bytes.Equal(pk, second) {
+		t.Fatal("UpsertHost must not clobber the public key")
+	}
+
+	if err := s.SetDevicePubKey(ctx, id, nil); err == nil {
+		t.Fatal("empty key must be rejected")
 	}
 }

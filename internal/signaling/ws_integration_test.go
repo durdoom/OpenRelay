@@ -1,6 +1,11 @@
 package signaling_test
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -77,12 +82,22 @@ func TestWSSignalingEndToEnd(t *testing.T) {
 	ctrl := dial(t)
 	t.Cleanup(func() { _ = ctrl.Close() })
 
-	hostID, ctrlID := testID("a"), testID("b")
+	// Host hello requires a key-bound device id (ADR-005).
+	hostKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
+	hostSum := sha256.Sum256(hostKey.Public().(ed25519.PublicKey))
+	hostID, ctrlID := hex.EncodeToString(hostSum[:16]), testID("b")
 
 	mustWrite(t, host, &signaling.Envelope{
-		V:       signaling.ProtoVersion,
-		Type:    signaling.TypeHello,
-		Payload: mustRaw(t, signaling.HelloPayload{Role: signaling.RoleHost, DeviceID: hostID, Name: "host-test", Platform: "linux", Proto: signaling.ProtoVersion}),
+		V:    signaling.ProtoVersion,
+		Type: signaling.TypeHello,
+		Payload: mustRaw(t, signaling.HelloPayload{
+			Role:     signaling.RoleHost,
+			DeviceID: hostID,
+			Name:     "host-test",
+			Platform: "linux",
+			PubKey:   base64.StdEncoding.EncodeToString(hostKey.Public().(ed25519.PublicKey)),
+			Proto:    signaling.ProtoVersion,
+		}),
 	})
 	w := mustRead(t, host)
 	if w.Type != signaling.TypeWelcome {

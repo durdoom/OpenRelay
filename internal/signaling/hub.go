@@ -1,7 +1,12 @@
 package signaling
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,10 +18,22 @@ import (
 	"openrelay/internal/version"
 )
 
+// AuthTimeout bounds how long the server waits for the auth envelope from a
+// challenged host. A variable so tests can shorten it.
+var AuthTimeout = 10 * time.Second
+
 // DeviceStore persists the device registry; the hub updates it when hosts
 // register. Implementations must tolerate concurrent calls.
 type DeviceStore interface {
 	UpsertHost(ctx context.Context, id, name, platform, mode string) error
+}
+
+// HostRegistry is the device-facing store the hub needs (ADR-005): host
+// rows plus public-key bookkeeping for TOFU device authentication.
+type HostRegistry interface {
+	DeviceStore
+	DevicePubKey(ctx context.Context, id string) ([]byte, error)
+	SetDevicePubKey(ctx context.Context, id string, pub []byte) error
 }
 
 // session is one registered connection.
@@ -35,13 +52,15 @@ type Hub struct {
 	hosts       map[string]*session
 	controllers map[string]*session
 
-	store DeviceStore
+	store HostRegistry
 	met   *metrics.Metrics
 	log   *slog.Logger
 }
 
-// NewHub builds a hub. store and met may be nil (tests).
-func NewHub(store DeviceStore, met *metrics.Metrics, log *slog.Logger) *Hub {
+// NewHub builds a hub. store and met may be nil (tests). A nil store
+// disables device authentication (unit tests only; production always
+// passes the SQLite store).
+func NewHub(store HostRegistry, met *metrics.Metrics, log *slog.Logger) *Hub {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -54,18 +73,15 @@ func NewHub(store DeviceStore, met *metrics.Metrics, log *slog.Logger) *Hub {
 	}
 }
 
-// HandleConn runs the full lifecycle of one connection: hello handshake,
-// registration, relay loop. It always closes conn before returning.
+// HandleConn runs the full lifecycle of one connection: hello handshake
+// (including device-key authentication, ADR-005), registration, relay loop.
+// It always closes conn before returning.
 func (h *Hub) HandleConn(ctx context.Context, conn Conn) {
 	defer func() { _ = conn.Close() }()
 
-	s, welcome, err := h.handshake(conn)
+	s, err := h.handshake(ctx, conn)
 	if err != nil {
 		h.log.Debug("handshake failed", "err", err)
-		return
-	}
-	if err := conn.WriteEnvelope(welcome); err != nil {
-		h.log.Debug("welcome write failed", "device", s.id, "err", err)
 		return
 	}
 	h.register(s)
@@ -86,9 +102,11 @@ func (h *Hub) storeDevice(id, name, platform, mode string) {
 	}
 }
 
-// handshake reads and validates the first envelope and builds the welcome
-// reply. It enforces the hello timeout when the transport supports deadlines.
-func (h *Hub) handshake(conn Conn) (*session, *Envelope, error) {
+// handshake reads hello, authenticates the device (ADR-005: TOFU on first
+// use, Ed25519 challenge/response for known keys), writes the welcome, and
+// — for challenged hosts — verifies the auth reply. On return the client is
+// fully registered on the wire and the server may relay.
+func (h *Hub) handshake(ctx context.Context, conn Conn) (*session, error) {
 	if ds, ok := conn.(deadlineSetter); ok {
 		_ = ds.SetReadDeadline(time.Now().Add(HelloTimeout))
 	}
@@ -97,39 +115,80 @@ func (h *Hub) handshake(conn Conn) (*session, *Envelope, error) {
 		_ = ds.SetReadDeadline(time.Time{})
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("read hello: %w", err)
+		return nil, fmt.Errorf("read hello: %w", err)
 	}
 	if env.Type != TypeHello {
 		h.reject(conn, env, CodeBadPayload, "first message must be hello")
-		return nil, nil, errors.New("first message is not hello")
+		return nil, errors.New("first message is not hello")
 	}
 	if env.V != ProtoVersion {
 		h.reject(conn, env, CodeUnsupportedVersion,
 			fmt.Sprintf("protocol version %d not supported, want %d", env.V, ProtoVersion))
-		return nil, nil, errors.New("unsupported protocol version")
+		return nil, errors.New("unsupported protocol version")
 	}
 	var hp HelloPayload
 	if err := json.Unmarshal(env.Payload, &hp); err != nil {
 		h.reject(conn, env, CodeBadPayload, "malformed hello payload")
-		return nil, nil, fmt.Errorf("decode hello: %w", err)
+		return nil, fmt.Errorf("decode hello: %w", err)
 	}
 	if err := ValidateHello(&hp); err != nil {
 		h.reject(conn, env, CodeBadPayload, err.Error())
-		return nil, nil, err
+		return nil, err
 	}
 	if h.met != nil {
 		h.met.Hello()
 	}
+
+	// Device authentication applies to hosts with a backing registry.
+	challenge := ""
+	if hp.Role == RoleHost && h.store != nil {
+		pub, _ := base64.StdEncoding.DecodeString(hp.PubKey)
+		// (nil, nil) means the device is unknown or has no key yet — the
+		// TOFU registration path; anything else is a real failure.
+		stored, err := h.store.DevicePubKey(ctx, hp.DeviceID)
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("device lookup: %w", err)
+		case len(stored) == 0:
+			// First use: trust this hello's key — the id is derived from
+			// it, so the claim is self-consistent. The operator learns the
+			// device from the audit log at first connect.
+			if err := h.store.SetDevicePubKey(ctx, hp.DeviceID, pub); err != nil {
+				return nil, fmt.Errorf("register pubkey: %w", err)
+			}
+			h.log.Info("device key registered (first use)", "device", hp.DeviceID)
+		case !bytes.Equal(stored, pub):
+			// A different key claims this id: never accept.
+			h.log.Warn("device key mismatch", "device", hp.DeviceID)
+			h.reject(conn, env, CodeBadAuth, "device id is registered with a different key")
+			return nil, errors.New("pubkey mismatch")
+		default:
+			// Known key: prove possession.
+			challenge = challengeHex()
+		}
+	}
+
 	welcome := &Envelope{
 		V:    ProtoVersion,
 		Type: TypeWelcome,
 		Payload: MustPayload(WelcomePayload{
-			DeviceID: hp.DeviceID,
-			Proto:    ProtoVersion,
-			Server:   "openrelay/" + version.String(),
-			ICE:      []ICEServer{},
+			DeviceID:  hp.DeviceID,
+			Proto:     ProtoVersion,
+			Server:    "openrelay/" + version.String(),
+			ICE:       []ICEServer{},
+			Challenge: challenge,
 		}),
 	}
+	if err := conn.WriteEnvelope(welcome); err != nil {
+		return nil, fmt.Errorf("welcome write: %w", err)
+	}
+
+	if challenge != "" {
+		if err := h.verifyAuth(conn, hp.DeviceID, challenge); err != nil {
+			return nil, err
+		}
+	}
+
 	return &session{
 		id:       hp.DeviceID,
 		role:     hp.Role,
@@ -137,7 +196,51 @@ func (h *Hub) handshake(conn Conn) (*session, *Envelope, error) {
 		platform: hp.Platform,
 		mode:     hp.Mode,
 		conn:     conn,
-	}, welcome, nil
+	}, nil
+}
+
+// verifyAuth reads the auth envelope and checks the challenge signature.
+func (h *Hub) verifyAuth(conn Conn, deviceID, challenge string) error {
+	if ds, ok := conn.(deadlineSetter); ok {
+		_ = ds.SetReadDeadline(time.Now().Add(AuthTimeout))
+	}
+	env, err := conn.ReadEnvelope()
+	if ds, ok := conn.(deadlineSetter); ok {
+		_ = ds.SetReadDeadline(time.Time{})
+	}
+	if err != nil {
+		return fmt.Errorf("read auth: %w", err)
+	}
+	if env.Type != TypeAuth {
+		h.reject(conn, env, CodeBadAuth, "expected auth")
+		return errors.New("expected auth envelope")
+	}
+	var ap AuthPayload
+	if err := json.Unmarshal(env.Payload, &ap); err != nil || ap.Nonce != challenge {
+		h.reject(conn, env, CodeBadAuth, "auth nonce mismatch")
+		return errors.New("auth nonce mismatch")
+	}
+	pub, err := h.store.DevicePubKey(context.Background(), deviceID)
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		return fmt.Errorf("read stored pubkey: %w", err)
+	}
+	sig, err := base64.StdEncoding.DecodeString(ap.Sig)
+	if err != nil || !ed25519.Verify(ed25519.PublicKey(pub), AuthMessage(deviceID, challenge), sig) {
+		h.log.Warn("device auth failed", "device", deviceID)
+		h.reject(conn, env, CodeBadAuth, "signature verification failed")
+		return errors.New("auth signature invalid")
+	}
+	h.log.Info("device authenticated", "device", deviceID)
+	return nil
+}
+
+// challengeHex returns 32 random bytes as hex.
+func challengeHex() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		panic("crypto/rand unavailable: " + err.Error())
+	}
+	return hex.EncodeToString(b)
 }
 
 // register inserts the session, replacing any older session with the same id

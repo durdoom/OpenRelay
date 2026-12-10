@@ -1,6 +1,8 @@
 package identity
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,5 +81,33 @@ func TestValidateDetectsIDDivergence(t *testing.T) {
 	id.DeviceID = strings.Repeat("f", 32)
 	if err := id.Validate(); err == nil {
 		t.Fatal("expected divergence error")
+	}
+}
+
+func TestSignAndPubKeyBase64(t *testing.T) {
+	id, err := Generate("signer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64, err := id.PublicKeyBase64()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := base64.StdEncoding.DecodeString(pubB64)
+	if err != nil || len(raw) != 32 {
+		t.Fatalf("pubkey b64: %v (len %d)", err, len(raw))
+	}
+	sig, err := id.Sign([]byte("openrelay/auth\x00abc:deadbeef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sig) != 64 {
+		t.Fatalf("signature length %d, want 64", len(sig))
+	}
+	if !ed25519.Verify(raw, []byte("openrelay/auth\x00abc:deadbeef"), sig) {
+		t.Fatal("signature must verify against the published key")
+	}
+	if ed25519.Verify(raw, []byte("openrelay/auth\x00abc:deadBEef"), sig) {
+		t.Fatal("signature must not verify over different data")
 	}
 }
