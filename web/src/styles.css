@@ -195,3 +195,88 @@ canvas {
 .note {
   color: #8b94a3;
 }
+
+/* File transfer panel (ADR-009 M4a) */
+.files {
+  margin-top: 0.8rem;
+  background: #1a2029;
+  border: 1px solid #232b36;
+  border-radius: 8px;
+  padding: 0.7rem 0.9rem;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.fhead {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  font-weight: 600;
+}
+
+.fdir {
+  color: #5b6470;
+  font-size: 0.8rem;
+  font-weight: 400;
+  word-break: break-all;
+}
+
+.fbusy {
+  color: #ecc94b;
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.ferr {
+  color: #ff8f8f;
+  font-size: 0.9rem;
+}
+
+.fup {
+  background: #2b6cb0;
+  color: #fff;
+  border-radius: 6px;
+  padding: 0.35rem 0.9rem;
+  cursor: pointer;
+  display: inline-block;
+}
+
+.fup:hover {
+  background: #2c5282;
+}
+
+.flist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.35rem;
+  max-height: 16rem;
+  overflow-y: auto;
+}
+
+.flist li {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  background: #10141a;
+  border: 1px solid #232b36;
+  border-radius: 6px;
+  padding: 0.35rem 0.6rem;
+}
+
+.flist .empty {
+  color: #5b6470;
+  border-style: dashed;
+}
+
+.fname {
+  margin-right: auto;
+  word-break: break-all;
+}
+
+.fsize {
+  color: #8b94a3;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}

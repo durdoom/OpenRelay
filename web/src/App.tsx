@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { listDevices, Signal, type Device, type Envelope } from "./signal";
 import { FrameReassembler } from "./frames";
+import { FileTransfer, fmtBytes, initialFilesState, type FilesState } from "./files";
 
 type Stats = {
   version: string;
@@ -38,8 +39,10 @@ export function App() {
     bytes: 0,
   });
   const [controlOn, setControlOn] = useState(false);
+  const [files, setFiles] = useState<FilesState>(initialFilesState());
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sessionRef = useRef<ActiveSession | null>(null);
+  const ftRef = useRef<FileTransfer | null>(null);
 
   // Server status + device list poll.
   useEffect(() => {
@@ -100,6 +103,14 @@ export function App() {
       const dc = pc.createDataChannel("or1", { ordered: true });
       session.attachDataChannel(dc);
 
+      // File transfer runs on its own channel (ADR-009 M4a); a host
+      // without the service simply never answers (10 s timeout surfaces
+      // that in the panel).
+      const ft = new FileTransfer();
+      ft.onState = (s) => setFiles(s);
+      ft.attach(pc.createDataChannel("or-files", { ordered: true }));
+      ftRef.current = ft;
+
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       sig.offer(device.id, pc.localDescription!.sdp, pinValue);
@@ -114,9 +125,11 @@ export function App() {
   const stopSession = () => {
     sessionRef.current?.stop();
     sessionRef.current = null;
+    ftRef.current = null;
     setPhase({ kind: "idle" });
     setStreamNote(null);
     setControlOn(false);
+    setFiles(initialFilesState());
   };
 
   // Input capture (ADR-004): while control is on, pointer and keyboard
@@ -269,6 +282,48 @@ export function App() {
             {streamStats.frames > 0 &&
               ` · ${streamStats.frames} frames · ${(streamStats.bytes / 1048576).toFixed(1)} MB`}
           </p>
+          <div class="files">
+            <div class="fhead">
+              <span>Files</span>
+              {files.dir && <span class="fdir">host dir: {files.dir}</span>}
+            </div>
+            {files.busy && (
+              <div class="fbusy">
+                {files.busy.direction === "up" ? "↑" : "↓"} {files.busy.name} ·{" "}
+                {fmtBytes(files.busy.received)} / {fmtBytes(files.busy.total)}
+              </div>
+            )}
+            {files.error && <div class="ferr">{files.error}</div>}
+            <label class="fup">
+              <input
+                type="file"
+                disabled={!!files.busy}
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const f = (e.target as HTMLInputElement).files?.[0];
+                  if (f) {
+                    void ftRef.current?.upload(f);
+                    (e.target as HTMLInputElement).value = "";
+                  }
+                }}
+              />
+              Upload to host
+            </label>
+            <ul class="flist">
+              {(files.entries ?? []).map((e) => (
+                <li key={e.name}>
+                  <span class="fname">{e.name}</span>
+                  <span class="fsize">{fmtBytes(e.size)}</span>
+                  <button disabled={!!files.busy} onClick={() => ftRef.current?.download(e)}>
+                    Download
+                  </button>
+                </li>
+              ))}
+              {files.entries && files.entries.length === 0 && (
+                <li class="empty">transfer directory is empty — upload something or drop files there on the host</li>
+              )}
+            </ul>
+          </div>
         </section>
       )}
 
@@ -292,8 +347,9 @@ export function App() {
       )}
 
       <footer>
-        M2 — view + input control. Managed hosts accept control with the device password;
-        assisted hosts need -allow-input at the agent.
+        M4a — view + input control + file transfer. Managed hosts accept control with the device
+        password; assisted hosts need -allow-input at the agent. Files live in the agent's
+        Transfers directory (ADR-009).
       </footer>
     </main>
   );
