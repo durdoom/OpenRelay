@@ -59,6 +59,7 @@ registerProcessor('or-audio', ORAudio);
 export class AudioSession {
   private ctx: AudioContext | null = null;
   private node: AudioWorkletNode | null = null;
+  private dest: MediaStreamAudioDestinationNode | null = null;
   private dc: RTCDataChannel | null = null;
   private frames = 0;
   private denied = false;
@@ -66,6 +67,14 @@ export class AudioSession {
   onState: ((s: AudioState) => void) | null = null;
   /** Called on dc.onopen to create the channel lazily; return null to abort. */
   factory: (() => RTCDataChannel | null) | null = null;
+
+  /**
+   * The live audio as a MediaStreamTrack for consumers like the
+   * recorder (M4d); null until playback is running.
+   */
+  get mediaTrack(): MediaStreamTrack | null {
+    return this.dest?.stream.getAudioTracks()[0] ?? null;
+  }
 
   private emit(patch: Partial<AudioState>) {
     this.onState?.({
@@ -142,6 +151,10 @@ export class AudioSession {
         URL.revokeObjectURL(url);
         this.node = new AudioWorkletNode(ctx, "or-audio");
         this.node.connect(ctx.destination);
+        // Tap the same audio into a MediaStream destination for the
+        // recorder (M4d) without affecting speakers.
+        this.dest = ctx.createMediaStreamDestination();
+        this.node.connect(this.dest);
         this.node.port.onmessage = (e) => {
           if (typeof e.data === "number") this.emit({});
         };
@@ -158,6 +171,7 @@ export class AudioSession {
   private async stopPlayback() {
     this.node?.disconnect();
     this.node = null;
+    this.dest = null;
     if (this.ctx) {
       await this.ctx.close().catch(() => {});
       this.ctx = null;

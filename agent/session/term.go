@@ -21,8 +21,8 @@ type termState struct {
 	act *activeSession
 	dc  *webrtc.DataChannel
 
-	mu  sync.Mutex
-	tm  *term.Terminal
+	mu sync.Mutex
+	tm *term.Terminal
 	// pending holds stdin bytes that arrived while the shell was still
 	// starting (the controller may type the moment the channel opens);
 	// flushed into the PTY once Start returns. Capped defensively.
