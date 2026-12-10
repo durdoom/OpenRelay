@@ -102,6 +102,12 @@ Second terminal — a host agent:
 Note the **device password** in the agent log (generated once, stored in
 `agent-state/password.json`; set your own with `-password`).
 
+> **Firewall note:** the first run of each binary makes Windows ask
+> whether to allow incoming connections (the server listens on its
+> port; the agent only makes outbound connections). For `127.0.0.1`
+> testing either answer is fine — loopback is never filtered. For LAN
+> use, allow the server binary on private networks.
+
 ### Demo (view and control a real screen)
 
 1. Start the server and the agent as above.
