@@ -112,3 +112,23 @@ failure modes — no public domain in CI); per-IP keys mean reverse-proxy
 deployments get per-proxy granularity unless a trusted-proxy middleware is
 added deliberately (commented in the router, ADR-007).
 
+## STRIDE-lite review — M3c (admin plane, TOTP, audit log)
+
+Scope: the opt-in admin listener (`admin_addr`, ADR-008) — TOTP login,
+HMAC-signed session cookies, device management, key reset, audit trail.
+
+| Category | Current state | Disposition |
+| --- | --- | --- |
+| Spoofing | admin session = HMAC-SHA256-bound signed cookie keyed by the TOTP secret (12 h TTL, HttpOnly, SameSite=Strict); TOTP verified constant-time with one-step backward skew | OK |
+| Tampering | cookies are MAC-protected; mutations validate input (mode whitelist, name length) before touching the store; every change is audit-logged | OK |
+| Repudiation | durable audit table (logins incl. failures, device.update, device.key_reset, secret creation) in SQLite — survives restarts; attempted codes deliberately not logged | OK |
+| Information disclosure | admin API exposes key fingerprints, not raw keys; the TOTP secret prints once (provisioning) and lives in the same SQLite state as everything else — stated trust boundary; UI served with Cache-Control: no-store | accepted (log-reader = owner) |
+| Denial of service | login rate-limited 5/min burst 5 per IP before TOTP work; admin listener is separate from the main one, so admin floods cannot starve signaling | OK |
+| Elevation of privilege | admin plane disabled by default; the only escalation is possessing the TOTP secret or a valid cookie — same trust tier as the SQLite state | accepted, documented |
+
+M3c-specific accepted risks: no per-attempt lockout beyond the IP limiter
+(online guessing stays hopeless: 6 digits, 30 s windows, ≤600 tries/hour);
+no admin TLS on the listener itself (loopback/LAN bind is the documented
+deployment); live session kill and device disable-until-M4 (mode/rename
+take effect at next registration, not mid-session).
+

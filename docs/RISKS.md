@@ -3,6 +3,18 @@
 Updated every milestone. "Accepted" means consciously shipped in that
 milestone with a scheduled fix.
 
+## M3c
+
+- **Admin plane trusts whoever holds the TOTP secret or SQLite state.** The
+  secret prints once (provisioning URI) and lives in the `meta` table; the
+  same log/DB reader already owns every device key, so no new trust tier is
+  created — but operators must treat the first boot log as sensitive.
+- **No admin-side session revocation list.** Signed cookies are valid until
+  expiry (12 h); rotating the TOTP secret (future admin action, M4) invalidates
+  them all. Until then, restarting with a fresh `meta` row is the blunt reset.
+- **Mode/rename take effect at next registration**, not mid-session; live
+  enforcement (session kill, disable) lands with M4 device-policy work.
+
 ## M3b
 
 - **Real LE issuance is deployment-verified, not CI-verified.** The dev

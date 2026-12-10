@@ -4,14 +4,15 @@ Self-hosted remote desktop for one technical owner: your machines
 (**managed**) and your relatives' machines (**assisted**), all through your
 own server. No third-party cloud, no telemetry, no accounts.
 
-**Status: M3b — transport TLS + rate limits, works.** Screen streaming over
+**Status: M3c — admin plane with TOTP and audit log, works.** Screen streaming over
 WebRTC (encrypted end to end) plus mouse/keyboard injection on Windows hosts,
 gated by **argon2id device passwords** and **key-authenticated device
 registration** (ADR-004 consent rules, ADR-005); the server speaks HTTPS via
-automatic Let's Encrypt certificates when a domain is configured (ADR-007).
-Roadmap: M3c admin plane (TOTP, audit log) → M4 terminal / files / audio /
-recording → M5 more host platforms → M6 stretch → M7 Android host agent
-([ADR-006](docs/adr/ADR-006-m7-android.md)).
+automatic Let's Encrypt certificates when a domain is configured (ADR-007)
+and ships an opt-in admin plane with TOTP login, device management, and a
+durable audit log (ADR-008).
+Roadmap: M4 terminal / files / audio / recording → M5 more host platforms →
+M6 stretch → M7 Android host agent ([ADR-006](docs/adr/ADR-006-m7-android.md)).
 
 - Docs: [ADRs](docs/adr/), [security model](docs/SECURITY.md),
   [risks](docs/RISKS.md), [Russian README](docs/ru/README.ru.md)
@@ -135,11 +136,25 @@ Server: one optional YAML file (`-config openrelay.yaml`), overridden by
 | `acme_cache_dir` | `OR_ACME_CACHE_DIR` | `<data_dir>/acme` | certificate cache (back this up) |
 | `ws_rate_per_min` | `OR_WS_RATE_PER_MIN` | `30` | /ws attempts per remote IP per minute (0 disables) |
 | `ws_rate_burst` | `OR_WS_RATE_BURST` | `20` | token-bucket burst depth for /ws |
+| `admin_addr` | `OR_ADMIN_ADDR` | *(off)* | admin plane listener, e.g. `127.0.0.1:9090` (ADR-008) |
 
 Agents are additionally rate-limited host-side: a controller may start at
 most 6 sessions per minute (burst 6) before offers are refused with
 `rate-limited` — that keeps argon2id verification from being turned into a
 CPU amplifier (ADR-007).
+
+### Admin plane (M3c)
+
+Start the server with `-admin-addr 127.0.0.1:9090` and open
+`http://127.0.0.1:9090/admin/`. On first boot the server generates a TOTP
+secret and logs a single `otpauth://` provisioning URI — scan it with any
+authenticator app (RFC 6238; the line never appears again). Login gives a
+12-hour signed cookie. From the UI you can inspect devices with their key
+fingerprints, rename devices or flip their mode, reset a device key (the
+compromised-key recovery path: the next connect re-runs first-use
+registration), and read the audit log (logins, device changes — stored in
+SQLite, survives restarts). Keep the listener on loopback or a trusted LAN;
+the JSON API lives under `/admin/api/` for scripting.
 
 Agent flags: `-server` (required), `-state`, `-name`, `-log-level`;
 env twins `OR_AGENT_SERVER`, `OR_AGENT_STATE`, `OR_AGENT_NAME`.
