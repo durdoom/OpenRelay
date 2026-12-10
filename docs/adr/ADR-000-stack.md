@@ -88,4 +88,8 @@ M0 = scaffold, signaling, store, CI (no Pion). M1 = view-only path (Pion,
 embedded TURN, autocert). M2 = input control. M3 = hardening (host-side
 passwords, device pairing, admin TOTP, audit). M4 = terminal, files, audio,
 recording. M5 = more host platforms (ADR per platform before code). M6 =
-stretch (Android controller, CLI, wall).
+stretch (Android controller, CLI, wall). M7 (added 2026-12-10) = Android
+host agent app — screen share (view + control) plus no-screen device-admin
+actions, per ADR-006; motivated by the core use case of assisting
+non-technical relatives with their phones. Developed after M6 per the
+milestone order; its ADR precedes any code.

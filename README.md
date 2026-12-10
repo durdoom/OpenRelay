@@ -10,7 +10,7 @@ gated by **argon2id device passwords** and **key-authenticated device
 registration** (ADR-004 consent rules, ADR-005). Roadmap: M3b TLS
 autocert + rate limiting → M3c admin plane (TOTP, audit log) → M4
 terminal / files / audio / recording → M5 more host platforms → M6
-stretch.
+stretch → M7 Android host agent ([ADR-006](docs/adr/ADR-006-m7-android.md)).
 
 - Docs: [ADRs](docs/adr/), [security model](docs/SECURITY.md),
   [risks](docs/RISKS.md), [Russian README](docs/ru/README.ru.md)
