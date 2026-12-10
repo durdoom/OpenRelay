@@ -1,0 +1,29 @@
+# Build artifacts
+/bin/
+/out/
+coverage.out
+*.test
+
+# Go binaries
+*.exe
+
+# Runtime state (backing up <data_dir> is the deployment backup)
+/data/
+/agent-state/
+
+# Web toolchain
+node_modules/
+web/.vite/
+
+# Embedded web client build output.
+# A placeholder index.html is committed on purpose so `go build` works without
+# the Node toolchain; regenerate with: pnpm --dir web build
+internal/webui/dist/*
+!internal/webui/dist/index.html
+
+# Local toolchains / IDE / OS noise
+/.tools/
+.idea/
+.vscode/
+*.log
+Thumbs.db
