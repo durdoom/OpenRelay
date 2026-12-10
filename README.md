@@ -74,6 +74,10 @@ M6 stretch → M7 Android host agent ([ADR-006](docs/adr/ADR-006-m7-android.md))
   operator's button doubles as the browser-mandated gesture. Congested
   links drop whole frames instead of delaying them. `-audio=false`
   turns the channel off; non-Windows hosts answer unsupported.
+- **Session recording (M4d)**: a **REC** button records the view —
+  projection canvas plus the audio track — entirely in the browser
+  (MediaRecorder, .webm download on stop or disconnect; a red badge
+  marks an active recording). The host cannot detect it.
 - **Signaling protocol v1** (ADR-001): JSON envelopes over WebSocket,
   `hello/welcome/offer/answer/ice/bye/ctrl/error`, opaque relay of SDP/ICE,
   reconnect-replaces-session semantics.

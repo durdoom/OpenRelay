@@ -194,3 +194,23 @@ host should not get the password; the host-side "capture started"
 notification is a log line today (an on-screen toast is future work); the
 wire format is uncompressed PCM (~768 kbps mono) — bandwidth, not
 secrecy, is the constraint, and codecs (opus) are deferred (ADR-009).
+
+## STRIDE-lite review — M4d (session recording)
+
+Scope: browser-side MediaRecorder over the projection canvas (+ audio
+tap); no new channels, no host involvement.
+
+| Category | Current state | Disposition |
+| --- | --- | --- |
+| Spoofing | nothing to spoof: no new identifiers, channels, or trust decisions — the recorder consumes streams the controller already has | OK |
+| Tampering | the clip is generated locally from received frames; the host cannot alter or inject into it beyond what it already projects | OK |
+| Repudiation | recording is a controller-local action, invisible to the host by design (ADR-009); the downloaded file lives in the operator's browser | OK |
+| Information disclosure | a recorded session contains everything the operator could already see/hear — no escalation; the operator is already trusted with the projection | OK |
+| Denial of service | recorder failure cannot affect the session (isolated try/catch, media resources released on stop) | OK |
+| Elevation of privilege | none: no new privileges, no host code paths | OK |
+
+M4d-specific accepted risks: the host cannot detect or consent to being
+recorded — this is inherent to projecting pixels and sound to an
+untrusted client and is documented as such (ADR-009); operators with
+confidentiality requirements must treat any authorized viewer as able to
+record.

@@ -60,6 +60,19 @@ milestone with a scheduled fix.
   path (AudioWorklet) only loads in non-headless browsers; e2e covers
   the channel/deny flow, not actual sound.
 
+## M4d (recording)
+
+- **The host cannot detect recording.** Projection is inherently
+  recordable by the receiving end — REC adds nothing an OS-level screen
+  recorder would not. Operators with confidentiality needs must gate the
+  device password, not the recorder.
+- **WebM/VP8 quality ceiling.** MediaRecorder's codec set varies by
+  browser; the fallback is plain "video/webm" without codec pinning.
+  Fine for assistance clips; not a production screencast codec.
+- **No recording indicator persistence.** A page reload silently ends
+  the capture (chunks finalize only if stop() runs — a crash loses the
+  tail; 1 s chunking bounds the loss).
+
 ## M7 (Android)
 
 - **Controller cannot send actions or keydown text yet (host side done).**
