@@ -95,6 +95,41 @@ func (s *Store) ListAudit(ctx context.Context, limit int) ([]AuditEntry, error) 
 	return out, rows.Err()
 }
 
+// ListAuditFiltered returns up to limit newest entries with an exact actor
+// match and/or an action-prefix match. Empty filters are skipped; action
+// prefixes ("device.", "admin.") are how the operator scopes a tail.
+func (s *Store) ListAuditFiltered(ctx context.Context, limit int, actor, action string) ([]AuditEntry, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 500
+	}
+	q := `SELECT id, ts, actor, action, details FROM audit WHERE 1=1`
+	args := []any{}
+	if actor != "" {
+		q += ` AND actor = ?`
+		args = append(args, actor)
+	}
+	if action != "" {
+		q += ` AND action LIKE ?`
+		args = append(args, action+"%")
+	}
+	q += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("audit list: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []AuditEntry
+	for rows.Next() {
+		var e AuditEntry
+		if err := rows.Scan(&e.ID, &e.TS, &e.Actor, &e.Action, &e.Details); err != nil {
+			return nil, fmt.Errorf("audit scan: %w", err)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 // MetaGet returns a metadata value; ErrNotFound when unset.
 func (s *Store) MetaGet(ctx context.Context, key string) (string, error) {
 	var v string
@@ -322,6 +357,20 @@ func (s *Store) GetDevice(ctx context.Context, id string) (Device, error) {
 		return Device{}, fmt.Errorf("get device %s: %w", id, err)
 	}
 	return d, nil
+}
+
+// DeleteDevice removes the device registration entirely: the row, its key,
+// and the trust that came with it. A device that connects afterwards goes
+// through first-use (TOFU) registration again. ErrNotFound when unknown.
+func (s *Store) DeleteDevice(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM devices WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete device %s: %w", id, err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // ListDevices returns all devices, most recently seen first.

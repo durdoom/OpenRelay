@@ -34,12 +34,18 @@ const uiHTML = `<!doctype html>
 </div>
 <div id="app" hidden>
   <button onclick="logout()" style="float:right">Sign out</button>
-  <h2>Devices</h2>
+  <h2>Devices <span id="overview" class="offline"></span></h2>
   <table id="devices"><thead>
     <tr><th>Name</th><th>Platform</th><th>Mode</th><th>Online</th><th>Key fingerprint</th>
         <th>First seen</th><th>Last seen</th><th></th></tr>
   </thead><tbody></tbody></table>
   <h2>Audit log</h2>
+  <p>
+    actor <input id="f-actor" size="12" placeholder="admin">
+    action <input id="f-action" size="14" placeholder="device.">
+    <select id="f-limit"><option>50</option><option selected>100</option><option>300</option><option>500</option></select>
+    <button onclick="load()">Apply</button>
+  </p>
   <table id="audit"><thead>
     <tr><th>#</th><th>Time</th><th>Actor</th><th>Action</th><th>Details</th></tr>
   </thead><tbody></tbody></table>
@@ -63,8 +69,10 @@ async function login() {
 }
 async function logout() { try { await api('logout', {method: 'POST'}); } catch {} showLogin(); }
 async function boot() {
-  try { await api('session'); } catch { return showLogin(); }
+  try { var s = await api('session'); } catch { return showLogin(); }
   $('login').hidden = true; $('app').hidden = false;
+  $('overview').textContent = s.controllers != null
+    ? '\u00b7 ' + s.controllers + ' controller(s) connected' : '';
   await load();
 }
 function fmt(ts) { return ts ? new Date(ts * 1000).toLocaleString() : '\u2014'; }
@@ -100,10 +108,32 @@ async function load() {
         $('msg2').textContent = 'key reset for ' + d.name; await load();
       } catch (e) { alert(e.message); }
     };
-    tds[7].append(ren, ' ', reset);
+    const kick = document.createElement('button'); kick.textContent = 'kick';
+    if (!d.online) kick.disabled = true;
+    kick.onclick = async () => {
+      if (!confirm('Drop the live connection of ' + d.name + '? It will reconnect.')) return;
+      try {
+        await api('devices/' + d.id + '/kick', {method: 'POST'});
+        $('msg2').textContent = 'kicked ' + d.name; await load();
+      } catch (e) { alert(e.message); }
+    };
+    const del = document.createElement('button'); del.textContent = 'delete';
+    del.className = 'danger';
+    del.onclick = async () => {
+      if (!confirm('Delete ' + d.name + ' entirely? Trust is revoked; the device must re-register from scratch.')) return;
+      try {
+        await api('devices/' + d.id, {method: 'DELETE'});
+        $('msg2').textContent = 'deleted ' + d.name; await load();
+      } catch (e) { alert(e.message); }
+    };
+    tds[7].append(ren, ' ', reset, ' ', kick, ' ', del);
     tb.append(tr);
   }
-  const audit = await api('audit?limit=100');
+  const q = new URLSearchParams();
+  if ($('f-actor').value) q.set('actor', $('f-actor').value);
+  if ($('f-action').value) q.set('action', $('f-action').value);
+  q.set('limit', $('f-limit').value);
+  const audit = await api('audit?' + q.toString());
   const atb = $('audit').tBodies[0]; atb.innerHTML = '';
   for (const e of audit) {
     const tr = document.createElement('tr');

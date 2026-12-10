@@ -371,6 +371,29 @@ func (h *Hub) IsOnline(id string) bool {
 	return host || controller
 }
 
+// KickDevice drops the live signaling connection of a host device (admin
+// revocation flow, ADR-008): the agent reconnects and then fails auth if
+// its key was reset or its row deleted. Reports whether anyone was home.
+func (h *Hub) KickDevice(id string) bool {
+	h.mu.RLock()
+	s := h.hosts[id]
+	h.mu.RUnlock()
+	if s == nil {
+		return false
+	}
+	_ = s.conn.Close()
+	h.log.Info("device kicked by admin", "device", id)
+	return true
+}
+
+// OnlineControllers is the number of live controller (web client)
+// signaling sessions.
+func (h *Hub) OnlineControllers() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.controllers)
+}
+
 // reject writes an error envelope back to conn, referencing the original
 // message id when present. Write errors are ignored: the connection is dying
 // anyway.

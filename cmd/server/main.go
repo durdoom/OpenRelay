@@ -106,11 +106,15 @@ func run() error {
 	}
 	defer func() { _ = st.Close() }()
 
+	met := metrics.New()
+	hub := signaling.NewHub(st, met, log)
+
 	// Admin plane (ADR-008): the TOTP secret is resolved on every start —
 	// created (with a QR enrollment sheet printed exactly once) on first
-	// run, re-printed on demand via -admin-qr. The dedicated listener is
-	// optional; the plane is also mounted under the main listener.
-	adminSrv, adminCreated, err := admin.New(context.Background(), admin.Deps{Store: st, Log: log})
+	// run, re-printed on demand via -admin-qr. The plane lives under the
+	// main listener at /admin/ (TOTP-gated); the dedicated -admin-addr
+	// listener stays available for operators who want it isolated.
+	adminSrv, adminCreated, err := admin.New(context.Background(), admin.Deps{Store: st, Log: log, Hub: hub})
 	if err != nil {
 		return fmt.Errorf("admin plane: %w", err)
 	}
@@ -132,10 +136,11 @@ func run() error {
 		log.Info("admin plane enabled", "addr", cfg.AdminAddr, "ui", "http://"+cfg.AdminAddr+"/admin/")
 	}
 
-	met := metrics.New()
-	hub := signaling.NewHub(st, met, log)
-
 	handler := httpapi.NewRouter(httpapi.Deps{Hub: hub, Metrics: met, Registry: st, WSLimit: wsLimit})
+	root := http.NewServeMux()
+	root.Handle("/admin", adminSrv.Handler())
+	root.Handle("/admin/", adminSrv.Handler())
+	root.Handle("/", handler)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -143,7 +148,7 @@ func run() error {
 	if !tlsMode {
 		srv := &http.Server{
 			Addr:              cfg.ListenAddr,
-			Handler:           handler,
+			Handler:           root,
 			ReadHeaderTimeout: 5 * time.Second,
 		}
 		errCh := make(chan error, 2)
@@ -176,7 +181,7 @@ func run() error {
 	}
 	tlsSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           handler,
+		Handler:           root,
 		ReadHeaderTimeout: 5 * time.Second,
 		TLSConfig:         autotls.TLSConfig(mgr),
 	}

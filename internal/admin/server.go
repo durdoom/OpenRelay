@@ -20,12 +20,24 @@ import (
 	"openrelay/internal/store"
 )
 
+// HubView is what the admin plane needs from the signaling hub: online
+// flags for the devices table, a kick for the revocation flow, and the
+// live-controller count for the overview line.
+type HubView interface {
+	IsOnline(id string) bool
+	KickDevice(id string) bool
+	OnlineControllers() int
+}
+
 // Deps wires the admin plane.
 type Deps struct {
 	Store *store.Store
 	Log   *slog.Logger
 	// LoginLimit bounds login attempts per remote IP; nil = 5/min burst 5.
 	LoginLimit *ratelimit.Limiter
+	// Hub, when non-nil, adds the Online column, the kick action, and the
+	// controller count; every call must tolerate a nil receiver.
+	Hub HubView
 }
 
 // Server is the admin plane.
@@ -34,6 +46,7 @@ type Server struct {
 	log    *slog.Logger
 	secret string // base32 TOTP secret; also the cookie HMAC key
 	limit  *ratelimit.Limiter
+	hub    HubView
 }
 
 // New resolves (or creates) the TOTP secret and returns the admin server.
@@ -47,7 +60,7 @@ func New(ctx context.Context, d Deps) (*Server, bool, error) {
 	if d.Log == nil {
 		d.Log = slog.Default()
 	}
-	s := &Server{store: d.Store, log: d.Log, limit: d.LoginLimit}
+	s := &Server{store: d.Store, log: d.Log, limit: d.LoginLimit, hub: d.Hub}
 	if s.limit == nil {
 		s.limit = ratelimit.New(5, 5, nil)
 	}
@@ -84,7 +97,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/api/session", s.auth(s.handleSessionProbe))
 	mux.HandleFunc("GET /admin/api/devices", s.auth(s.handleDevices))
 	mux.HandleFunc("PATCH /admin/api/devices/{id}", s.auth(s.handlePatchDevice))
+	mux.HandleFunc("DELETE /admin/api/devices/{id}", s.auth(s.handleDeleteDevice))
 	mux.HandleFunc("POST /admin/api/devices/{id}/reset-key", s.auth(s.handleResetKey))
+	mux.HandleFunc("POST /admin/api/devices/{id}/kick", s.auth(s.handleKickDevice))
 	mux.HandleFunc("GET /admin/api/audit", s.auth(s.handleAudit))
 	mux.HandleFunc("/admin", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/", http.StatusMovedPermanently)
@@ -176,16 +191,22 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSessionProbe(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": true})
+	controllers := 0
+	if s.hub != nil {
+		controllers = s.hub.OnlineControllers()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "controllers": controllers})
 }
 
 // deviceRow is the full admin view of a device: everything the public
-// /api/devices hides (key fingerprint, first/last seen).
+// /api/devices hides (key fingerprint, first/last seen) plus the live
+// online flag from the hub.
 type deviceRow struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
 	Platform  string `json:"platform"`
 	Mode      string `json:"mode"`
+	Online    bool   `json:"online"`
 	KeyFP     string `json:"key_fingerprint,omitempty"`
 	FirstSeen int64  `json:"first_seen"`
 	LastSeen  int64  `json:"last_seen"`
@@ -199,8 +220,13 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := make([]deviceRow, 0, len(devices))
 	for _, d := range devices {
+		online := false
+		if s.hub != nil {
+			online = s.hub.IsOnline(d.ID)
+		}
 		rows = append(rows, deviceRow{
 			ID: d.ID, Name: d.Name, Platform: d.Platform, Mode: d.Mode,
+			Online:    online,
 			KeyFP:     keyFingerprint(d.PublicKey),
 			FirstSeen: d.FirstSeenAt.Unix(),
 			LastSeen:  d.LastSeenAt.Unix(),
@@ -258,6 +284,40 @@ func (s *Server) handleResetKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "reset"})
 }
 
+// handleDeleteDevice removes the device registration entirely. Combined
+// with a kick this is full revocation; without it, the agent simply
+// re-registers on its next reconnect (TOFU).
+func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.store.DeleteDevice(r.Context(), id); err != nil {
+		writeJSON(w, statusFor(err), map[string]string{"error": "delete failed"})
+		return
+	}
+	if s.hub != nil {
+		s.hub.KickDevice(id)
+	}
+	s.audit(r.Context(), "admin", "device.delete", id)
+	s.log.Warn("device deleted by admin вЂ” a reconnecting device re-registers from scratch", "device", id)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+// handleKickDevice drops a live signaling connection. The agent treats it
+// as a normal transport failure and reconnects (useful after a key reset
+// to force re-auth, or to terminate an active relay path).
+func (s *Server) handleKickDevice(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.hub == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no hub"})
+		return
+	}
+	if !s.hub.KickDevice(id) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "device is offline"})
+		return
+	}
+	s.audit(r.Context(), "admin", "device.kick", id)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "kicked"})
+}
+
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	limit := 50
 	if v := r.URL.Query().Get("limit"); v != "" {
@@ -265,7 +325,15 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	list, err := s.store.ListAudit(r.Context(), limit)
+	var (
+		list []store.AuditEntry
+		err  error
+	)
+	if actor, action := r.URL.Query().Get("actor"), r.URL.Query().Get("action"); actor != "" || action != "" {
+		list, err = s.store.ListAuditFiltered(r.Context(), limit, actor, action)
+	} else {
+		list, err = s.store.ListAudit(r.Context(), limit)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "audit list failed"})
 		return
