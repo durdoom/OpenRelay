@@ -110,8 +110,9 @@ type Device struct {
 	LastSeenAt  time.Time
 }
 
-// UpsertDevice inserts the device or refreshes name/platform/last_seen while
-// keeping the original mode and first_seen.
+// UpsertDevice inserts the device or refreshes name/platform/mode/last_seen
+// while keeping the original first_seen. The agent is the source of truth
+// for its mode (ADR-004); an absent mode keeps the stored value.
 func (s *Store) UpsertDevice(ctx context.Context, d Device) error {
 	if d.Mode == "" {
 		d.Mode = "assisted"
@@ -122,6 +123,7 @@ func (s *Store) UpsertDevice(ctx context.Context, d Device) error {
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name         = excluded.name,
+			mode         = excluded.mode,
 			platform     = excluded.platform,
 			last_seen_at = excluded.last_seen_at`,
 		d.ID, d.Name, d.Mode, d.Platform, d.PublicKey, now, now)
@@ -134,9 +136,9 @@ func (s *Store) UpsertDevice(ctx context.Context, d Device) error {
 const deviceColumns = `id, name, mode, platform, public_key, first_seen_at, last_seen_at`
 
 // UpsertHost records a host registration from the signaling hub: identity
-// fields refresh, mode and first_seen stay untouched.
-func (s *Store) UpsertHost(ctx context.Context, id, name, platform string) error {
-	return s.UpsertDevice(ctx, Device{ID: id, Name: name, Platform: platform})
+// fields and mode refresh, first_seen stays untouched.
+func (s *Store) UpsertHost(ctx context.Context, id, name, platform, mode string) error {
+	return s.UpsertDevice(ctx, Device{ID: id, Name: name, Platform: platform, Mode: mode})
 }
 
 func scanDevice(row interface{ Scan(...any) error }) (Device, error) {

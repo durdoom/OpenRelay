@@ -64,7 +64,22 @@ type HelloPayload struct {
 	DeviceID string `json:"device_id"`
 	Name     string `json:"name,omitempty"`
 	Platform string `json:"platform,omitempty"`
-	Proto    int    `json:"proto"`
+	// Mode is the host's device mode (ADR-004): "managed" or "assisted".
+	// Empty means assisted (the conservative default).
+	Mode  string `json:"mode,omitempty"`
+	Proto int    `json:"proto"`
+}
+
+// Device modes for hosts (ADR-004). Assisted hosts may have a person at
+// the console; their capabilities must be consent-gated.
+const (
+	ModeManaged  = "managed"
+	ModeAssisted = "assisted"
+)
+
+// ValidMode reports whether s is an accepted hello mode value.
+func ValidMode(s string) bool {
+	return s == "" || s == ModeManaged || s == ModeAssisted
 }
 
 // WelcomePayload is the server's reply to hello.
@@ -134,6 +149,9 @@ func ValidateHello(h *HelloPayload) error {
 	}
 	if h.Proto != ProtoVersion {
 		return fmt.Errorf("proto %d must equal supported version %d", h.Proto, ProtoVersion)
+	}
+	if !ValidMode(h.Mode) {
+		return fmt.Errorf("mode %q must be %q or %q", h.Mode, ModeManaged, ModeAssisted)
 	}
 	return nil
 }

@@ -65,22 +65,22 @@ func TestDeviceLifecycle(t *testing.T) {
 		t.Fatalf("last_seen must update: got %d want %d", d.LastSeenAt.Unix(), firstUnix+3600)
 	}
 
-	// Mode is preserved across conflict updates. The second device registers
-	// another hour later, so list ordering is deterministic.
+	// Mode follows the agent (ADR-004): an explicit mode updates the row;
+	// the list ordering stays deterministic (second device an hour later).
 	nowFunc = func() time.Time { return time.Unix(firstUnix+7200, 0) }
 	id2 := "22222222222222222222222222222222"
 	if err := s.UpsertDevice(ctx, Device{ID: id2, Name: "m", Mode: "managed"}); err != nil {
 		t.Fatalf("upsert managed: %v", err)
 	}
-	if err := s.UpsertDevice(ctx, Device{ID: id2, Name: "m2"}); err != nil {
-		t.Fatalf("upsert default: %v", err)
+	if err := s.UpsertDevice(ctx, Device{ID: id2, Name: "m2", Mode: "assisted"}); err != nil {
+		t.Fatalf("upsert assisted: %v", err)
 	}
 	d2, err := s.GetDevice(ctx, id2)
 	if err != nil {
 		t.Fatalf("get managed: %v", err)
 	}
-	if d2.Mode != "managed" {
-		t.Fatalf("mode must survive conflict updates, got %q", d2.Mode)
+	if d2.Mode != "assisted" {
+		t.Fatalf("mode must follow the agent, got %q", d2.Mode)
 	}
 
 	list, err := s.ListDevices(ctx)

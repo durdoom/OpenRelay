@@ -9,11 +9,13 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pion/webrtc/v4"
 
 	"openrelay/agent/capture"
 	"openrelay/agent/frames"
+	"openrelay/agent/input"
 	"openrelay/agent/pin"
 	"openrelay/internal/signaling"
 )
@@ -38,6 +40,15 @@ type Config struct {
 	Source capture.Source
 	// Peer overrides the pion peer connection (tests). nil = real.
 	Peer PeerFactory
+	// Injector applies controller input events (M2, ADR-004). nil = no
+	// input control on this host.
+	Injector input.Injector
+	// Mode is this device's mode: "managed" or "assisted" ("" = assisted).
+	// Input control requires managed mode, or assisted + AllowInput.
+	Mode string
+	// AllowInput explicitly enables input on an assisted host (the
+	// operator's informed consent at the console).
+	AllowInput bool
 }
 
 // Manager serializes session offers and owns the active media session.
@@ -58,6 +69,9 @@ type activeSession struct {
 	done     chan struct{}      // closed when the capture loop exited
 	remoteOK bool
 	pending  []webrtc.ICECandidateInit
+	inputOK  bool // input control authorized for this session
+	events   atomic.Int64
+	bad      atomic.Int64 // malformed/injected-failed events
 }
 
 // NewManager builds a Manager with defaults for zero fields.
@@ -80,7 +94,22 @@ func NewManager(cfg Config) *Manager {
 	if cfg.Peer == nil {
 		cfg.Peer = newPeer
 	}
+	if cfg.Mode == "" {
+		cfg.Mode = signaling.ModeAssisted
+	}
 	return &Manager{cfg: cfg, log: cfg.Log, src: cfg.Source, peer: cfg.Peer}
+}
+
+// inputAllowed reports whether input control may be enabled for sessions
+// (ADR-004): managed mode, or assisted with explicit consent.
+func (m *Manager) inputAllowed() bool {
+	if m.cfg.Injector == nil {
+		return false
+	}
+	if m.cfg.Mode == signaling.ModeManaged {
+		return true
+	}
+	return m.cfg.AllowInput
 }
 
 // newPeer builds the production datachannel-only peer connection.
@@ -121,6 +150,7 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 	}
 
 	act := &activeSession{peerID: from, pc: pc, done: make(chan struct{})}
+	act.inputOK = m.inputAllowed()
 	m.active = act
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
@@ -144,8 +174,21 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 	// here while SetRemoteDescription applies the offer.
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		m.log.Info("data channel created by controller", "from", from, "label", dc.Label())
+		// Input events arrive as text frames; media is binary-only
+		// outbound (ADR-004). Registered before open; events cannot arrive
+		// earlier.
+		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+			if !msg.IsString {
+				return
+			}
+			m.handleInput(act, msg.Data)
+		})
 		dc.OnOpen(func() {
 			m.log.Info("data channel open; streaming", "from", from)
+			if act.inputOK {
+				m.log.Warn("INPUT CONTROL ENABLED: controller may move the mouse and type",
+					"from", from, "mode", m.cfg.Mode, "consent", m.cfg.Mode == signaling.ModeManaged)
+			}
 			m.stream(act, dc)
 		})
 		dc.OnClose(func() {
@@ -221,6 +264,28 @@ func (m *Manager) stream(act *activeSession, dc *webrtc.DataChannel) {
 	}()
 }
 
+// handleInput parses and applies one text-frame input event. Events are
+// counted (even when denied) so the session-close log carries an audit
+// trail (ADR-004).
+func (m *Manager) handleInput(act *activeSession, data []byte) {
+	ev, err := input.ParseEvent(data)
+	if err != nil {
+		act.bad.Add(1)
+		m.log.Debug("bad input event", "from", act.peerID, "err", err)
+		return
+	}
+	if !act.inputOK {
+		act.bad.Add(1)
+		m.log.Warn("input event denied (input control disabled)", "from", act.peerID, "kind", ev.Kind)
+		return
+	}
+	act.events.Add(1)
+	if err := m.cfg.Injector.Inject(ev); err != nil {
+		act.bad.Add(1)
+		m.log.Debug("inject failed", "from", act.peerID, "kind", ev.Kind, "err", err)
+	}
+}
+
 // HandleICE adds a controller candidate to the active session. Candidates
 // that arrive before the remote description are queued.
 func (m *Manager) HandleICE(from string, cand signaling.ICESignalPayload) {
@@ -287,7 +352,9 @@ func (m *Manager) closeLocked(reason string) {
 	if act.done != nil {
 		<-act.done
 	}
-	m.log.Info("session closed", "from", act.peerID, "reason", reason)
+	m.log.Info("session closed",
+		"from", act.peerID, "reason", reason,
+		"input_events", act.events.Load(), "input_bad", act.bad.Load())
 	go func(pc *webrtc.PeerConnection) {
 		_ = pc.Close()
 	}(act.pc)

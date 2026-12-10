@@ -12,6 +12,7 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"openrelay/agent/frames"
+	"openrelay/agent/input"
 	"openrelay/agent/session"
 	"openrelay/internal/signaling"
 )
@@ -254,5 +255,127 @@ func TestSessionPinSpaces(t *testing.T) {
 		t.Fatal("PIN with matching digits after whitespace trim must be accepted")
 	case <-time.After(5 * time.Second):
 		t.Fatal("no reply within 5s")
+	}
+}
+
+// inputLoopback connects a controller to a manager configured with the
+// given session options and returns the controller-side DataChannel plus
+// the signaling recorder. The caller dials the ICE pump itself.
+func inputLoopback(t *testing.T, cfg session.Config) (*webrtc.DataChannel, *recorder) {
+	t.Helper()
+	rec := newRecorder(t)
+	cfg.PIN = "1234"
+	cfg.Source = &stubSource{}
+	cfg.FPS = 30
+	mgr := session.NewManager(cfg)
+
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	dc, err := pc.CreateDataChannel("or1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := make(chan struct{})
+	dc.OnOpen(func() { close(opened) })
+
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	offer = *pc.LocalDescription()
+
+	go mgr.HandleOffer("ctrl-in", signaling.OfferPayload{SDP: offer.SDP, PIN: "1234"}, rec.reply)
+	select {
+	case a := <-rec.answers:
+		if err := pc.SetRemoteDescription(webrtc.SessionDescription{
+			Type: webrtc.SDPTypeAnswer, SDP: a.SDP,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("no answer within 10s")
+	}
+	go func() {
+		for {
+			select {
+			case c := <-rec.ice:
+				_ = pc.AddICECandidate(webrtc.ICECandidateInit{Candidate: c.Candidate})
+			case <-time.After(20 * time.Second):
+				return
+			}
+		}
+	}()
+	select {
+	case <-opened:
+	case <-time.After(15 * time.Second):
+		t.Fatal("datachannel did not open")
+	}
+	return dc, rec
+}
+
+func TestSessionInputEvents(t *testing.T) {
+	events := make(chan input.Event, 16)
+	dc, _ := inputLoopback(t, session.Config{
+		Injector: input.InjectorFunc(func(ev input.Event) error {
+			events <- ev
+			return nil
+		}),
+		Mode: signaling.ModeManaged,
+	})
+
+	for _, msg := range []string{
+		`{"kind":"mousemove","x":0.25,"y":0.75}`,
+		`{"kind":"mousedown","button":2}`,
+		`{"kind":"keydown","key":"KeyA"}`,
+		`this is not json`,
+	} {
+		if err := dc.SendText(msg); err != nil {
+			t.Fatalf("send %q: %v", msg, err)
+		}
+	}
+
+	want := []input.Event{
+		{Kind: "mousemove", X: 0.25, Y: 0.75},
+		{Kind: "mousedown", Button: 2},
+		{Kind: "keydown", Key: "KeyA"},
+	}
+	for i, w := range want {
+		got := <-events
+		if got != w {
+			t.Fatalf("event %d = %+v, want %+v", i, got, w)
+		}
+	}
+	// The malformed frame must not appear as an injected event.
+	select {
+	case ev := <-events:
+		t.Fatalf("malformed frame injected: %+v", ev)
+	case <-time.After(700 * time.Millisecond):
+	}
+}
+
+func TestSessionInputDeniedOnAssisted(t *testing.T) {
+	events := make(chan input.Event, 4)
+	dc, _ := inputLoopback(t, session.Config{
+		Injector: input.InjectorFunc(func(ev input.Event) error {
+			events <- ev
+			return nil
+		}),
+		// Mode defaults to assisted; AllowInput unset.
+	})
+
+	if err := dc.SendText(`{"kind":"mousemove","x":0.1,"y":0.1}`); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-events:
+		t.Fatalf("input must be denied on assisted host, injected %+v", ev)
+	case <-time.After(700 * time.Millisecond):
 	}
 }

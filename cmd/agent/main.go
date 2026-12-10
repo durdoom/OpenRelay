@@ -15,8 +15,10 @@ import (
 
 	"openrelay/agent/client"
 	"openrelay/agent/identity"
+	"openrelay/agent/input"
 	"openrelay/agent/session"
 	"openrelay/internal/logging"
+	"openrelay/internal/signaling"
 	"openrelay/internal/version"
 )
 
@@ -29,14 +31,16 @@ func main() {
 
 func run() error {
 	var (
-		server   = flag.String("server", "", "signaling URL, e.g. ws://host:8080/ws (env OR_AGENT_SERVER)")
-		stateDir = flag.String("state", "", "agent state directory (default ./agent-state; env OR_AGENT_STATE)")
-		name     = flag.String("name", "", "device name (default hostname; env OR_AGENT_NAME)")
-		logLevel = flag.String("log-level", "info", "debug|info|warn|error")
-		pin      = flag.String("pin", "", "pairing PIN for view sessions (default: generated, printed once)")
-		fps      = flag.Int("fps", 15, "screen capture frame rate")
-		quality  = flag.Int("jpeg-quality", 70, "JPEG quality 1..100")
-		showVer  = flag.Bool("version", false, "print version and exit")
+		server     = flag.String("server", "", "signaling URL, e.g. ws://host:8080/ws (env OR_AGENT_SERVER)")
+		stateDir   = flag.String("state", "", "agent state directory (default ./agent-state; env OR_AGENT_STATE)")
+		name       = flag.String("name", "", "device name (default hostname; env OR_AGENT_NAME)")
+		logLevel   = flag.String("log-level", "info", "debug|info|warn|error")
+		pin        = flag.String("pin", "", "pairing PIN for view sessions (default: generated, printed once)")
+		fps        = flag.Int("fps", 15, "screen capture frame rate")
+		quality    = flag.Int("jpeg-quality", 70, "JPEG quality 1..100")
+		mode       = flag.String("mode", signaling.ModeAssisted, "device mode: managed or assisted (ADR-004)")
+		allowInput = flag.Bool("allow-input", false, "enable input control on an ASSISTED host (managed hosts always have it)")
+		showVer    = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
 	if *showVer {
@@ -76,15 +80,27 @@ func run() error {
 	if pairingPIN == "" {
 		pairingPIN = generatedPIN()
 	}
+	if *mode != signaling.ModeManaged && *mode != signaling.ModeAssisted {
+		return fmt.Errorf("-mode must be %q or %q", signaling.ModeManaged, signaling.ModeAssisted)
+	}
+	injector := input.NewInjector()
+	if injector == nil {
+		log = log.With("input", "unavailable on this platform")
+	}
+	inputEnabled := injector != nil && (*mode == signaling.ModeManaged || *allowInput)
 	mgr := session.NewManager(session.Config{
-		PIN:     pairingPIN,
-		FPS:     *fps,
-		Quality: *quality,
-		Log:     log,
+		PIN:        pairingPIN,
+		FPS:        *fps,
+		Quality:    *quality,
+		Log:        log,
+		Injector:   injector,
+		Mode:       *mode,
+		AllowInput: *allowInput,
 	})
 
 	log.Info("agent starting",
-		"version", version.String(), "server", *server, "device", id.DeviceID, "name", id.Name)
+		"version", version.String(), "server", *server, "device", id.DeviceID, "name", id.Name,
+		"mode", *mode, "input", map[bool]string{true: "enabled", false: "disabled"}[inputEnabled])
 	log.Info("pairing PIN (needed by the controller to start a view session)",
 		"pin", pairingPIN, "source", map[bool]string{true: "-pin flag", false: "generated"}[*pin != ""])
 
@@ -94,6 +110,7 @@ func run() error {
 		ServerURL: *server,
 		Identity:  id,
 		Platform:  runtime.GOOS,
+		Mode:      *mode,
 		Log:       log,
 		Manager:   mgr,
 	}).Run(ctx)

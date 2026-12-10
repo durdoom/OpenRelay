@@ -41,8 +41,11 @@ type Options struct {
 	ServerURL string
 	Identity  *identity.Identity
 	Platform  string
-	Log       *slog.Logger
-	Dialer    Dialer
+	// Mode is the device mode advertised in hello (ADR-004): "managed" or
+	// "assisted". Empty = assisted.
+	Mode   string
+	Log    *slog.Logger
+	Dialer Dialer
 	// Manager runs view sessions (M1). When nil, media signaling is logged
 	// and ignored (used by older tests).
 	Manager *session.Manager
@@ -142,6 +145,7 @@ func (c *Client) session(ctx context.Context) error {
 			DeviceID: c.opts.Identity.DeviceID,
 			Name:     c.opts.Identity.Name,
 			Platform: c.opts.Platform,
+			Mode:     c.opts.Mode,
 			Proto:    signaling.ProtoVersion,
 		}),
 	}

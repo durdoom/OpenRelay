@@ -16,7 +16,7 @@ import (
 // DeviceStore persists the device registry; the hub updates it when hosts
 // register. Implementations must tolerate concurrent calls.
 type DeviceStore interface {
-	UpsertHost(ctx context.Context, id, name, platform string) error
+	UpsertHost(ctx context.Context, id, name, platform, mode string) error
 }
 
 // session is one registered connection.
@@ -25,6 +25,7 @@ type session struct {
 	role     string
 	name     string
 	platform string
+	mode     string
 	conn     Conn
 }
 
@@ -71,16 +72,16 @@ func (h *Hub) HandleConn(ctx context.Context, conn Conn) {
 	defer h.unregister(s)
 
 	if s.role == RoleHost && h.store != nil {
-		go h.storeDevice(s.id, s.name, s.platform)
+		go h.storeDevice(s.id, s.name, s.platform, s.mode)
 	}
 
 	h.readLoop(ctx, s)
 }
 
-func (h *Hub) storeDevice(id, name, platform string) {
+func (h *Hub) storeDevice(id, name, platform, mode string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := h.store.UpsertHost(ctx, id, name, platform); err != nil {
+	if err := h.store.UpsertHost(ctx, id, name, platform, mode); err != nil {
 		h.log.Warn("device upsert failed", "device", id, "err", err)
 	}
 }
@@ -134,6 +135,7 @@ func (h *Hub) handshake(conn Conn) (*session, *Envelope, error) {
 		role:     hp.Role,
 		name:     hp.Name,
 		platform: hp.Platform,
+		mode:     hp.Mode,
 		conn:     conn,
 	}, welcome, nil
 }
