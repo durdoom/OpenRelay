@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -9,6 +10,8 @@ import (
 	"testing"
 
 	"openrelay/internal/metrics"
+	"openrelay/internal/signaling"
+	"openrelay/internal/store"
 )
 
 func TestHealthz(t *testing.T) {
@@ -79,5 +82,54 @@ func TestWebUIRoutes(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("POST / must be 405, got %d", resp.StatusCode)
+	}
+}
+
+// stubRegistry serves canned devices; online flags come from the hub.
+type stubRegistry struct{ devices []store.Device }
+
+func (s *stubRegistry) ListDevices(_ context.Context) ([]store.Device, error) {
+	return s.devices, nil
+}
+
+func TestDevicesEndpoint(t *testing.T) {
+	hub := signaling.NewHub(nil, nil, nil)
+	reg := &stubRegistry{devices: []store.Device{
+		{ID: "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", Name: "desktop", Platform: "windows", Mode: "managed"},
+		{ID: "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", Name: "laptop", Platform: "linux", Mode: "assisted"},
+	}}
+	srv := httptest.NewServer(NewRouter(Deps{Hub: hub, Metrics: metrics.New(), Registry: reg}))
+	t.Cleanup(srv.Close)
+
+	resp, err := http.Get(srv.URL + "/api/devices")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	var got []deviceView
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("want 2 devices, got %d", len(got))
+	}
+	if got[0].Name != "desktop" || got[0].Online {
+		t.Fatalf("device[0] = %+v (must be offline)", got[0])
+	}
+}
+
+func TestDevicesEndpointNoRegistry(t *testing.T) {
+	srv := httptest.NewServer(NewRouter(Deps{}))
+	t.Cleanup(srv.Close)
+	resp, err := http.Get(srv.URL + "/api/devices")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503", resp.StatusCode)
 	}
 }

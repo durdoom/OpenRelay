@@ -74,7 +74,7 @@ func run() error {
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           httpapi.NewRouter(httpapi.Deps{Hub: hub, Metrics: met}),
+		Handler:           httpapi.NewRouter(httpapi.Deps{Hub: hub, Metrics: met, Registry: st}),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

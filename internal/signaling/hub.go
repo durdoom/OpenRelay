@@ -257,6 +257,15 @@ func (h *Hub) lookup(id string) *session {
 	return h.controllers[id]
 }
 
+// IsOnline reports whether a device currently has a live signaling session.
+func (h *Hub) IsOnline(id string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	_, host := h.hosts[id]
+	_, controller := h.controllers[id]
+	return host || controller
+}
+
 // reject writes an error envelope back to conn, referencing the original
 // message id when present. Write errors are ignored: the connection is dying
 // anyway.

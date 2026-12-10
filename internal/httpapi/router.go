@@ -3,6 +3,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"io/fs"
 	"net/http"
@@ -14,13 +15,20 @@ import (
 
 	"openrelay/internal/metrics"
 	"openrelay/internal/signaling"
+	"openrelay/internal/store"
 	"openrelay/internal/webui"
 )
 
+// DeviceRegistry lists known devices; the store implements it.
+type DeviceRegistry interface {
+	ListDevices(ctx context.Context) ([]store.Device, error)
+}
+
 // Deps bundles the collaborators the HTTP layer needs.
 type Deps struct {
-	Hub     *signaling.Hub
-	Metrics *metrics.Metrics
+	Hub      *signaling.Hub
+	Metrics  *metrics.Metrics
+	Registry DeviceRegistry
 }
 
 // NewRouter builds the root http.Handler.
@@ -34,9 +42,49 @@ func NewRouter(d Deps) http.Handler {
 
 	r.Get("/healthz", handleHealthz)
 	r.Get("/stats", handleStats(d.Metrics))
+	r.Get("/api/devices", handleDevices(d.Registry, d.Hub))
 	r.Get("/ws", handleWS(d.Hub))
 	r.NotFound(handleWebUI())
 	return r
+}
+
+// deviceView is the JSON shape of /api/devices entries. Only aggregate,
+// non-sensitive fields leave the server.
+type deviceView struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Platform string `json:"platform"`
+	Mode     string `json:"mode"`
+	Online   bool   `json:"online"`
+}
+
+func handleDevices(reg DeviceRegistry, hub *signaling.Hub) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if reg == nil {
+			http.Error(w, "registry unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		devices, err := reg.ListDevices(r.Context())
+		if err != nil {
+			http.Error(w, "list devices failed", http.StatusInternalServerError)
+			return
+		}
+		view := make([]deviceView, 0, len(devices))
+		for _, d := range devices {
+			online := false
+			if hub != nil {
+				online = hub.IsOnline(d.ID)
+			}
+			view = append(view, deviceView{
+				ID:       d.ID,
+				Name:     d.Name,
+				Platform: d.Platform,
+				Mode:     d.Mode,
+				Online:   online,
+			})
+		}
+		writeJSON(w, http.StatusOK, view)
+	}
 }
 
 func handleHealthz(w http.ResponseWriter, _ *http.Request) {
