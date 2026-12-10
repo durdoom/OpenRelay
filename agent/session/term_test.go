@@ -2,6 +2,7 @@ package session_test
 
 import (
 	"encoding/json"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -43,6 +44,9 @@ func TestSessionTerminalRoundtrip(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns a real shell")
 	}
+	if runtime.GOOS != "windows" {
+		t.Skip("ConPTY terminal is Windows-only; the stub answers term-denied")
+	}
 	_, dcs, _ := loopback(t, sessionCfgTerm(), []string{"or-term"})
 	dc := dcs["or-term"]
 
@@ -75,6 +79,9 @@ func TestSessionTerminalRoundtrip(t *testing.T) {
 func TestSessionTerminalDenied(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns a real shell path (denied before start)")
+	}
+	if runtime.GOOS != "windows" {
+		t.Skip("exercises the Windows ConPTY start path")
 	}
 	cfg := sessionCfgTerm()
 	cfg.Mode = signaling.ModeAssisted
