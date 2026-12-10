@@ -248,6 +248,36 @@ func TestTextUnavailableSendsOneNote(t *testing.T) {
 	}
 }
 
+// TestKeyDownTextPreferred proves the ADR-006 §1 keydown-with-code-point
+// extension: when the controller resolves the character (modifier state
+// included), it is committed as-is; the physical-code table is only the
+// fallback for codes without text.
+func TestKeyDownTextPreferred(t *testing.T) {
+	rec := &recorder{ready: true}
+	clock := newManualClock()
+	var notes []string
+	m := newTestMapper(rec, clock, &notes)
+
+	mustInject(t, m, input.Event{Kind: input.KindKeyDown, Key: "KeyA", Text: "Ж"})
+	if len(rec.calls) != 1 || rec.calls[0] != `text("Ж")` {
+		t.Fatalf("calls = %v, want text(\"Ж\")", rec.calls)
+	}
+	// Shifted punctuation has no physical-code mapping but arrives fine
+	// with its code point.
+	mustInject(t, m, input.Event{Kind: input.KindKeyDown, Key: "Digit1", Text: "!"})
+	if len(rec.calls) != 2 || rec.calls[1] != `text("!")` {
+		t.Fatalf("calls = %v, want text(\"!\")", rec.calls)
+	}
+	if len(notes) != 0 {
+		t.Fatalf("notes = %v, want none", notes)
+	}
+	// No text → fallback table still works.
+	mustInject(t, m, input.Event{Kind: input.KindKeyDown, Key: "Space"})
+	if len(rec.calls) != 3 || rec.calls[2] != `text(" ")` {
+		t.Fatalf("calls = %v, want text(\" \")", rec.calls)
+	}
+}
+
 func TestRightButtonRejected(t *testing.T) {
 	rec := &recorder{ready: true}
 	clock := newManualClock()

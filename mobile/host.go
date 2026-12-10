@@ -293,6 +293,18 @@ func (h *Host) HandleAction(data []byte, apkCachePath string) []byte {
 	return dispatchAction(data, apkCachePath, log, ex)
 }
 
+// DispatchAction implements session.DeviceActions: §5 action envelopes
+// arriving on the media DataChannel route here through the shared
+// session core. The APK cache path is empty until file transfer lands —
+// install-apk answers with an explicit error envelope until then
+// (never silently, ADR-006 §5).
+func (h *Host) DispatchAction(req []byte) []byte {
+	h.mu.Lock()
+	log, ex := h.log, h.executor
+	h.mu.Unlock()
+	return dispatchAction(req, "", log, ex)
+}
+
 // currentManager returns the live session manager, or nil.
 func (h *Host) currentManager() *session.Manager {
 	h.mu.Lock()
@@ -342,14 +354,15 @@ func (h *Host) withListener(fn func(l EventListener)) {
 // the control service state at grant time). Mode is always assisted.
 func (h *Host) newManagerLocked() *session.Manager {
 	return session.NewManager(session.Config{
-		PasswordHash: h.pwHash,
-		FPS:          int(h.fps),
-		Quality:      int(h.quality),
-		Log:          h.log,
-		Source:       h.source,
-		Injector:     h.adapter,
-		Mode:         signaling.ModeAssisted,
-		AllowInput:   h.control,
+		PasswordHash:  h.pwHash,
+		FPS:           int(h.fps),
+		Quality:       int(h.quality),
+		Log:           h.log,
+		Source:        h.source,
+		Injector:      h.adapter,
+		DeviceActions: h,
+		Mode:          signaling.ModeAssisted,
+		AllowInput:    h.control,
 	})
 }
 

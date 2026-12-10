@@ -28,10 +28,12 @@
 // and input control is granted per share, only while the accessibility
 // control service is on.
 //
-// Known gap (recorded for the milestone review): agent/session parses
-// every DataChannel text frame as an input event, so the §5 action
-// envelopes and the §1 keydown-with-code-point extension need a one-line
-// routing hook in the Go core before they reach DispatchAction /
-// pointerMapper over the wire. The API here is final; the hook is the
-// only remaining wiring work.
+// Host-side wiring status: the session core routes §5 action envelopes
+// ({"kind":"action"}) and the §1 keydown-with-code-point extension
+// (input events with "text") through Host.DispatchAction and the pointer
+// mapper respectively. What remains for the M7 finalization milestone is
+// the controller side — the web client does not yet send action
+// envelopes or resolved code points (the physical-code table above stays
+// the fallback), and install-apk needs the file-transfer path (an
+// explicit error envelope is returned until then).
 package mobile

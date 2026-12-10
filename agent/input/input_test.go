@@ -16,6 +16,8 @@ func TestParseEventValid(t *testing.T) {
 		{`{"kind":"wheel","dy":-120,"dx":0}`, Event{Kind: "wheel", DY: -120}},
 		{`{"kind":"keydown","key":"KeyA"}`, Event{Kind: "keydown", Key: "KeyA"}},
 		{`{"kind":"keyup","key":"ArrowLeft"}`, Event{Kind: "keyup", Key: "ArrowLeft"}},
+		{`{"kind":"keydown","key":"KeyA","text":"Ж"}`, Event{Kind: "keydown", Key: "KeyA", Text: "Ж"}},
+		{`{"kind":"keydown","key":"Digit1","text":"!"}`, Event{Kind: "keydown", Key: "Digit1", Text: "!"}},
 	}
 	for _, c := range cases {
 		got, err := ParseEvent([]byte(c.json))
@@ -40,6 +42,10 @@ func TestParseEventInvalid(t *testing.T) {
 		`{"kind":"wheel"}`,
 		`{"kind":"keydown"}`,
 		`{"kind":"keydown","key":""}`,
+		// §1 keydown-with-code-point guards.
+		`{"kind":"keydown","key":"KeyA","text":"` + strings.Repeat("ж", 40) + `"}`,
+		`{"kind":"keyup","key":"KeyA","text":"x"}`,
+		`{"kind":"keydown","key":"KeyA","text":"line\u000abreak"}`,
 	}
 	for _, j := range cases {
 		if _, err := ParseEvent([]byte(j)); err == nil {

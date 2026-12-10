@@ -7,6 +7,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,13 @@ type Config struct {
 	// Injector applies controller input events (M2, ADR-004). nil = no
 	// input control on this host.
 	Injector input.Injector
+	// DeviceActions, when set, receives {"kind":"action"} DataChannel
+	// envelopes (ADR-006 §5) and returns the action-result JSON. Actions
+	// are gated by the session password; they do not require input
+	// consent — the executor owns its policy (allowlists, system
+	// dialogs). nil disables actions; attempts still get an explicit
+	// error envelope.
+	DeviceActions DeviceActions
 	// Mode is this device's mode: "managed" or "assisted" ("" = assisted).
 	// Input control requires managed mode, or assisted + AllowInput.
 	Mode string
@@ -54,6 +62,18 @@ type Config struct {
 	// operator's informed consent at the console).
 	AllowInput bool
 }
+
+// DeviceActions routes ADR-006 §5 device-action envelopes to the host
+// executor. Implemented by the Android host core (mobile.DispatchAction);
+// implementations must be safe for concurrent use.
+type DeviceActions interface {
+	DispatchAction(req []byte) (result []byte)
+}
+
+// maxActionBytes bounds one action envelope. Legitimate §5 actions
+// (device-info, open-intent, show-notification, install manifests) are
+// far smaller; the cap only stops junk before parsing.
+const maxActionBytes = 64 * 1024
 
 // Manager serializes session offers and owns the active media session.
 type Manager struct {
@@ -71,13 +91,15 @@ type Manager struct {
 type activeSession struct {
 	peerID   string
 	pc       *webrtc.PeerConnection
-	cancel   context.CancelFunc // stops the capture loop
-	done     chan struct{}      // closed when the capture loop exited
+	dc       *webrtc.DataChannel // set on controller-created channel; action replies
+	cancel   context.CancelFunc  // stops the capture loop
+	done     chan struct{}       // closed when the capture loop exited
 	remoteOK bool
 	pending  []webrtc.ICECandidateInit
 	inputOK  bool // input control authorized for this session
 	events   atomic.Int64
 	bad      atomic.Int64 // malformed/injected-failed events
+	actions  atomic.Int64 // §5 action envelopes received
 }
 
 // NewManager builds a Manager with defaults for zero fields.
@@ -199,9 +221,12 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 	// here while SetRemoteDescription applies the offer.
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		m.log.Info("data channel created by controller", "from", from, "label", dc.Label())
-		// Input events arrive as text frames; media is binary-only
-		// outbound (ADR-004). Registered before open; events cannot arrive
-		// earlier.
+		m.mu.Lock()
+		act.dc = dc
+		m.mu.Unlock()
+		// Input events and §5 action envelopes arrive as text frames;
+		// media is binary-only outbound (ADR-004). Registered before
+		// open; events cannot arrive earlier.
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 			if !msg.IsString {
 				return
@@ -289,10 +314,15 @@ func (m *Manager) stream(act *activeSession, dc *webrtc.DataChannel) {
 	}()
 }
 
-// handleInput parses and applies one text-frame input event. Events are
-// counted (even when denied) so the session-close log carries an audit
-// trail (ADR-004).
+// handleInput parses and applies one text-frame DataChannel message:
+// either an ADR-006 §5 device-action envelope or an ADR-004 input event.
+// Events are counted (even when denied) so the session-close log carries
+// an audit trail (ADR-004).
 func (m *Manager) handleInput(act *activeSession, data []byte) {
+	if kind, ok := peekKind(data); ok && kind == "action" {
+		m.handleAction(act, data)
+		return
+	}
 	ev, err := input.ParseEvent(data)
 	if err != nil {
 		act.bad.Add(1)
@@ -309,6 +339,52 @@ func (m *Manager) handleInput(act *activeSession, data []byte) {
 		act.bad.Add(1)
 		m.log.Debug("inject failed", "from", act.peerID, "kind", ev.Kind, "err", err)
 	}
+}
+
+// handleAction routes one §5 action envelope to the device executor and
+// answers with its action-result on the same DataChannel. Actions are
+// available inside the password-gated session without input consent: the
+// executor owns its policy (allowlists, system dialogs).
+func (m *Manager) handleAction(act *activeSession, data []byte) {
+	act.actions.Add(1)
+	if len(data) > maxActionBytes {
+		act.bad.Add(1)
+		m.log.Warn("action envelope too large", "from", act.peerID, "bytes", len(data))
+		return // no reply to oversized junk
+	}
+	if m.cfg.DeviceActions == nil {
+		act.bad.Add(1)
+		m.log.Warn("device action unsupported on this host", "from", act.peerID)
+		m.replyAction(act, []byte(`{"kind":"action-result","id":"","ok":false,"error":"actions-unsupported"}`))
+		return
+	}
+	m.replyAction(act, m.cfg.DeviceActions.DispatchAction(data))
+}
+
+// replyAction writes one action-result text frame back to the controller.
+func (m *Manager) replyAction(act *activeSession, result []byte) {
+	m.mu.Lock()
+	dc := act.dc
+	m.mu.Unlock()
+	if dc == nil || len(result) == 0 {
+		return
+	}
+	if err := dc.SendText(string(result)); err != nil {
+		m.log.Debug("action reply failed", "from", act.peerID, "err", err)
+	}
+}
+
+// peekKind decodes only the envelope kind field. Input events and action
+// envelopes share the text-framed channel; a frame without a parseable
+// kind falls through to the input path for its error message.
+func peekKind(data []byte) (string, bool) {
+	var probe struct {
+		Kind string `json:"kind"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return "", false
+	}
+	return probe.Kind, probe.Kind != ""
 }
 
 // HandleICE adds a controller candidate to the active session. Candidates
@@ -380,6 +456,7 @@ func (m *Manager) closeLocked(reason string) {
 	m.log.Info("session closed",
 		"from", act.peerID, "reason", reason,
 		"input_events", act.events.Load(), "input_bad", act.bad.Load(),
+		"actions", act.actions.Load(),
 		"offers_rate_limited_total", m.rateLimited.Load())
 	go func(pc *webrtc.PeerConnection) {
 		_ = pc.Close()

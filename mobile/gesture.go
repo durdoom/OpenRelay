@@ -219,6 +219,12 @@ func (m *pointerMapper) keyDown(ev input.Event) error {
 		m.noteOnce(noteTextUnavailable)
 		return nil
 	}
+	// ADR-006 §1 keydown-with-code-point: the controller sends the
+	// resolved character when it knows it (modifier state included);
+	// the physical-code table is the fallback.
+	if ev.Text != "" {
+		return m.sink.commitText(ev.Text)
+	}
 	text, ok := keyText(ev.Key)
 	if !ok {
 		m.noteOnce(noteKeyUnsupported + ":" + ev.Key)

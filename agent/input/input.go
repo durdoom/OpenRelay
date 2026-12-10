@@ -7,6 +7,8 @@ package input
 import (
 	"encoding/json"
 	"fmt"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Event kinds.
@@ -36,10 +38,19 @@ type Event struct {
 	DX     int     `json:"dx,omitempty"`
 	DY     int     `json:"dy,omitempty"`
 	Key    string  `json:"key,omitempty"`
+	// Text carries the resolved code point for keydown (ADR-006 §1
+	// keydown-with-code-point): the exact character the controller meant,
+	// including modifier state, for hosts with text input (the Android
+	// IME). Desktop injectors ignore it and map Key instead.
+	Text string `json:"text,omitempty"`
 }
 
 // maxEventBytes bounds one text frame; legitimate events are tiny.
 const maxEventBytes = 512
+
+// maxTextBytes bounds the keydown code point (ADR-006 §1): single runes
+// are the norm, short strings cover composed input.
+const maxTextBytes = 64
 
 // ParseEvent decodes and validates one input event from a text frame.
 func ParseEvent(data []byte) (Event, error) {
@@ -66,6 +77,19 @@ func ParseEvent(data []byte) (Event, error) {
 	case KindKeyDown, KindKeyUp:
 		if ev.Key == "" {
 			return Event{}, fmt.Errorf("missing key")
+		}
+		if ev.Text != "" {
+			if !utf8.ValidString(ev.Text) || len(ev.Text) > maxTextBytes {
+				return Event{}, fmt.Errorf("text must be valid UTF-8 up to %d bytes", maxTextBytes)
+			}
+			for _, r := range ev.Text {
+				if unicode.IsControl(r) {
+					return Event{}, fmt.Errorf("text must not contain control characters")
+				}
+			}
+			if ev.Kind != KindKeyDown {
+				return Event{}, fmt.Errorf("text is only valid on keydown")
+			}
 		}
 	default:
 		return Event{}, fmt.Errorf("unknown kind %q", ev.Kind)

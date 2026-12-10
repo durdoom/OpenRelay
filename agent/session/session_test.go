@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -315,6 +316,77 @@ func TestSessionOfferBudget(t *testing.T) {
 	}
 	if rateLimited != 2 {
 		t.Fatalf("rate-limited replies %d, want 2", rateLimited)
+	}
+}
+
+// actionExecutorStub adapts a function to session-style device actions.
+type actionExecutorStub func(req []byte) []byte
+
+// DispatchAction implements session.DeviceActions.
+func (f actionExecutorStub) DispatchAction(req []byte) []byte { return f(req) }
+
+// TestSessionActionRouting proves §5 action envelopes reach the device
+// executor and the action-result comes back on the same DataChannel;
+// a host without an executor still answers with an explicit error
+// envelope, never silence (ADR-006 §5).
+func TestSessionActionRouting(t *testing.T) {
+	exec := actionExecutorStub(func(req []byte) []byte {
+		if !strings.Contains(string(req), `"device-info"`) {
+			t.Errorf("executor got unexpected payload: %s", req)
+		}
+		return []byte(`{"kind":"action-result","id":"n-1","ok":true}`)
+	})
+	dc, _ := inputLoopback(t, session.Config{
+		DeviceActions: exec,
+		Mode:          signaling.ModeManaged,
+		Injector:      input.InjectorFunc(func(input.Event) error { return nil }),
+	})
+	results := make(chan string, 4)
+	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if msg.IsString {
+			results <- string(msg.Data)
+		}
+	})
+	if err := dc.SendText(`{"kind":"action","id":"n-1","action":"device-info","payload":{}}`); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-results:
+		if !strings.Contains(r, `"id":"n-1"`) || !strings.Contains(r, `"ok":true`) {
+			t.Fatalf("result %s", r)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("no action result within 15s")
+	}
+}
+
+// TestSessionActionUnsupported proves the explicit error envelope when
+// the host has no action executor (desktop today).
+func TestSessionActionUnsupported(t *testing.T) {
+	dc, _ := inputLoopback(t, session.Config{
+		Mode:     signaling.ModeManaged,
+		Injector: input.InjectorFunc(func(input.Event) error { return nil }),
+	})
+	results := make(chan string, 4)
+	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if msg.IsString {
+			results <- string(msg.Data)
+		}
+	})
+	if err := dc.SendText(`{"kind":"action","id":"n-9","action":"open-intent","payload":{"uri":"https://x"}}`); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-results:
+		if !strings.Contains(r, `"error":"actions-unsupported"`) {
+			t.Fatalf("result %s", r)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("no unsupported-result within 15s")
+	}
+	// Input events still flow on the same channel (routing passthrough).
+	if err := dc.SendText(`{"kind":"keydown","key":"KeyA","text":"x"}`); err != nil {
+		t.Fatal(err)
 	}
 }
 
