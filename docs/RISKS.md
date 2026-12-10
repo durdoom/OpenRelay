@@ -3,6 +3,26 @@
 Updated every milestone. "Accepted" means consciously shipped in that
 milestone with a scheduled fix.
 
+## M3a
+
+- **TOFU first-use trust.** Whoever connects with an unregistered device id
+  first binds their key to it. For LAN-single-owner use this is acceptable;
+  the operator audits new devices via the `device key registered (first
+  use)` log line. A proper first-pairing token plus admin-plane key reset
+  land with M3c.
+- **Password plaintext at rest on the host.** `<state>/password.json`
+  (0600) deliberately stores the plaintext so the operator can recover it
+  on restart; the file sits next to `agent.json`, which already holds the
+  Ed25519 seed — anyone able to read one owns the host anyway.
+- **No online rate limiting yet.** Argon2id costs the host ~100 ms per
+  offer; a hostile LAN peer could spam offers to burn CPU. Dedicated
+  signaling + auth rate limits are M3b, together with TLS.
+- **Operator-set passwords.** `-password hunter2` defeats the entropy of
+  the generated default; the README warns, the tool does not police.
+- **`-pin` alias.** Existing scripts keep working, but 6-digit passwords
+  through argon2id are still weak secrets; the deprecation warning asks
+  operators to move to `-password`.
+
 ## M2
 
 - **PIN guards typing now.** Whoever holds the pairing PIN can control a

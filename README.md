@@ -4,11 +4,12 @@ Self-hosted remote desktop for one technical owner: your machines
 (**managed**) and your relatives' machines (**assisted**), all through your
 own server. No third-party cloud, no telemetry, no accounts.
 
-**Status: M2 — view + input control, works.** Screen streaming over WebRTC
-(encrypted end to end) plus mouse/keyboard injection on Windows hosts, gated
-by a pairing PIN and the managed/assisted consent rules (ADR-004). Roadmap:
-M3 security hardening (device keys, argon2id passwords, TLS autocert, admin
-UI) → M4 terminal / files / audio / recording → M5 more host platforms → M6
+**Status: M3a — hardened access, works.** Screen streaming over WebRTC
+(encrypted end to end) plus mouse/keyboard injection on Windows hosts,
+gated by **argon2id device passwords** and **key-authenticated device
+registration** (ADR-004 consent rules, ADR-005). Roadmap: M3b TLS
+autocert + rate limiting → M3c admin plane (TOTP, audit log) → M4
+terminal / files / audio / recording → M5 more host platforms → M6
 stretch.
 
 - Docs: [ADRs](docs/adr/), [security model](docs/SECURITY.md),
@@ -40,6 +41,13 @@ stretch.
   **managed** hosts accept input for PIN-valid sessions; **assisted** hosts
   require the operator's explicit `-allow-input` consent flag. Enablement
   and event counts are audit-logged on the host.
+- **Hardened access (M3a)**: the pairing PIN is gone. Each host has a
+  **device password** verified with **argon2id** — the hash lives only in
+  the host's state dir, offers carry the plaintext through the opaque
+  relay ([ADR-005](docs/adr/ADR-005-m3a-passwords-keys.md)). Devices
+  **register their Ed25519 key on first connect** (TOFU, audited) and
+  **sign a per-connection challenge** on every later connect — a stolen
+  device id alone is worthless. `-pin` remains a deprecated alias.
 - **Signaling protocol v1** (ADR-001): JSON envelopes over WebSocket,
   `hello/welcome/offer/answer/ice/bye/ctrl/error`, opaque relay of SDP/ICE,
   reconnect-replaces-session semantics.
@@ -61,13 +69,15 @@ Second terminal — a host agent:
 
     ./bin/openrelay-agent -server ws://127.0.0.1:8080/ws -state ./agent-state -name my-laptop -mode managed
 
+Note the **device password** in the agent log (generated once, stored in
+`agent-state/password.json`; set your own with `-password`).
+
 ### Demo (view and control a real screen)
 
-1. Start the server and the agent as above; note the **pairing PIN** in the
-   agent log.
+1. Start the server and the agent as above.
 2. Open **http://127.0.0.1:8080/** — the device list shows `my-laptop`
-   (online dot, mode). Press **View**, enter the PIN, and the host's live
-   screen starts streaming to the canvas.
+   (online dot, mode). Press **View**, enter the **device password**, and
+   the host's live screen starts streaming to the canvas.
 3. **View-only is the default**: nothing you click reaches the host until
    you press **Control: off**. While control is on, a red **CONTROL** badge
    is shown, your clicks/keys go to the host (the agent logs
@@ -78,18 +88,20 @@ Second terminal — a host agent:
 5. **Disconnect** ends the session (`bye` → the agent stops capturing).
 6. Check **http://127.0.0.1:8080/stats** — gauges for hosts/controllers and
    relayed signaling messages.
-7. Kill the agent mid-run and restart it — it reconnects and the server
-   replaces the stale session (ADR-001 rule 2).
+7. Kill the agent mid-run and restart it — it reconnects, **signs the
+   server's challenge with its device key**, and the server replaces the
+   stale session (ADR-001 rule 2). Watch the logs: `device authenticated`.
 8. `./data/openrelay.db` is the whole server state; stop the server and copy
    the file to back everything up.
 
-Agent flags worth knowing: `-pin` (fix the PIN instead of generating),
-`-fps` (default 15), `-jpeg-quality` (default 70), `-mode`
-(`managed`|`assisted`, default assisted), `-allow-input` (enable input
-control on an assisted host — the operator's explicit consent).
+Agent flags worth knowing: `-password` (device password; default:
+generated once and stored in `<state>/password.json`), `-fps` (default
+15), `-jpeg-quality` (default 70), `-mode` (`managed`|`assisted`, default
+assisted), `-allow-input` (enable input control on an assisted host — the
+operator's explicit consent), `-pin` (deprecated alias for `-password`).
 
-> ⚠ M2 is LAN-only by design: the PIN now guards typing into the host, but
-> transport security (TLS) and device authentication arrive in M3.
+> ⚠ Transport security (TLS) and rate limiting arrive in M3b; run LAN-only
+> until then (see [RISKS.md](docs/RISKS.md)).
 
 ### Docker compose (dev)
 

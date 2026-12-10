@@ -71,3 +71,23 @@ is future work; Windows only (other platforms cannot inject yet); wheel and
 mouse-button range checks exist but injection itself trusts the desktop
 session the agent runs in.
 
+## STRIDE-lite review — M3a (passwords + key-authenticated registration)
+
+Scope: argon2id device passwords replacing the pairing PIN (ADR-005);
+Ed25519 hello-key binding, TOFU registration, and per-connection
+challenge/response for hosts.
+
+| Category | Current state | Disposition |
+| --- | --- | --- |
+| Spoofing | hello enforces id = sha256(pubkey)[:16]; known devices sign a fresh per-connection challenge; key mismatch rejected with a WARN audit line and never displaces the owner | closed for registered devices; TOFU first-use registration is the accepted residual (see RISKS) |
+| Tampering | offers carry the password through the DTLS-protected session later; the password check is argon2id with constant-time comparison on the host | OK |
+| Repudiation | host audit: password source at start, `device key registered (first use)` on the server at TOFU, `device authenticated` per connect; denials log `bad-password` | OK; admin plane (M3c) moves audit into SQLite |
+| Information disclosure | password hash never leaves the host; plaintext transits only inside the offer envelope (relayed opaquely, not logged, not stored); password.json is 0600 | plaintext-at-rest is the documented trade-off (0600 file already holds the device seed) |
+| Denial of service | unchanged: a hostile controller can still spam hellos/offers; argon2id verification costs the host ~100 ms per offer — a flood of offers is a new, mild CPU vector | rate limiting lands in M3b |
+| Elevation of privilege | guessing now means cracking argon2id: the secret never leaves the host and defaults to a 12-char unambiguous password (~70 bits); there is no online oracle that leaks faster than the host's verify rate | operator-set weak passwords are the residual; README says so |
+
+M3a-specific accepted risks: TOFU trusts the first-seen key binding
+(operator audits from logs); `-pin` alias keeps existing scripts working
+through the same argon2id pipeline; TLS still pending (M3b) — LAN-only
+until then.
+
