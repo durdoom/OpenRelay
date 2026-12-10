@@ -61,22 +61,26 @@ export class AudioSession {
   private node: AudioWorkletNode | null = null;
   private dc: RTCDataChannel | null = null;
   private frames = 0;
-  private stopWanted = false;
+  private denied = false;
+  private closed = false;
   onState: ((s: AudioState) => void) | null = null;
   /** Called on dc.onopen to create the channel lazily; return null to abort. */
   factory: (() => RTCDataChannel | null) | null = null;
 
   private emit(patch: Partial<AudioState>) {
-    this.onState?.({ on: this.on, dead: this.dead, frames: this.frames, note: this.note, ...patch });
+    this.onState?.({
+      on: this.on,
+      dead: this.dead,
+      frames: this.frames,
+      note: this._note,
+      ...patch,
+    });
   }
   private get on() {
-    return !!this.dc;
+    return !!this.dc && !this.denied && !this.closed;
   }
   private get dead() {
-    return this.stopWanted;
-  }
-  private get note() {
-    return this._note;
+    return this.denied || this.closed;
   }
   private _note: string | null = null;
 
@@ -103,7 +107,10 @@ export class AudioSession {
         } catch {
           /* keep default */
         }
+        this.denied = true;
         this._note = `host: audio ${reason}`;
+        this.dc?.close();
+        this.dc = null;
         this.emit({ dead: true });
         return;
       }
@@ -114,7 +121,8 @@ export class AudioSession {
     };
     dc.onclose = () => {
       this.dc = null;
-      this._note = "audio channel closed";
+      if (!this.denied) this._note = "audio channel closed";
+      this.closed = true;
       this.emit({ dead: true });
       void this.stopPlayback();
     };
@@ -163,7 +171,7 @@ export class AudioSession {
       this.dc.close();
       this.dc = null;
     }
-    this.stopWanted = true;
+    this.closed = true;
     void this.stopPlayback();
     this.emit({ dead: true });
   }
