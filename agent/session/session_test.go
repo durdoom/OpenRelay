@@ -2,9 +2,14 @@ package session_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +17,7 @@ import (
 
 	"github.com/pion/webrtc/v4"
 
+	"openrelay/agent/files"
 	"openrelay/agent/frames"
 	"openrelay/agent/input"
 	"openrelay/agent/passcred"
@@ -390,10 +396,161 @@ func TestSessionActionUnsupported(t *testing.T) {
 	}
 }
 
+// TestSessionFileTransferUpload proves the M4a upload path end to end:
+// offer → accept → chunks → progress → complete, with the file landing
+// in the store directory byte-identical (ADR-009).
+func TestSessionFileTransferUpload(t *testing.T) {
+	dir := t.TempDir()
+	payload := make([]byte, files.ChunkSize*3+123)
+	for i := range payload {
+		payload[i] = byte(i * 7)
+	}
+	sum := sha256.Sum256(payload)
+
+	_, dcs, _ := loopback(t, session.Config{
+		Files:    files.NewStore(dir, 8*1024*1024),
+		Mode:     signaling.ModeManaged,
+		Injector: input.InjectorFunc(func(input.Event) error { return nil }),
+	}, []string{"or-files"})
+	dc := dcs["or-files"]
+	results := make(chan string, 16)
+	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if msg.IsString {
+			results <- string(msg.Data)
+		}
+	})
+	send := func(s string) {
+		if err := dc.SendText(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	offer := fmt.Sprintf(`{"kind":"file-offer","id":"u-1","name":"loop.bin","size":%d,"sha256":"%s"}`,
+		len(payload), hex.EncodeToString(sum[:]))
+	send(offer)
+
+	// Wait for accept, then stream bare chunks.
+	deadline := time.After(15 * time.Second)
+	accepted := false
+	for !accepted {
+		select {
+		case r := <-results:
+			if strings.Contains(r, `"file-accept"`) {
+				accepted = true
+			} else if strings.Contains(r, `"file-error"`) {
+				t.Fatalf("host rejected offer: %s", r)
+			}
+		case <-deadline:
+			t.Fatal("no file-accept within 15s")
+		}
+	}
+	for len(payload) > 0 {
+		n := files.ChunkSize
+		if n > len(payload) {
+			n = len(payload)
+		}
+		if err := dc.Send(payload[:n]); err != nil {
+			t.Fatal(err)
+		}
+		payload = payload[n:]
+	}
+	select {
+	case r := <-results:
+		if !strings.Contains(r, `"file-complete"`) || !strings.Contains(r, `"id":"u-1"`) {
+			t.Fatalf("result %s", r)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("no file-complete within 15s")
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "loop.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(got) != sum {
+		t.Fatal("transferred file bytes differ")
+	}
+}
+
+// TestSessionFileTransferDownload proves the M4a download path: list →
+// fetch → accept → chunk stream → complete with the verified digest.
+func TestSessionFileTransferDownload(t *testing.T) {
+	dir := t.TempDir()
+	payload := make([]byte, files.ChunkSize*2+999)
+	for i := range payload {
+		payload[i] = byte(i * 13)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "out.bin"), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, dcs, _ := loopback(t, session.Config{
+		Files:    files.NewStore(dir, 8*1024*1024),
+		Mode:     signaling.ModeManaged,
+		Injector: input.InjectorFunc(func(input.Event) error { return nil }),
+	}, []string{"or-files"})
+	dc := dcs["or-files"]
+	results := make(chan string, 16)
+	binary := make(chan []byte, 256)
+	// pion keeps a single OnMessage callback — dispatch inside it.
+	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if msg.IsString {
+			results <- string(msg.Data)
+		} else {
+			binary <- msg.Data
+		}
+	})
+
+	if err := dc.SendText(`{"kind":"file-list"}`); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-results:
+		if !strings.Contains(r, `"file-list"`) || !strings.Contains(r, "out.bin") {
+			t.Fatalf("list %s", r)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("no file-list within 15s")
+	}
+
+	if err := dc.SendText(`{"kind":"file-fetch","id":"d-1","name":"out.bin"}`); err != nil {
+		t.Fatal(err)
+	}
+	var got []byte
+	deadline := time.After(15 * time.Second)
+	for {
+		select {
+		case chunk := <-binary:
+			got = append(got, chunk...)
+			continue
+		case r := <-results:
+			if strings.Contains(r, `"file-complete"`) {
+				want := sha256.Sum256(payload)
+				if !strings.Contains(r, hex.EncodeToString(want[:])) {
+					t.Fatalf("digest mismatch in %s", r)
+				}
+				if !bytes.Equal(got, payload) {
+					t.Fatalf("received %d bytes, want %d identical", len(got), len(payload))
+				}
+				return
+			}
+			continue
+		case <-deadline:
+			t.Fatal("download did not complete within 15s")
+		}
+	}
+}
+
 // inputLoopback connects a controller to a manager configured with the
 // given session options and returns the controller-side DataChannel plus
 // the signaling recorder. The caller dials the ICE pump itself.
 func inputLoopback(t *testing.T, cfg session.Config) (*webrtc.DataChannel, *recorder) {
+	_, dcs, rec := loopback(t, cfg, nil)
+	return dcs["or1"], rec
+}
+
+// loopback connects a controller to a manager configured with cfg,
+// creating the "or1" channel plus one DataChannel per extra label, and
+// returns the peer connection and the channels by label after or1 opens.
+func loopback(t *testing.T, cfg session.Config, extra []string) (*webrtc.PeerConnection, map[string]*webrtc.DataChannel, *recorder) {
 	t.Helper()
 	rec := newRecorder(t)
 	hash, err := passcred.Hash("pw-1234")
@@ -411,12 +568,17 @@ func inputLoopback(t *testing.T, cfg session.Config) (*webrtc.DataChannel, *reco
 	}
 	t.Cleanup(func() { _ = pc.Close() })
 
-	dc, err := pc.CreateDataChannel("or1", nil)
-	if err != nil {
-		t.Fatal(err)
+	dcs := map[string]*webrtc.DataChannel{}
+	labels := append([]string{"or1"}, extra...)
+	for _, label := range labels {
+		dc, err := pc.CreateDataChannel(label, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dcs[label] = dc
 	}
 	opened := make(chan struct{})
-	dc.OnOpen(func() { close(opened) })
+	dcs["or1"].OnOpen(func() { close(opened) })
 
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
@@ -453,7 +615,7 @@ func inputLoopback(t *testing.T, cfg session.Config) (*webrtc.DataChannel, *reco
 	case <-time.After(15 * time.Second):
 		t.Fatal("datachannel did not open")
 	}
-	return dc, rec
+	return pc, dcs, rec
 }
 
 func TestSessionInputEvents(t *testing.T) {

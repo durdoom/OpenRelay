@@ -15,6 +15,7 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"openrelay/agent/capture"
+	"openrelay/agent/files"
 	"openrelay/agent/frames"
 	"openrelay/agent/input"
 	"openrelay/agent/passcred"
@@ -55,6 +56,10 @@ type Config struct {
 	// dialogs). nil disables actions; attempts still get an explicit
 	// error envelope.
 	DeviceActions DeviceActions
+	// Files, when set, serves the or-files transfer channel (ADR-009
+	// M4a): uploads land in the store's directory, downloads come from
+	// it. Control-grade — requires the same consent as input injection.
+	Files *files.Store
 	// Mode is this device's mode: "managed" or "assisted" ("" = assisted).
 	// Input control requires managed mode, or assisted + AllowInput.
 	Mode string
@@ -89,17 +94,18 @@ type Manager struct {
 }
 
 type activeSession struct {
-	peerID   string
-	pc       *webrtc.PeerConnection
-	dc       *webrtc.DataChannel // set on controller-created channel; action replies
-	cancel   context.CancelFunc  // stops the capture loop
-	done     chan struct{}       // closed when the capture loop exited
-	remoteOK bool
-	pending  []webrtc.ICECandidateInit
-	inputOK  bool // input control authorized for this session
-	events   atomic.Int64
-	bad      atomic.Int64 // malformed/injected-failed events
-	actions  atomic.Int64 // §5 action envelopes received
+	peerID    string
+	pc        *webrtc.PeerConnection
+	dc        *webrtc.DataChannel // set on controller-created or1; action replies
+	cancel    context.CancelFunc  // stops the capture loop
+	done      chan struct{}       // closed when the capture loop exited
+	remoteOK  bool
+	pending   []webrtc.ICECandidateInit
+	inputOK   bool // input control authorized for this session
+	events    atomic.Int64
+	bad       atomic.Int64 // malformed/injected-failed events
+	actions   atomic.Int64 // §5 action envelopes received
+	transfers atomic.Int64 // completed file transfers (up+down, ADR-009)
 }
 
 // NewManager builds a Manager with defaults for zero fields.
@@ -217,34 +223,55 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 			m.Drop(from)
 		}
 	})
-	// The controller (offerer) creates the "or1" DataChannel; it shows up
-	// here while SetRemoteDescription applies the offer.
+	// The controller (offerer) creates the DataChannels; they show up
+	// here while SetRemoteDescription applies the offer. Dispatch on the
+	// label (ADR-009): unknown labels are ignored for forward
+	// compatibility. Only "or1" owns the session reply channel and the
+	// session lifetime.
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		m.log.Info("data channel created by controller", "from", from, "label", dc.Label())
-		m.mu.Lock()
-		act.dc = dc
-		m.mu.Unlock()
-		// Input events and §5 action envelopes arrive as text frames;
-		// media is binary-only outbound (ADR-004). Registered before
-		// open; events cannot arrive earlier.
-		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-			if !msg.IsString {
+		switch dc.Label() {
+		case "or1":
+			m.mu.Lock()
+			act.dc = dc
+			m.mu.Unlock()
+			// Input events and §5 action envelopes arrive as text frames;
+			// media is binary-only outbound (ADR-004). Registered before
+			// open; events cannot arrive earlier.
+			dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+				if !msg.IsString {
+					return
+				}
+				m.handleInput(act, msg.Data)
+			})
+			dc.OnOpen(func() {
+				m.log.Info("data channel open; streaming", "from", from)
+				if act.inputOK {
+					m.log.Warn("INPUT CONTROL ENABLED: controller may move the mouse and type",
+						"from", from, "mode", m.cfg.Mode, "consent", m.cfg.Mode == signaling.ModeManaged)
+				}
+				m.stream(act, dc)
+			})
+			dc.OnClose(func() {
+				m.log.Info("data channel closed", "from", from)
+				m.Drop(from)
+			})
+		case "or-files":
+			if m.cfg.Files == nil {
+				m.log.Debug("file transfer unsupported on this host", "from", from)
 				return
 			}
-			m.handleInput(act, msg.Data)
-		})
-		dc.OnOpen(func() {
-			m.log.Info("data channel open; streaming", "from", from)
-			if act.inputOK {
-				m.log.Warn("INPUT CONTROL ENABLED: controller may move the mouse and type",
-					"from", from, "mode", m.cfg.Mode, "consent", m.cfg.Mode == signaling.ModeManaged)
+			if !act.inputOK {
+				m.log.Warn("file transfer denied (input control disabled)", "from", from)
+				if b, err := json.Marshal(&files.Control{Kind: "file-error", Error: "input-consent-required"}); err == nil {
+					_ = dc.SendText(string(b))
+				}
+				return
 			}
-			m.stream(act, dc)
-		})
-		dc.OnClose(func() {
-			m.log.Info("data channel closed", "from", from)
-			m.Drop(from)
-		})
+			m.serveFiles(act, dc)
+		default:
+			m.log.Debug("ignoring unknown data channel", "from", from, "label", dc.Label())
+		}
 	})
 
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
@@ -456,7 +483,7 @@ func (m *Manager) closeLocked(reason string) {
 	m.log.Info("session closed",
 		"from", act.peerID, "reason", reason,
 		"input_events", act.events.Load(), "input_bad", act.bad.Load(),
-		"actions", act.actions.Load(),
+		"actions", act.actions.Load(), "transfers", act.transfers.Load(),
 		"offers_rate_limited_total", m.rateLimited.Load())
 	go func(pc *webrtc.PeerConnection) {
 		_ = pc.Close()

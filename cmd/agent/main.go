@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 
 	"openrelay/agent/client"
+	"openrelay/agent/files"
 	"openrelay/agent/identity"
 	"openrelay/agent/input"
 	"openrelay/agent/passcred"
@@ -41,6 +43,8 @@ func run() error {
 		quality    = flag.Int("jpeg-quality", 70, "JPEG quality 1..100")
 		mode       = flag.String("mode", signaling.ModeAssisted, "device mode: managed or assisted (ADR-004)")
 		allowInput = flag.Bool("allow-input", false, "enable input control on an ASSISTED host (managed hosts always have it)")
+		filesOn    = flag.Bool("files", true, "serve the file-transfer channel (uploads/downloads in <state>/Transfers, ADR-009)")
+		maxTransMB = flag.Int("max-transfer-mb", 2048, "per-file transfer size cap in MiB")
 		showVer    = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
@@ -109,19 +113,28 @@ func run() error {
 		log = log.With("input", "unavailable on this platform")
 	}
 	inputEnabled := injector != nil && (*mode == signaling.ModeManaged || *allowInput)
+	if *maxTransMB < 1 {
+		return fmt.Errorf("-max-transfer-mb must be >= 1")
+	}
+	var filesStore *files.Store
+	if *filesOn {
+		filesStore = files.NewStore(filepath.Join(*stateDir, "Transfers"), int64(*maxTransMB)<<20)
+	}
 	mgr := session.NewManager(session.Config{
 		PasswordHash: pwHash,
 		FPS:          *fps,
 		Quality:      *quality,
 		Log:          log,
 		Injector:     injector,
+		Files:        filesStore,
 		Mode:         *mode,
 		AllowInput:   *allowInput,
 	})
 
 	log.Info("agent starting",
 		"version", version.String(), "server", *server, "device", id.DeviceID, "name", id.Name,
-		"mode", *mode, "input", map[bool]string{true: "enabled", false: "disabled"}[inputEnabled])
+		"mode", *mode, "input", map[bool]string{true: "enabled", false: "disabled"}[inputEnabled],
+		"files", map[bool]string{true: filesStore.Dir(), false: "disabled"}[filesStore != nil])
 	log.Info("device password (needed by the controller to start a view session)",
 		"password", pw, "source", pwSource)
 
