@@ -113,12 +113,21 @@ const uiHTML = `<!doctype html>
 
   /* ---- modal / toast ---- */
   .ov{position:fixed;inset:0;background:rgba(4,10,16,.6);display:grid;place-items:center;z-index:20}
-  .dlg{width:560px;background:var(--side);border:1px solid var(--line);border-radius:16px;padding:24px 26px;box-shadow:0 24px 70px rgba(0,0,0,.55);text-align:left}
+  .dlg{width:640px;background:var(--side);border:1px solid var(--line);border-radius:16px;padding:24px 26px;box-shadow:0 24px 70px rgba(0,0,0,.55);text-align:left}
   .dlg h2{font-size:16px;display:flex;align-items:center}
   .dlg .x{margin-left:auto;background:none;border:none;color:var(--mut);font-size:18px;cursor:pointer}
-  .dlg p{color:var(--mut);font-size:13px;margin:12px 0 16px;line-height:1.55}
-  .cmd{background:#0a1c29;border:1px solid var(--line);border-radius:10px;padding:13px 14px;font-family:Consolas,monospace;font-size:12.5px;color:#9fd8d0;word-break:break-all}
-  .dlg .row{display:flex;gap:10px;margin-top:16px;justify-content:flex-end}
+  .dlg p{color:var(--mut);font-size:13px;margin:12px 0 14px;line-height:1.55}
+  .tabs{display:flex;gap:8px;margin-bottom:12px}
+  .tab{flex:1;background:#0f2836;border:1px solid var(--line);border-radius:8px;padding:9px 0;color:var(--mut);font-size:13px;font-weight:600;cursor:pointer;text-align:center}
+  .tab:hover{color:var(--text)}
+  .tab.on{background:#123540;border-color:#1e4a56;color:var(--teal)}
+  .optrow{display:flex;gap:10px;align-items:center;margin-bottom:12px}
+  .optrow label{display:flex;gap:7px;align-items:center;color:var(--mut);font-size:12.5px;white-space:nowrap}
+  .optrow input,.optrow select{background:#0f2836;border:1px solid var(--line);border-radius:8px;padding:7px 10px;color:var(--text);font-size:13px}
+  .optrow input{width:180px}
+  .cmd{background:#0a1c29;border:1px solid var(--line);border-radius:10px;padding:13px 14px;font-family:Consolas,monospace;font-size:12.5px;color:#9fd8d0;white-space:pre-wrap;word-break:break-all;max-height:260px;overflow:auto}
+  .dlg .row{display:flex;gap:10px;margin-top:16px;align-items:center}
+  .dlg .note{color:#5f7c96;font-size:12px;margin-left:auto;text-align:right;line-height:1.45}
   .toast{position:fixed;right:20px;bottom:20px;background:#123540;border:1px solid #1e4a56;color:var(--text);border-radius:10px;padding:12px 18px;font-size:13.5px;z-index:30;box-shadow:0 10px 30px rgba(0,0,0,.5)}
   .toast.bad{border-color:#5b2a2a;color:#ffb4b4}
   [hidden]{display:none !important}
@@ -205,14 +214,34 @@ const uiHTML = `<!doctype html>
 <div id="modal" class="ov" hidden>
   <div class="dlg">
     <h2>Add a device <button class="x" onclick="closeModal()">&times;</button></h2>
-    <p>Start an agent on the new machine and point it at this server.
-       It registers on first connect (TOFU); from then on its key is pinned.
-       Use <b>assisted</b> mode for interactive sessions on a human's desktop,
-       <b>managed</b> for unattended hosts.</p>
+    <p>One-line deploy: the command downloads a version-matched agent from
+       this server (<code>/dl</code>), installs it as a system service and
+       starts it. The agent registers under its own hostname on first
+       connect (TOFU); switch mode or rename later from the device menu.</p>
+    <div class="tabs" id="tabs">
+      <button class="tab on" data-os="windows" onclick="setOS('windows')">Windows</button>
+      <button class="tab" data-os="linux" onclick="setOS('linux')">Linux</button>
+      <button class="tab" data-os="macos" onclick="setOS('macos')">macOS</button>
+    </div>
+    <div class="optrow">
+      <label>arch
+        <select id="arch" onchange="renderCmd()">
+          <option value="amd64">amd64 (x64)</option>
+          <option value="arm64">arm64</option>
+        </select>
+      </label>
+      <label>device password
+        <input id="pw" autocomplete="off" spellcheck="false" oninput="renderCmd()">
+      </label>
+      <button class="btn" onclick="genPw()">Random</button>
+    </div>
     <div class="cmd" id="cmd"></div>
     <div class="row">
       <button class="btn" onclick="copyCmd()">Copy command</button>
       <button class="btn" onclick="closeModal()">Close</button>
+      <span class="note">Clear the password and the agent generates one
+      (kept in <b>&lt;state&gt;/password.json</b> on the host). You will
+      type the password in the controller to start a session.</span>
     </div>
   </div>
 </div>
@@ -418,11 +447,72 @@ async function loadAudit() {
   $('msg2').textContent = audit.length + ' entries';
 }
 
-/* ---- add-device modal ---- */
+/* ---- add-device modal (Wazuh-style one-line deploy) ---- */
+let deployOS = 'windows';
+function setOS(name) {
+  deployOS = name;
+  for (const t of document.querySelectorAll('#tabs .tab'))
+    t.className = 'tab' + (t.getAttribute('data-os') === name ? ' on' : '');
+  renderCmd();
+}
+const PW_ALPHABET = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function genPw() {
+  const buf = new Uint8Array(12);
+  crypto.getRandomValues(buf);
+  let s = '';
+  for (const b of buf) s += PW_ALPHABET[b % PW_ALPHABET.length];
+  $('pw').value = s;
+  renderCmd();
+}
+function renderCmd() {
+  const ws = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+  const base = location.protocol + '//' + location.host;
+  const arch = $('arch').value;
+  const pw = $('pw').value.trim();
+  const pwArg = pw ? ' -password ' + pw : '';
+  const exe = deployOS === 'windows';
+  const goos = deployOS === 'macos' ? 'darwin' : deployOS;
+  const file = 'openrelay-agent-' + goos + '-' + arch + (exe ? '.exe' : '');
+  const url = base + '/dl/' + file;
+  let cmd;
+  if (deployOS === 'windows') {
+    cmd = '$dir = "$env:ProgramData\\OpenRelay"\n' +
+      'New-Item -ItemType Directory -Force $dir | Out-Null\n' +
+      'Invoke-WebRequest -UseBasicParsing "' + url + '" -OutFile "$dir\\openrelay-agent.exe"\n' +
+      'New-Service -Name OpenRelayAgent -DisplayName "OpenRelay Agent" -StartupMode Automatic ' +
+        '-BinaryPathName "$dir\\openrelay-agent.exe -server ' + ws + ' -state $dir\\state -mode managed' + pwArg + '"\n' +
+      'Start-Service OpenRelayAgent';
+  } else if (deployOS === 'linux') {
+    cmd = 'sudo mkdir -p /opt/openrelay\n' +
+      'sudo curl -fsSL ' + url + ' -o /opt/openrelay/openrelay-agent && sudo chmod +x /opt/openrelay/openrelay-agent\n' +
+      "sudo tee /etc/systemd/system/openrelay-agent.service >/dev/null <<'EOF'\n" +
+      '[Unit]\nDescription=OpenRelay agent\nAfter=network-online.target\n\n[Service]\n' +
+      'ExecStart=/opt/openrelay/openrelay-agent -server ' + ws + ' -state /opt/openrelay/state -mode managed' + pwArg + '\n' +
+      'Restart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\nEOF\n' +
+      'sudo systemctl daemon-reload && sudo systemctl enable --now openrelay-agent';
+  } else {
+    cmd = 'sudo mkdir -p /opt/openrelay /usr/local/bin\n' +
+      'sudo curl -fsSL ' + url + ' -o /usr/local/bin/openrelay-agent && sudo chmod +x /usr/local/bin/openrelay-agent\n' +
+      "sudo tee /Library/LaunchDaemons/io.openrelay.agent.plist >/dev/null <<'EOF'\n" +
+      '<?xml version="1.0" encoding="UTF-8"?>\n' +
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n' +
+      '<plist version="1.0"><dict>\n' +
+      '  <key>Label</key><string>io.openrelay.agent</string>\n' +
+      '  <key>ProgramArguments</key><array>\n' +
+      '    <string>/usr/local/bin/openrelay-agent</string>\n' +
+      '    <string>-server</string><string>' + ws + '</string>\n' +
+      '    <string>-state</string><string>/opt/openrelay/state</string>\n' +
+      '    <string>-mode</string><string>managed</string>\n' + (pw
+        ? '    <string>-password</string><string>' + pw + '</string>\n' : '') +
+      '  </array>\n' +
+      '  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n' +
+      '</dict></plist>\nEOF\n' +
+      'sudo launchctl bootstrap system /Library/LaunchDaemons/io.openrelay.agent.plist';
+  }
+  $('cmd').textContent = cmd;
+}
 function addDevice() {
-  const u = new URL(location.href);
-  const ws = (u.protocol === 'https:' ? 'wss://' : 'ws://') + u.host + '/ws';
-  $('cmd').textContent = 'openrelay-agent.exe -server ' + ws + ' -state agent-data -name new-host -mode managed';
+  if (!$('pw').value) genPw(); else renderCmd();
   $('modal').hidden = false;
 }
 function closeModal() { $('modal').hidden = true; }
