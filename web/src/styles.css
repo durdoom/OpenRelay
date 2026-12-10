@@ -280,3 +280,38 @@ canvas {
   font-size: 0.85rem;
   font-variant-numeric: tabular-nums;
 }
+
+/* Terminal panel (ADR-009 M4b) */
+.termpanel {
+  margin-top: 12px;
+  border: 1px solid #2a3340;
+  border-radius: 8px;
+  background: #101418;
+  overflow: hidden;
+}
+.termpanel .thead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  background: #161c23;
+  border-bottom: 1px solid #2a3340;
+  font-weight: 600;
+  font-size: 13px;
+}
+.termpanel .tbtn {
+  margin-left: auto;
+}
+.termpanel .tdenied {
+  color: #e0a030;
+  font-weight: 400;
+}
+.termpanel .thost {
+  padding: 4px;
+}
+.termpanel .tnote {
+  margin: 0;
+  padding: 8px 10px;
+  color: #7a8794;
+  font-size: 12px;
+}

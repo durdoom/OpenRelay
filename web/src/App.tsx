@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { listDevices, Signal, type Device, type Envelope } from "./signal";
 import { FrameReassembler } from "./frames";
 import { FileTransfer, fmtBytes, initialFilesState, type FilesState } from "./files";
+import { TermSession, initialTermState, type TermState } from "./term";
 
 type Stats = {
   version: string;
@@ -40,9 +41,12 @@ export function App() {
   });
   const [controlOn, setControlOn] = useState(false);
   const [files, setFiles] = useState<FilesState>(initialFilesState());
+  const [term, setTerm] = useState<TermState>(initialTermState());
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sessionRef = useRef<ActiveSession | null>(null);
   const ftRef = useRef<FileTransfer | null>(null);
+  const termRef = useRef<TermSession | null>(null);
+  const termHostRef = useRef<HTMLDivElement>(null);
 
   // Server status + device list poll.
   useEffect(() => {
@@ -111,6 +115,17 @@ export function App() {
       ft.attach(pc.createDataChannel("or-files", { ordered: true }));
       ftRef.current = ft;
 
+      // Terminal (ADR-009 M4b) is lazy: the channel is only created when
+      // the operator opens the panel, because the host starts a real
+      // shell the moment the channel opens.
+      const ts = new TermSession();
+      ts.onState = (s) => setTerm(s);
+      ts.factory = () => {
+        if (pc.connectionState === "closed") return null;
+        return pc.createDataChannel("or-term", { ordered: true });
+      };
+      termRef.current = ts;
+
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       sig.offer(device.id, pc.localDescription!.sdp, pinValue);
@@ -126,10 +141,22 @@ export function App() {
     sessionRef.current?.stop();
     sessionRef.current = null;
     ftRef.current = null;
+    termRef.current?.close();
+    termRef.current = null;
     setPhase({ kind: "idle" });
     setStreamNote(null);
     setControlOn(false);
     setFiles(initialFilesState());
+    setTerm(initialTermState());
+  };
+
+  // Mount the xterm panel on demand (creates the or-term channel, which
+  // makes the host spawn the shell).
+  const openTerminal = () => {
+    const host = termHostRef.current;
+    const ts = termRef.current;
+    if (!host || !ts || term.open) return;
+    ts.open(host);
   };
 
   // Input capture (ADR-004): while control is on, pointer and keyboard
@@ -324,6 +351,27 @@ export function App() {
               )}
             </ul>
           </div>
+          <div class="termpanel">
+            <div class="thead">
+              <span>Terminal</span>
+              {term.dead && <span class="tdenied">session ended</span>}
+              {!term.open && (
+                <button class="tbtn" onClick={openTerminal}>
+                  Open shell
+                </button>
+              )}
+            </div>
+            <div
+              class="thost"
+              ref={termHostRef}
+              style={{ display: term.open ? "block" : "none" }}
+            />
+            {!term.open && (
+              <p class="tnote">
+                opens a real shell on the host (control-grade consent, ADR-009)
+              </p>
+            )}
+          </div>
         </section>
       )}
 
@@ -347,9 +395,9 @@ export function App() {
       )}
 
       <footer>
-        M4a — view + input control + file transfer. Managed hosts accept control with the device
-        password; assisted hosts need -allow-input at the agent. Files live in the agent's
-        Transfers directory (ADR-009).
+        M4b — view + input control + file transfer + terminal. Managed hosts accept control with
+        the device password; assisted hosts need -allow-input at the agent. Files live in the
+        agent's Transfers directory; the terminal runs the agent's -term shell (ADR-009).
       </footer>
     </main>
   );
