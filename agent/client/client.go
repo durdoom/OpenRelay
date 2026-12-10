@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"openrelay/agent/identity"
+	"openrelay/agent/session"
 	"openrelay/internal/signaling"
 )
 
@@ -41,6 +43,9 @@ type Options struct {
 	Platform  string
 	Log       *slog.Logger
 	Dialer    Dialer
+	// Manager runs view sessions (M1). When nil, media signaling is logged
+	// and ignored (used by older tests).
+	Manager *session.Manager
 	// InitialBackoff and MaxBackoff shape the reconnect curve; zero values
 	// select the defaults (1 s, 30 s).
 	InitialBackoff time.Duration
@@ -70,12 +75,41 @@ func New(opts Options) *Client {
 	return &Client{opts: opts, log: opts.Log}
 }
 
+// lockedSender serializes envelope writes on one connection: signaling
+// writes come from the reader loop and from pion callbacks concurrently,
+// and the underlying WebSocket does not allow concurrent writers.
+type lockedSender struct {
+	conn signaling.Conn
+	mu   sync.Mutex
+}
+
+func (s *lockedSender) send(env *signaling.Envelope) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.conn.WriteEnvelope(env)
+}
+
+// reply builds a session.Reply bound to one peer.
+func (s *lockedSender) reply(to string) session.Reply {
+	return func(typ string, payload any) error {
+		return s.send(&signaling.Envelope{
+			V:       signaling.ProtoVersion,
+			Type:    typ,
+			To:      to,
+			Payload: signaling.MustPayload(payload),
+		})
+	}
+}
+
 // Run keeps a session alive until ctx is cancelled, reconnecting with
 // exponential backoff and ±20% jitter. It returns nil on ctx cancellation.
 func (c *Client) Run(ctx context.Context) error {
 	backoff := c.opts.InitialBackoff
 	for {
 		err := c.session(ctx)
+		if c.opts.Manager != nil {
+			c.opts.Manager.CloseAll()
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -116,6 +150,7 @@ func (c *Client) session(ctx context.Context) error {
 	}
 
 	envCh, errCh := startReader(conn)
+	sender := &lockedSender{conn: conn}
 
 	select {
 	case <-ctx.Done():
@@ -144,7 +179,7 @@ func (c *Client) session(ctx context.Context) error {
 		case err := <-errCh:
 			return fmt.Errorf("read: %w", err)
 		case env := <-envCh:
-			c.handle(env)
+			c.handle(sender, env)
 		}
 	}
 }
@@ -157,16 +192,37 @@ func helloError(env *signaling.Envelope) error {
 	return fmt.Errorf("server rejected hello: %s %s", ep.Code, ep.Message)
 }
 
-// handle processes one post-welcome envelope. Media signaling (offer/answer/
-// ice) is logged and deferred until the WebRTC stack lands in M1.
-func (c *Client) handle(env *signaling.Envelope) {
+// handle processes one post-welcome envelope.
+func (c *Client) handle(sender *lockedSender, env *signaling.Envelope) {
 	switch env.Type {
-	case signaling.TypeOffer, signaling.TypeAnswer, signaling.TypeICE:
-		c.log.Info("media signaling deferred (WebRTC lands in M1)", "type", env.Type, "from", env.From)
+	case signaling.TypeOffer:
+		if c.opts.Manager == nil {
+			c.log.Info("offer ignored (no session manager)", "from", env.From)
+			return
+		}
+		var op signaling.OfferPayload
+		if err := signaling.DecodePayload(env, &op); err != nil {
+			c.log.Warn("bad offer payload", "from", env.From, "err", err)
+			return
+		}
+		c.opts.Manager.HandleOffer(env.From, op, sender.reply(env.From))
+	case signaling.TypeICE:
+		if c.opts.Manager == nil {
+			return
+		}
+		var ip signaling.ICESignalPayload
+		if err := signaling.DecodePayload(env, &ip); err != nil {
+			c.log.Debug("bad ice payload", "from", env.From, "err", err)
+			return
+		}
+		c.opts.Manager.HandleICE(env.From, ip)
 	case signaling.TypeBye:
+		if c.opts.Manager != nil {
+			c.opts.Manager.Drop(env.From)
+		}
 		c.log.Info("peer ended session", "from", env.From)
-	case signaling.TypeCtrl:
-		c.log.Info("ctrl received", "from", env.From, "payload", string(env.Payload))
+	case signaling.TypeAnswer, signaling.TypeCtrl:
+		c.log.Info("ctrl received", "from", env.From, "type", env.Type, "payload", string(env.Payload))
 	case signaling.TypeError:
 		var ep signaling.ErrorPayload
 		if err := signaling.DecodePayload(env, &ep); err != nil {

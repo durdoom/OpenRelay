@@ -89,6 +89,36 @@ type ErrorPayload struct {
 	Message string `json:"message,omitempty"`
 }
 
+// OfferPayload is sent by a controller to a host to start a media session
+// (ADR-003). The PIN is the interim M1 pairing secret verified by the host;
+// M3 replaces it with per-device argon2id passwords.
+type OfferPayload struct {
+	SDP string `json:"sdp"`
+	PIN string `json:"pin,omitempty"`
+}
+
+// AnswerPayload is the host's reply to a valid offer.
+type AnswerPayload struct {
+	SDP string `json:"sdp"`
+}
+
+// ICESignalPayload carries one trickled ICE candidate as its SDP string.
+type ICESignalPayload struct {
+	Candidate string `json:"candidate"`
+}
+
+// CtrlPayload carries application-level control events on the relayed ctrl
+// type (ADR-001). Events so far: "session-denied".
+type CtrlPayload struct {
+	Event  string `json:"event"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// Control event names.
+const (
+	CtrlEventSessionDenied = "session-denied"
+)
+
 var deviceIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // ErrBadEnvelope marks a structurally invalid envelope or missing payload.
