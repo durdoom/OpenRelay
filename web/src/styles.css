@@ -68,3 +68,95 @@ footer {
   color: #5b6470;
   font-size: 0.85rem;
 }
+
+/* Device list */
+.devices {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.devices li {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  background: #1a2029;
+  border: 1px solid #232b36;
+  border-radius: 8px;
+  padding: 0.6rem 0.9rem;
+  flex-wrap: wrap;
+}
+
+.devices .empty {
+  color: #5b6470;
+}
+
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #5b6470;
+  flex: none;
+}
+
+.dot[data-online="true"] {
+  background: #3fb96f;
+}
+
+.dname {
+  font-weight: 600;
+}
+
+.dplat {
+  color: #8b94a3;
+  font-size: 0.85rem;
+  margin-right: auto;
+}
+
+.connect {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.connect input {
+  background: #10141a;
+  color: #e6e9ee;
+  border: 1px solid #2b3440;
+  border-radius: 6px;
+  padding: 0.35rem 0.6rem;
+  width: 14rem;
+}
+
+button {
+  background: #2b6cb0;
+  color: #fff;
+  border: 0;
+  border-radius: 6px;
+  padding: 0.35rem 0.9rem;
+  cursor: pointer;
+}
+
+button:hover {
+  background: #2c5282;
+}
+
+/* View session */
+.shead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 0.5rem;
+}
+
+canvas {
+  width: 100%;
+  background: #000;
+  border-radius: 8px;
+  border: 1px solid #232b36;
+}
+
+.note {
+  color: #8b94a3;
+}

@@ -1,4 +1,6 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { listDevices, Signal, type Device, type Envelope } from "./signal";
+import { FrameReassembler } from "./frames";
 
 type Stats = {
   version: string;
@@ -12,23 +14,43 @@ type Stats = {
   };
 };
 
-/**
- * M0 controller: live server status. The View/Control surface (WebRTC video,
- * input, HUD) grows in M1/M2 on this same shell.
- */
+type Phase =
+  | { kind: "idle" }
+  | { kind: "connecting"; device: Device }
+  | { kind: "streaming"; device: Device };
+
+const ICE_NOTE = new Map<string, string>([
+  ["checking", "connecting…"],
+  ["failed", "connection failed"],
+  ["disconnected", "connection lost"],
+  ["closed", "connection closed"],
+]);
+
 export function App() {
   const [stats, setStats] = useState<Stats | null>(null);
+  const [devices, setDevices] = useState<Device[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [phase, setPhase] = useState<Phase>({ kind: "idle" });
+  const [pin, setPin] = useState("");
+  const [streamNote, setStreamNote] = useState<string | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const sessionRef = useRef<ActiveSession | null>(null);
 
+  // Server status + device list poll.
   useEffect(() => {
     let alive = true;
     const tick = async () => {
       try {
-        const res = await fetch("/stats");
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const body = (await res.json()) as Stats;
+        const [s, d] = await Promise.all([
+          fetch("/stats").then((r) => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return r.json() as Promise<Stats>;
+          }),
+          listDevices(),
+        ]);
         if (alive) {
-          setStats(body);
+          setStats(s);
+          setDevices(d);
           setError(null);
         }
       } catch (e) {
@@ -43,28 +65,117 @@ export function App() {
     };
   }, []);
 
-  const uptime = stats
-    ? `${Math.floor(stats.uptime_seconds / 60)}m ${stats.uptime_seconds % 60}s`
-    : "—";
+  // Close any active session on unmount.
+  useEffect(() => () => sessionRef.current?.stop(), []);
+
+  const startSession = async (device: Device, pinValue: string) => {
+    setError(null);
+    setStreamNote(null);
+    setPhase({ kind: "connecting", device });
+
+    const sig = new Signal();
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    const session = new ActiveSession(sig, pc, device.id, canvasRef.current, setStreamNote);
+    sessionRef.current = session;
+
+    sig.onEnvelope = (e) => session.onEnvelope(e);
+
+    try {
+      await sig.connect();
+      session.onIce = (c) => sig.ice(device.id, c);
+      const dc = pc.createDataChannel("or1", { ordered: true });
+      session.attachDataChannel(dc);
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      sig.offer(device.id, pc.localDescription!.sdp, pinValue);
+    } catch (e) {
+      session.stop();
+      sessionRef.current = null;
+      setPhase({ kind: "idle" });
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const stopSession = () => {
+    sessionRef.current?.stop();
+    sessionRef.current = null;
+    setPhase({ kind: "idle" });
+    setStreamNote(null);
+  };
+
+  const connectForm = (device: Device) => (
+    <form
+      class="connect"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void startSession(device, pin);
+      }}
+    >
+      <input
+        type="password"
+        inputMode="numeric"
+        placeholder="pairing PIN (see agent log)"
+        value={pin}
+        onInput={(e) => setPin((e.target as HTMLInputElement).value)}
+        required
+      />
+      <button type="submit">View</button>
+      <button type="button" onClick={() => setPhase({ kind: "idle" })}>
+        Cancel
+      </button>
+    </form>
+  );
 
   return (
     <main class="wrap">
       <h1>OpenRelay</h1>
-      <p class="sub">self-hosted remote desktop · server status</p>
+      <p class="sub">self-hosted remote desktop · controller</p>
 
-      {error && <p class="err">server unreachable: {error}</p>}
+      {error && <p class="err">error: {error}</p>}
 
-      {stats && (
+      {phase.kind === "idle" && (
+        <section>
+          <h2>Devices</h2>
+          <ul class="devices">
+            {(devices ?? []).map((d) => (
+              <li key={d.id}>
+                <span class="dot" data-online={d.online} />
+                <span class="dname">{d.name}</span>
+                <span class="dplat">
+                  {d.platform} · {d.mode}
+                </span>
+                {d.online && phase.kind === "idle" && connectForm(d)}
+              </li>
+            ))}
+            {devices && devices.length === 0 && (
+              <li class="empty">no known devices yet — start an agent</li>
+            )}
+          </ul>
+        </section>
+      )}
+
+      {phase.kind !== "idle" && (
+        <section>
+          <div class="shead">
+            <span>
+              {phase.kind === "streaming" ? "Viewing" : "Connecting"}:{" "}
+              {phase.device.name}
+            </span>
+            <button onClick={stopSession}>Disconnect</button>
+          </div>
+          <canvas ref={canvasRef} width="1280" height="720" />
+          {streamNote && <p class="note">{streamNote}</p>}
+        </section>
+      )}
+
+      {stats && phase.kind === "idle" && (
         <dl class="grid">
           <div>
-            <dt>version</dt>
+            <dt>server</dt>
             <dd>
               {stats.version} ({stats.go_version})
             </dd>
-          </div>
-          <div>
-            <dt>uptime</dt>
-            <dd>{uptime}</dd>
           </div>
           <div>
             <dt>hosts online</dt>
@@ -74,14 +185,130 @@ export function App() {
             <dt>controllers online</dt>
             <dd>{stats.connections.controllers}</dd>
           </div>
-          <div>
-            <dt>messages relayed</dt>
-            <dd>{stats.messages.relayed_total}</dd>
-          </div>
         </dl>
       )}
 
-      <footer>M0 — foundation. View lands in M1, control in M2.</footer>
+      <footer>M1 — view-only. Input control lands in M2.</footer>
     </main>
   );
+}
+
+/** One active view session: signaling + peer connection + canvas painting. */
+class ActiveSession {
+  private pc: RTCPeerConnection;
+  private sig: Signal;
+  private peerID: string;
+  private canvas: HTMLCanvasElement | null;
+  private note: (s: string) => void;
+  private reasm = new FrameReassembler();
+  private pendingIce: RTCIceCandidateInit[] = [];
+  private remoteSet = false;
+  private stopped = false;
+  private dc: RTCDataChannel | null = null;
+  onIce: ((c: string) => void) | null = null;
+
+  constructor(
+    sig: Signal,
+    pc: RTCPeerConnection,
+    peerID: string,
+    canvas: HTMLCanvasElement | null,
+    note: (s: string) => void,
+  ) {
+    this.sig = sig;
+    this.pc = pc;
+    this.peerID = peerID;
+    this.canvas = canvas;
+    this.note = note;
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate) this.onIce?.(ev.candidate.candidate);
+    };
+    pc.oniceconnectionstatechange = () => {
+      const s = pc.iceConnectionState;
+      const note = ICE_NOTE.get(s);
+      if (note && s !== "checking") this.note(note);
+    };
+  }
+
+  attachDataChannel(dc: RTCDataChannel) {
+    this.dc = dc;
+    dc.onopen = () => this.note("streaming…");
+    dc.onclose = () => this.note("data channel closed");
+    dc.onmessage = (ev) => this.onMediaChunk(ev.data);
+  }
+
+  onEnvelope(e: Envelope) {
+    if (this.stopped) return;
+    switch (e.type) {
+      case "answer": {
+        const p = e.payload as { sdp: string };
+        void this.pc
+          .setRemoteDescription({ type: "answer", sdp: p.sdp })
+          .then(() => {
+            this.remoteSet = true;
+            for (const c of this.pendingIce) void this.pc.addIceCandidate(c);
+            this.pendingIce = [];
+          })
+          .catch((err) => this.note(`bad answer: ${String(err)}`));
+        break;
+      }
+      case "ice": {
+        const p = e.payload as { candidate: string };
+        const init: RTCIceCandidateInit = { candidate: p.candidate };
+        if (this.remoteSet) {
+          void this.pc.addIceCandidate(init).catch(() => {});
+        } else {
+          this.pendingIce.push(init);
+        }
+        break;
+      }
+      case "ctrl": {
+        const p = e.payload as { event: string; reason?: string };
+        if (p.event === "session-denied") {
+          this.note(`session denied: ${p.reason ?? "unknown"}`);
+        }
+        break;
+      }
+      case "error": {
+        const p = e.payload as { code: string; message?: string };
+        this.note(`signaling error: ${p.code} ${p.message ?? ""}`);
+        break;
+      }
+      default:
+    }
+  }
+
+  private onMediaChunk(data: unknown) {
+    if (!(data instanceof ArrayBuffer)) return;
+    const frame = this.reasm.feed(new Uint8Array(data));
+    if (!frame || !this.canvas) return;
+    const blob = new Blob([frame.slice().buffer as ArrayBuffer], { type: "image/jpeg" });
+    createImageBitmap(blob)
+      .then((bmp) => {
+        const cv = this.canvas;
+        if (!cv) return;
+        // Fit the stream into the canvas; the canvas element scales via CSS.
+        if (cv.width !== bmp.width || cv.height !== bmp.height) {
+          cv.width = bmp.width;
+          cv.height = bmp.height;
+        }
+        const ctx = cv.getContext("2d");
+        ctx?.drawImage(bmp, 0, 0);
+        bmp.close();
+      })
+      .catch(() => {});
+  }
+
+  stop() {
+    if (this.stopped) return;
+    this.stopped = true;
+    try {
+      this.sig.bye(this.peerID);
+    } catch {
+      /* connection may already be gone */
+    }
+    this.dc?.close();
+    void this.pc.close();
+    this.sig.close();
+  }
 }
