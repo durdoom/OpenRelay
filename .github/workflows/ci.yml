@@ -113,6 +113,45 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      # anet (via pion) needs //go:linkname into net; Go 1.23+ blocks it.
+      - name: Bind the Go core into the AAR
+        env:
+          GOFLAGS: -ldflags=-checklinkname=0
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$(ls "$ANDROID_HOME/ndk" | head -n 1)"
+          gomobile init
+          mkdir -p android/app/libs
+          gomobile bind -target=android/arm64 -androidapi 26 -javapkg=io.openrelay \
+            -o android/app/libs/openrelay-mobile.aar openrelay/mobile
+      - name: Go tests for the mobile package
+        run: go test ./mobile/...
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build and unit-test the Android app
+        working-directory: android
+        run: |
+          ./gradlew :app:assembleDebug :app:assembleRelease :app:testDebugUnitTest --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openrelay-android-apk
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/release/app-release-unsigned.apk
+          retention-days: 7
+
   goreleaser-snapshot:
     runs-on: ubuntu-latest
     steps:

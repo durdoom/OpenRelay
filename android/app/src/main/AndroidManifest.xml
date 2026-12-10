@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- OpenRelay Android host (ADR-006). Permissions are exactly the §6
+     minimal set; the app reads nothing beyond what it shares. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- ADR-006 §6 (complete list): -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- INTERNET is added automatically by the gomobile AAR; declared
+         explicitly so the manifest reads honestly. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:name=".OpenRelayApp"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:theme="@style/Theme.OpenRelay">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Four-step setup wizard (ADR-006 §3). -->
+        <activity
+            android:name=".SetupWizardActivity"
+            android:exported="false"
+            android:label="@string/wizard_title" />
+
+        <!-- Incoming-request Accept/Decline prompt (ADR-006 §4): shown
+             over the lock screen via the full-screen intent. -->
+        <activity
+            android:name=".ConsentActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:launchMode="singleTask" />
+
+        <!-- Screen capture foreground service (ADR-006 §2): visible
+             notification with a Stop action; dies with the task. -->
+        <service
+            android:name=".ShareService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection"
+            android:stopWithTask="true" />
+
+        <!-- Control: dispatchGesture only (ADR-006 §1/§3). The service
+             reads no window content. -->
+        <service
+            android:name=".ControlAccessibilityService"
+            android:exported="true"
+            android:label="@string/control_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <!-- Text: remote text commits through this IME (ADR-006 §1). -->
+        <service
+            android:name=".OpenRelayIme"
+            android:exported="true"
+            android:label="@string/ime_label"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/method" />
+        </service>
+    </application>
+
+    <!-- Package visibility (API 30+) for the default-handler lookups in
+         the device-info action. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.DIAL" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SENDTO" />
+            <data android:scheme="smsto" />
+        </intent>
+    </queries>
+</manifest>

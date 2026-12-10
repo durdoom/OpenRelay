@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- OpenRelayIme: a minimal input method that only commits remote text;
+     it shows no keyboard of its own. -->
+<input-method xmlns:android="http://schemas.android.com/apk/res/android"
+    android:settingsActivity="" />

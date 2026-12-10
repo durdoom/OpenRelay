@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- All user-facing text: short sentences, plain words, no jargon
+     (ADR-006 §3: the app is for non-technical relatives). -->
+<resources>
+    <string name="app_name">OpenRelay Helper</string>
+
+    <!-- Home screen -->
+    <string name="home_title">OpenRelay Helper</string>
+    <string name="home_subtitle">Let someone you trust help you with this phone</string>
+    <string name="status_server">Connection to helper</string>
+    <string name="status_control">Remote control</string>
+    <string name="status_keyboard">Typing</string>
+    <string name="status_on">On</string>
+    <string name="status_off">Off</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_disconnected">Not connected</string>
+    <string name="share_button">Share my screen</string>
+    <string name="stop_button">Stop sharing</string>
+    <string name="setup_button">Set up (first time)</string>
+    <string name="my_password">My code: %1$s</string>
+    <string name="my_device">This phone: %1$s</string>
+    <string name="password_hint">Show this code to the person helping you. They type it into their computer to see your screen.</string>
+    <string name="sharing_now">Your screen is being shared right now.</string>
+    <string name="server_url_label">Helper address</string>
+    <string name="connect_button">Connect</string>
+
+    <!-- Wizard -->
+    <string name="wizard_title">Set up OpenRelay</string>
+    <string name="wizard_step_of">Step %1$d of 4</string>
+    <string name="wizard_next">Next</string>
+    <string name="wizard_back">Back</string>
+    <string name="wizard_done">Done</string>
+    <string name="wizard_s1_title">What does this app do?</string>
+    <string name="wizard_s1_body">A person you trust (for example a family member) can see your screen and help you when something is confusing.\n\nYou always stay in charge. Sharing happens ONLY when you press a big button or tap Accept. Nothing is ever shared secretly.\n\nWhen someone is looking at your screen, you will see a white bar at the top that says OpenRelay.</string>
+    <string name="wizard_s2_title">Turn on two switches</string>
+    <string name="wizard_s2_body">This app needs two switches in the phone settings. Both are free and made by Android itself.</string>
+    <string name="wizard_s2_control">1. Remote control</string>
+    <string name="wizard_s2_control_body">Lets the helper tap buttons on your screen — only while sharing is on.</string>
+    <string name="wizard_s2_open_control">Open Remote control settings</string>
+    <string name="wizard_s2_keyboard">2. Typing</string>
+    <string name="wizard_s2_keyboard_body">Lets the helper type words into your phone.</string>
+    <string name="wizard_s2_open_keyboard">Open Typing settings</string>
+    <string name="wizard_s2_refresh">I turned them on — check again</string>
+    <string name="wizard_s3_title">Try it out now</string>
+    <string name="wizard_s3_body">Let\'s make sure help can really reach this phone.\n\n1. Press the big circle button below.\n2. If the circle wiggles — control works!\n3. Type a letter in the box. If a check mark appears — typing works!</string>
+    <string name="wizard_s3_test_button">Tap me to test</string>
+    <string name="wizard_s3_type_here">Type anything here</string>
+    <string name="wizard_s3_control_ok">Control works ✓</string>
+    <string name="wizard_s3_keyboard_ok">Typing works ✓</string>
+    <string name="wizard_s3_control_fail">Control not working yet. Go back to Step 2.</string>
+    <string name="wizard_s3_keyboard_fail">Typing not working yet. Go back to Step 2.</string>
+    <string name="wizard_s4_title">All set!</string>
+    <string name="wizard_s4_body">From now on:\n\n• Your helper opens OpenRelay on their computer.\n• They type the code shown on the main screen.\n• Your phone asks: Allow? You tap Accept — or Decline.\n• To stop any time, open this app and press Stop sharing, or press Stop on the white bar at the top.\n\nYou can redo this setup any time.</string>
+
+    <!-- Incoming request (ADR-006 §4) -->
+    <string name="prompt_title">Someone wants to help you</string>
+    <string name="prompt_body">%1$s wants to see your screen.\n\nNothing is shared until you tap Accept.</string>
+    <string name="prompt_accept">Accept</string>
+    <string name="prompt_decline">Decline</string>
+    <string name="prompt_expired">The request expired. Ask the person to try again.</string>
+
+    <!-- Screen-sharing notification (ADR-006 §2) -->
+    <string name="share_notif_channel">Screen sharing</string>
+    <string name="share_notif_title">Your screen is being shared</string>
+    <string name="share_notif_text">%1$s is helping you right now.</string>
+    <string name="share_notif_stop">Stop</string>
+
+    <!-- Owner messages channel (actions API, ADR-006 §5) -->
+    <string name="msg_notif_channel">Messages from your helper</string>
+
+    <!-- Install (ADR-006 §5 install-apk) -->
+    <string name="install_confirm_title">Install app?</string>
+    <string name="install_not_downloaded">The app has not been received yet. Please try again in a minute.</string>
+
+    <!-- Services -->
+    <string name="control_service_label">OpenRelay remote control</string>
+    <string name="control_service_description">Adds the ability to tap the screen on your behalf — but only while your screen is being shared through OpenRelay. It never reads anything on your screen.</string>
+    <string name="ime_label">OpenRelay typing</string>
+
+    <!-- Misc -->
+    <string name="ok">OK</string>
+    <string name="cancel">Cancel</string>
+    <string name="error_generic">Something went wrong. Please try again.</string>
+</resources>

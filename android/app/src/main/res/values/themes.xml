@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Large, high-contrast type for the target audience (ADR-006 §3). -->
+<resources>
+    <style name="Theme.OpenRelay" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+    </style>
+
+    <style name="Text.OpenRelay.Title" parent="TextAppearance.Material3.HeadlineMedium">
+        <item name="android:textSize">30sp</item>
+        <item name="android:textStyle">bold</item>
+    </style>
+
+    <style name="Text.OpenRelay.Body" parent="TextAppearance.Material3.BodyLarge">
+        <item name="android:textSize">20sp</item>
+        <item name="android:lineSpacingMultiplier">1.3</item>
+    </style>
+
+    <style name="Text.OpenRelay.Button" parent="TextAppearance.Material3.LabelLarge">
+        <item name="android:textSize">20sp</item>
+    </style>
+
+    <style name="Button.OpenRelay.Big" parent="Widget.Material3.Button">
+        <item name="android:textSize">22sp</item>
+        <item name="android:paddingTop">18dp</item>
+        <item name="android:paddingBottom">18dp</item>
+    </style>
+
+    <style name="Button.OpenRelay.Outline" parent="Widget.Material3.Button.OutlinedButton">
+        <item name="android:textSize">20sp</item>
+        <item name="android:paddingTop">14dp</item>
+        <item name="android:paddingBottom">14dp</item>
+    </style>
+</resources>

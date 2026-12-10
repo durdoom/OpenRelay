@@ -1,0 +1,16 @@
+# Gradle
+.gradle/
+build/
+local.properties
+
+# IDE
+.idea/
+*.iml
+captures/
+
+# The gomobile AAR is built (CI or locally), never committed.
+app/libs/*.aar
+app/libs/*.jar
+
+# OS noise
+.DS_Store
