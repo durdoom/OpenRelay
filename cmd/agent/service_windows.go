@@ -22,10 +22,13 @@ func runningAsService() bool {
 	return err == nil && is
 }
 
-// runAsService runs fn under the SCM. fn returning an error surfaces as
-// a non-zero service exit code; details are in <state>/agent.log.
-func runAsService(fn func(ctx context.Context) error) error {
-	return svc.Run(serviceName, &agentService{run: fn})
+// runAsService runs the supervisor under the SCM: it keeps one child
+// agent process alive, placed in the interactive console session when a
+// user is logged on. Agent failures surface as a non-zero service exit
+// code only when the supervisor itself cannot continue; details are in
+// <state>/agent.log (children) and <state>/service.log (supervisor).
+func runAsService(supervise func(ctx context.Context) error) error {
+	return svc.Run(serviceName, &agentService{run: supervise})
 }
 
 type agentService struct {
@@ -56,8 +59,7 @@ func (s *agentService) Execute(_ []string, req <-chan svc.ChangeRequest, status 
 				return false, 0
 			}
 		case err := <-done:
-			// The agent exited on its own (server gone + ctx still open
-			// is not a case today, but treat any exit as service stop).
+			// The supervisor exited on its own: treat as service stop.
 			cancel()
 			if err != nil {
 				return false, 1

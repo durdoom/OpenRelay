@@ -91,6 +91,20 @@ func run() error {
 		*name = h
 	}
 
+	if runningAsService() {
+		// Session 0 has no desktop: capture and input only work from the
+		// interactive session, so the service supervises a child agent
+		// process placed in the console session (see supervisor_windows.go).
+		svcLog := logging.New(*logLevel, filepath.Join(*stateDir, "service.log"))
+		svcLog.Info("supervisor starting", "version", version.String(), "server", *server)
+		err := runAsService(func(ctx context.Context) error {
+			e := supervise(ctx, effectiveLogFile(*logFile, *stateDir))
+			svcLog.Info("supervisor stopped", "reason", fmt.Sprint(e))
+			return e
+		})
+		return err
+	}
+
 	log := logging.New(*logLevel, effectiveLogFile(*logFile, *stateDir))
 	id, err := identity.LoadOrCreate(*stateDir, *name)
 	if err != nil {
@@ -166,9 +180,6 @@ func run() error {
 			Log:       log,
 			Manager:   mgr,
 		}).Run(ctx)
-	}
-	if runningAsService() {
-		return runAsService(run)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()

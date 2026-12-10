@@ -144,6 +144,13 @@ live in `<state>/Transfers`), `-max-transfer-mb` (per-file cap, default
 `-audio` (serve the or-audio playback loopback, default on; `-audio=false`
 disables it — the channel is WASAPI/Windows-only).
 
+Under Windows the deployed service is a supervisor: session 0 has no
+desktop, so the service keeps a child agent process running in the
+active console session (RustDesk-style), where view/input/audio see the
+real screen; with nobody logged on the child runs in session 0 and only
+files/terminal stay available. Logs: `<state>/agent.log` (child) and
+`<state>/service.log` (supervisor).
+
 ### Deploying agents from the server (one line)
 
 The server build embeds matching agent binaries (CI, release and Docker
