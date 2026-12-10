@@ -3,6 +3,25 @@
 Updated every milestone. "Accepted" means consciously shipped in that
 milestone with a scheduled fix.
 
+## M4a (file transfer)
+
+- **The Transfers directory is a flat exchange point.** Downloads are
+  served only from `<state>/Transfers`, uploads land there with sanitized,
+  uniquified names (never overwriting). Arbitrary-path reads/writes are
+  deliberately out of scope; a "pick any file" flow would need a host-side
+  native picker (M6 stretch candidate).
+- **Controller hashing is whole-payload in memory.** The browser computes
+  sha256 over the full file before an upload and over the assembled
+  download before saving — fine at the 2 GiB cap for typical assistance
+  payloads; a streaming digest (or webcrypto chunked hashing) is future
+  work if large media files become a real use case.
+- **No transfer notifications on the host yet.** Files appear in the
+  directory; a Windows toast per completed transfer (like the planned
+  audio indicator) is scheduled with the M4c notification work.
+- **install-apk keeps waiting for this channel on Android** — the Android
+  host does not implement the or-files label yet; wiring it (plus the
+  sha256 hand-off to VerifyAPKFile) is M7-finalization work.
+
 ## M7 (Android)
 
 - **Controller cannot send actions or keydown text yet (host side done).**

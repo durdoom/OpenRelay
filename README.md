@@ -50,6 +50,13 @@ M6 stretch → M7 Android host agent ([ADR-006](docs/adr/ADR-006-m7-android.md))
   **register their Ed25519 key on first connect** (TOFU, audited) and
   **sign a per-connection challenge** on every later connect — a stolen
   device id alone is worthless. `-pin` remains a deprecated alias.
+- **File transfer (M4a)**: a **Files** panel in the web controller uploads
+  and downloads through the host's dedicated `Transfers` directory
+  ([ADR-009](docs/adr/ADR-009-m4-services.md)). sha256 is verified on
+  every transfer, names are sanitized, existing files are never
+  overwritten (uniquified), a per-file size cap applies, and everything is
+  control-gated like input — view-only sessions cannot move files.
+  Transfers are counted in the host's session audit log.
 - **Signaling protocol v1** (ADR-001): JSON envelopes over WebSocket,
   `hello/welcome/offer/answer/ice/bye/ctrl/error`, opaque relay of SDP/ICE,
   reconnect-replaces-session semantics.
@@ -100,7 +107,10 @@ Agent flags worth knowing: `-password` (device password; default:
 generated once and stored in `<state>/password.json`), `-fps` (default
 15), `-jpeg-quality` (default 70), `-mode` (`managed`|`assisted`, default
 assisted), `-allow-input` (enable input control on an assisted host — the
-operator's explicit consent), `-pin` (deprecated alias for `-password`).
+operator's explicit consent), `-pin` (deprecated alias for `-password`),
+`-files` (serve the file-transfer channel, default on; uploads/downloads
+live in `<state>/Transfers`), `-max-transfer-mb` (per-file cap, default
+2048).
 
 ### HTTPS in one line (M3b)
 

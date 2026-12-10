@@ -132,3 +132,24 @@ no admin TLS on the listener itself (loopback/LAN bind is the documented
 deployment); live session kill and device disable-until-M4 (mode/rename
 take effect at next registration, not mid-session).
 
+
+## STRIDE-lite review — M4a (file transfer)
+
+Scope: the or-files DataChannel (ADR-009): upload into the host's
+Transfers directory, download out of it, control-gated like input.
+
+| Category | Current state | Disposition |
+| --- | --- | --- |
+| Spoofing | transfers ride the established, password-gated peer connection; no new identifiers or trust decisions | OK |
+| Tampering | sha256 verified host-side before an upload commits and delivered with every download for the controller to verify; chunk stream cannot commit partially (size-checked, .part rename only after digest match) | OK |
+| Repudiation | completed transfer count lands in the session-close audit line (transfers=N); the transfer dir itself shows what arrived | OK |
+| Information disclosure | downloads are served **only** from the Transfers directory (name sanitized again at open + resolved-path prefix check) — the controller cannot read arbitrary host files; the directory path is revealed to the connected controller by design (it is the exchange point) | OK |
+| Denial of service | per-file size cap (default 2 GiB) enforced at offer time and at write time (overrun aborts); one transfer per direction; unknown channel labels ignored; junk chunks without an active upload are counted, not processed | OK |
+| Elevation of privilege | uploads cannot escape the directory (separators/dots/reserved names sanitized, collision uniquified, never overwrites); files are written as regular user-owned files, no execution | OK |
+
+M4a-specific accepted risks: the Transfers directory is the shared
+exchange point — whoever controls the host filesystem can see whatever the
+controller dropped there (it is the owner's machine); download listing is
+flat (no subdirectories); large-file hashing holds the whole payload in
+controller memory for the digest (fine at the 2 GiB cap for typical
+assistance payloads, revisit with streaming if ever needed).
