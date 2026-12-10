@@ -1,0 +1,201 @@
+// Package client maintains the agent's signaling session: connect, register,
+// serve inbound envelopes, reconnect with exponential backoff and jitter.
+package client
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"math/rand"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"openrelay/agent/identity"
+	"openrelay/internal/signaling"
+)
+
+// Dialer abstracts how the client obtains a signaling connection; tests
+// substitute in-memory implementations.
+type Dialer interface {
+	Dial(ctx context.Context, url string) (signaling.Conn, error)
+}
+
+// WSDialer dials ws:// or wss:// signaling endpoints.
+type WSDialer struct{}
+
+// Dial connects to the given signaling URL.
+func (WSDialer) Dial(ctx context.Context, url string) (signaling.Conn, error) {
+	d := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	c, _, err := d.DialContext(ctx, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	return signaling.NewWSConn(c), nil
+}
+
+// Options configures a Client.
+type Options struct {
+	ServerURL string
+	Identity  *identity.Identity
+	Platform  string
+	Log       *slog.Logger
+	Dialer    Dialer
+	// InitialBackoff and MaxBackoff shape the reconnect curve; zero values
+	// select the defaults (1 s, 30 s).
+	InitialBackoff time.Duration
+	MaxBackoff     time.Duration
+}
+
+// Client is the agent-side signaling session manager.
+type Client struct {
+	opts Options
+	log  *slog.Logger
+}
+
+// New builds a client, filling in defaults for nil fields.
+func New(opts Options) *Client {
+	if opts.Log == nil {
+		opts.Log = slog.Default()
+	}
+	if opts.Dialer == nil {
+		opts.Dialer = WSDialer{}
+	}
+	if opts.InitialBackoff <= 0 {
+		opts.InitialBackoff = time.Second
+	}
+	if opts.MaxBackoff <= 0 {
+		opts.MaxBackoff = 30 * time.Second
+	}
+	return &Client{opts: opts, log: opts.Log}
+}
+
+// Run keeps a session alive until ctx is cancelled, reconnecting with
+// exponential backoff and ±20% jitter. It returns nil on ctx cancellation.
+func (c *Client) Run(ctx context.Context) error {
+	backoff := c.opts.InitialBackoff
+	for {
+		err := c.session(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		c.log.Warn("signaling session ended; reconnecting", "err", err, "backoff", backoff.String())
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(jitter(backoff)):
+		}
+		backoff *= 2
+		if backoff > c.opts.MaxBackoff {
+			backoff = c.opts.MaxBackoff
+		}
+	}
+}
+
+// session performs one connect → hello → welcome → serve cycle.
+func (c *Client) session(ctx context.Context) error {
+	conn, err := c.opts.Dialer.Dial(ctx, c.opts.ServerURL)
+	if err != nil {
+		return fmt.Errorf("dial: %w", err)
+	}
+	defer conn.Close()
+
+	hello := &signaling.Envelope{
+		V:    signaling.ProtoVersion,
+		Type: signaling.TypeHello,
+		Payload: signaling.MustPayload(signaling.HelloPayload{
+			Role:     signaling.RoleHost,
+			DeviceID: c.opts.Identity.DeviceID,
+			Name:     c.opts.Identity.Name,
+			Platform: c.opts.Platform,
+			Proto:    signaling.ProtoVersion,
+		}),
+	}
+	if err := conn.WriteEnvelope(hello); err != nil {
+		return fmt.Errorf("send hello: %w", err)
+	}
+
+	envCh, errCh := startReader(conn)
+
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-errCh:
+		return fmt.Errorf("read: %w", err)
+	case env := <-envCh:
+		switch env.Type {
+		case signaling.TypeWelcome:
+			var wp signaling.WelcomePayload
+			if err := signaling.DecodePayload(env, &wp); err != nil {
+				return fmt.Errorf("welcome payload: %w", err)
+			}
+			c.log.Info("registered with server", "server", wp.Server, "device", wp.DeviceID)
+		case signaling.TypeError:
+			return helloError(env)
+		default:
+			return fmt.Errorf("expected welcome, got %q", env.Type)
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-errCh:
+			return fmt.Errorf("read: %w", err)
+		case env := <-envCh:
+			c.handle(env)
+		}
+	}
+}
+
+func helloError(env *signaling.Envelope) error {
+	var ep signaling.ErrorPayload
+	if err := signaling.DecodePayload(env, &ep); err != nil {
+		return fmt.Errorf("server rejected hello")
+	}
+	return fmt.Errorf("server rejected hello: %s %s", ep.Code, ep.Message)
+}
+
+// handle processes one post-welcome envelope. Media signaling (offer/answer/
+// ice) is logged and deferred until the WebRTC stack lands in M1.
+func (c *Client) handle(env *signaling.Envelope) {
+	switch env.Type {
+	case signaling.TypeOffer, signaling.TypeAnswer, signaling.TypeICE:
+		c.log.Info("media signaling deferred (WebRTC lands in M1)", "type", env.Type, "from", env.From)
+	case signaling.TypeBye:
+		c.log.Info("peer ended session", "from", env.From)
+	case signaling.TypeCtrl:
+		c.log.Info("ctrl received", "from", env.From, "payload", string(env.Payload))
+	case signaling.TypeError:
+		var ep signaling.ErrorPayload
+		if err := signaling.DecodePayload(env, &ep); err != nil {
+			c.log.Warn("undecodable error envelope", "err", err)
+			return
+		}
+		c.log.Warn("server error", "code", ep.Code, "message", ep.Message)
+	default:
+		c.log.Warn("unknown message type", "type", env.Type)
+	}
+}
+
+func startReader(conn signaling.Conn) (<-chan *signaling.Envelope, <-chan error) {
+	envCh := make(chan *signaling.Envelope, 32)
+	errCh := make(chan error, 1)
+	go func() {
+		for {
+			env, err := conn.ReadEnvelope()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			envCh <- env
+		}
+	}()
+	return envCh, errCh
+}
+
+// jitter returns d with ±20% random variation to avoid reconnect stampedes.
+func jitter(d time.Duration) time.Duration {
+	return time.Duration(float64(d) * (0.8 + 0.4*rand.Float64()))
+}
