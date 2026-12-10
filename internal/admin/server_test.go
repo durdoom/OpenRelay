@@ -22,9 +22,12 @@ func testServer(t *testing.T) (*httptest.Server, *store.Store, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	srv, err := New(context.Background(), Deps{Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	srv, created, err := New(context.Background(), Deps{Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !created {
+		t.Fatal("fresh store should create the TOTP secret")
 	}
 	// The fresh secret was logged; pull it from the store to compute codes.
 	secret, err := st.MetaGet(context.Background(), "admin_totp_secret")

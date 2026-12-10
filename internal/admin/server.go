@@ -37,10 +37,12 @@ type Server struct {
 }
 
 // New resolves (or creates) the TOTP secret and returns the admin server.
-// A fresh secret is audit-logged and its provisioning URI printed once.
-func New(ctx context.Context, d Deps) (*Server, error) {
+// A fresh secret is audit-logged and its provisioning URI logged once;
+// created reports whether this call generated it (callers print the QR
+// enrollment sheet at that moment).
+func New(ctx context.Context, d Deps) (*Server, bool, error) {
 	if d.Store == nil {
-		return nil, fmt.Errorf("admin requires a store")
+		return nil, false, fmt.Errorf("admin requires a store")
 	}
 	if d.Log == nil {
 		d.Log = slog.Default()
@@ -50,20 +52,27 @@ func New(ctx context.Context, d Deps) (*Server, error) {
 		s.limit = ratelimit.New(5, 5, nil)
 	}
 	secret, err := d.Store.MetaGet(ctx, "admin_totp_secret")
+	created := false
 	if err != nil {
 		secret, err = GenerateSecret()
 		if err != nil {
-			return nil, fmt.Errorf("totp secret: %w", err)
+			return nil, false, fmt.Errorf("totp secret: %w", err)
 		}
 		if err := d.Store.MetaSet(ctx, "admin_totp_secret", secret); err != nil {
-			return nil, fmt.Errorf("persist totp secret: %w", err)
+			return nil, false, fmt.Errorf("persist totp secret: %w", err)
 		}
-		d.Log.Warn("ADMIN TOTP SECRET CREATED вЂ” scan the provisioning URI below with your authenticator NOW; this line is logged once",
+		created = true
+		d.Log.Warn("ADMIN TOTP SECRET CREATED вЂ” scan the enrollment QR printed above with your authenticator NOW; this line is logged once",
 			"provisioning_uri", ProvisioningURI(secret, "OpenRelay", "admin"))
 		s.audit(ctx, "server", "admin.secret_created", "")
 	}
 	s.secret = secret
-	return s, nil
+	return s, created, nil
+}
+
+// URI returns the otpauth:// provisioning URI for the admin account.
+func (s *Server) URI() string {
+	return ProvisioningURI(s.secret, "OpenRelay", "admin")
 }
 
 // Handler builds the admin routes: the single-page UI under /admin/ and

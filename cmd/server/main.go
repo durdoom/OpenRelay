@@ -42,6 +42,7 @@ func run() error {
 		domain    = flag.String("domain", "", "enable TLS via Let's Encrypt for this domain (comma-separated list allowed)")
 		httpAddr  = flag.String("http-addr", "", "plain-HTTP listener for ACME challenges + redirects (default :80, TLS mode only)")
 		adminAddr = flag.String("admin-addr", "", "enable the admin plane on this listener, e.g. 127.0.0.1:9090 (ADR-008)")
+		adminQR   = flag.Bool("admin-qr", false, "print the admin TOTP enrollment QR code and exit")
 		showVer   = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
@@ -105,18 +106,27 @@ func run() error {
 	}
 	defer func() { _ = st.Close() }()
 
-	// Admin plane (ADR-008): separate listener, TOTP login, audit log.
-	// Disabled until admin_addr is set; a fresh TOTP secret is created
-	// and its provisioning URI logged exactly once, here.
-	var adminSrv *http.Server
-	if cfg.AdminAddr != "" {
-		admin, err := admin.New(context.Background(), admin.Deps{Store: st, Log: log})
-		if err != nil {
-			return fmt.Errorf("admin plane: %w", err)
+	// Admin plane (ADR-008): the TOTP secret is resolved on every start —
+	// created (with a QR enrollment sheet printed exactly once) on first
+	// run, re-printed on demand via -admin-qr. The dedicated listener is
+	// optional; the plane is also mounted under the main listener.
+	adminSrv, adminCreated, err := admin.New(context.Background(), admin.Deps{Store: st, Log: log})
+	if err != nil {
+		return fmt.Errorf("admin plane: %w", err)
+	}
+	if adminCreated || *adminQR {
+		if err := adminSrv.PrintOnboarding(os.Stdout); err != nil {
+			log.Warn("admin enrollment QR render failed", "err", err)
 		}
-		adminSrv = &http.Server{
+	}
+	if *adminQR {
+		return nil
+	}
+	var adminHTTP *http.Server
+	if cfg.AdminAddr != "" {
+		adminHTTP = &http.Server{
 			Addr:              cfg.AdminAddr,
-			Handler:           admin.Handler(),
+			Handler:           adminSrv.Handler(),
 			ReadHeaderTimeout: 5 * time.Second,
 		}
 		log.Info("admin plane enabled", "addr", cfg.AdminAddr, "ui", "http://"+cfg.AdminAddr+"/admin/")
@@ -142,7 +152,7 @@ func run() error {
 				errCh <- err
 			}
 		}()
-		startAdmin(adminSrv, errCh)
+		startAdmin(adminHTTP, errCh)
 		select {
 		case <-ctx.Done():
 			log.Info("shutdown signal received")
@@ -154,7 +164,7 @@ func run() error {
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Warn("graceful shutdown incomplete", "err", err)
 		}
-		stopAdmin(adminSrv, shutdownCtx, log)
+		stopAdmin(adminHTTP, shutdownCtx, log)
 		log.Info("stopped")
 		return nil
 	}
@@ -187,7 +197,7 @@ func run() error {
 			errCh <- fmt.Errorf("http server: %w", err)
 		}
 	}()
-	startAdmin(adminSrv, errCh)
+	startAdmin(adminHTTP, errCh)
 	log.Info("TLS listeners up",
 		"tls", cfg.ListenAddr, "http", cfg.HTTPAddr, "http_redirects_to", "https")
 
@@ -206,7 +216,7 @@ func run() error {
 	}
 	shutdown(tlsSrv, "tls")
 	shutdown(httpSrv, "http")
-	stopAdmin(adminSrv, shutdownCtx, log)
+	stopAdmin(adminHTTP, shutdownCtx, log)
 	log.Info("stopped")
 	return nil
 }
