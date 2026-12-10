@@ -3,6 +3,34 @@
 Updated every milestone. "Accepted" means consciously shipped in that
 milestone with a scheduled fix.
 
+## M7 (Android)
+
+- **Actions ride the input DataChannel; the core has no action parser yet.**
+  The ADR-006 §5 Go API (parse/validate/dispatch) ships in `mobile/`, but the
+  shared session still parses every DataChannel text frame with
+  `input.ParseEvent`, so a controller cannot actually deliver `{"kind":"action"}`
+  envelopes to the Android host until `agent/session` gains a payload hook
+  (same for keydown KeyboardEvent.code text beyond the keymap's direct
+  characters). API-complete, wiring pending — needs a small core change.
+- **No emulator/device run yet.** Correctness so far = unit tests (Go: 25 in
+  `mobile/`, Kotlin: 12) + desktop CI + the android CI job building real APKs.
+  The wizard's dispatchGesture self-test, IME commit, PackageInstaller
+  confirm-dialog, and MediaProjection frame flow are coded against the
+  documented APIs but unverified on hardware.
+- **Offers need a live app process.** Without FCM/proprietary push, an offer
+  can only be answered while the helper app's process is alive (host runs in
+  the Application singleton). ADR-006 accepts this for M7; the wizard copy
+  tells the owner to open the app first.
+- **Capabilities are not advertised in hello.** The signaling `HelloPayload`
+  has no capabilities field, so the server (and controller UI) cannot tell
+  that this host is assisted-only, Android, or action-capable; the host
+  declares `platform=android, mode=assisted` and nothing else. Server-side
+  filtering is future work.
+- **install-apk needs the APK transfer path.** `VerifyAPKFile` + the
+  PackageInstaller session exist, but there is no controller→host APK
+  transfer channel yet (chunked binary frames are sketched in the ADR);
+  until then install-apk always answers `apk not transferred yet`.
+
 ## M3c
 
 - **Admin plane trusts whoever holds the TOTP secret or SQLite state.** The
