@@ -40,6 +40,26 @@ milestone with a scheduled fix.
   non-Windows stub answers term-unsupported, and a Unix pty path (fork/
   exec + /dev/ptmx) is deferred until a concrete non-Windows host need.
 
+## M4c (audio)
+
+- **WASAPI COM activation is environment-sensitive.** CoCreateInstance
+  of MMDeviceEnumerator was verified down to the class factory in
+  development, but full activation (QI for IMMDeviceEnumerator) fails
+  inside restricted/sandboxed processes — the live sound check must run
+  on an unencumbered host. The channel degrades correctly: the agent
+  answers the structured `audio-unavailable` notice and the UI surfaces
+  it instead of pretending to be live.
+- **Uncompressed PCM on the wire.** ~768 kbps mono per viewer; fine for
+  LAN assistance, wasteful for many viewers or WAN. Opus encoding is the
+  planned follow-up (ADR-009 defers codecs).
+- **Session-grade consent is broad.** Anyone who can start a view
+  session can hear the host. An on-screen "audio is being shared"
+  indicator on the host (like a calling app) is future work; today the
+  control is the audit log.
+- **Headless CI cannot exercise WebAudio.** The browser-side playback
+  path (AudioWorklet) only loads in non-headless browsers; e2e covers
+  the channel/deny flow, not actual sound.
+
 ## M7 (Android)
 
 - **Controller cannot send actions or keydown text yet (host side done).**

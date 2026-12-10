@@ -64,6 +64,16 @@ M6 stretch → M7 Android host agent ([ADR-006](docs/adr/ADR-006-m7-android.md))
   channel and shell are up, and the shell lives exactly as long as the
   session — closing the view kills it. Control-gated like input; starts
   are audit-logged (`term_sessions`).
+- **Audio (M4c)**: a **Start audio** button in the web controller mirrors
+  the host's playback in real time — WASAPI loopback of the default
+  render endpoint, streamed as raw 48 kHz mono s16le frames (~20 ms) and
+  played through an AudioWorklet
+  ([ADR-009](docs/adr/ADR-009-m4-services.md)). Session-grade consent:
+  starting the view session is the grant, every capture start is loudly
+  audit-logged (`audio_sessions` + a host-side warning), and the
+  operator's button doubles as the browser-mandated gesture. Congested
+  links drop whole frames instead of delaying them. `-audio=false`
+  turns the channel off; non-Windows hosts answer unsupported.
 - **Signaling protocol v1** (ADR-001): JSON envelopes over WebSocket,
   `hello/welcome/offer/answer/ice/bye/ctrl/error`, opaque relay of SDP/ICE,
   reconnect-replaces-session semantics.
@@ -118,7 +128,9 @@ operator's explicit consent), `-pin` (deprecated alias for `-password`),
 `-files` (serve the file-transfer channel, default on; uploads/downloads
 live in `<state>/Transfers`), `-max-transfer-mb` (per-file cap, default
 2048), `-term` (shell command line for the terminal channel, default
-`powershell.exe -NoProfile`; pass `""` to disable the terminal).
+`powershell.exe -NoProfile`; pass `""` to disable the terminal),
+`-audio` (serve the or-audio playback loopback, default on; `-audio=false`
+disables it — the channel is WASAPI/Windows-only).
 
 ### HTTPS in one line (M3b)
 

@@ -173,3 +173,24 @@ on the host by definition — the consent gate and audit trail are the
 controls, nothing else; on Windows the shell inherits the agent console's
 elevation level, so an elevated agent grants an elevated terminal (the
 README documents running the agent as a normal user).
+
+## STRIDE-lite review — M4c (audio)
+
+Scope: the or-audio DataChannel (ADR-009): one-way loopback of the
+host's default render endpoint to the controller, session-grade consent.
+
+| Category | Current state | Disposition |
+| --- | --- | --- |
+| Spoofing | audio rides the established, password-gated peer connection; no new identifiers or trust decisions | OK |
+| Tampering | the stream is one-way raw PCM; the controller cannot influence the host (inbound frames are counted as violations); the browser plays whatever arrives — a malicious host is out of scope (it owns the machine it projects) | OK |
+| Repudiation | every capture start is audited twice: a loud host-side warning (`AUDIO CAPTURE STARTED`) and the per-session counter (`audio_sessions=N` in the session-close line) | OK |
+| Information disclosure | the controller hears exactly what a person next to the host would hear — inherent to the feature; capture is playback-loopback only, never the microphone; nothing leaves the session | OK |
+| Denial of service | one capture per channel, killed with the channel; frame-sized messages only; congestion drops whole frames host-side instead of queueing (2 MiB cap) | OK |
+| Elevation of privilege | capture runs inside the agent process with no new privileges; `-audio=false` removes the channel entirely; non-Windows agents have no provider and answer unsupported | OK |
+
+M4c-specific accepted risks: session-grade consent means the device
+password grants sound, not just pixels — operators who must not hear the
+host should not get the password; the host-side "capture started"
+notification is a log line today (an on-screen toast is future work); the
+wire format is uncompressed PCM (~768 kbps mono) — bandwidth, not
+secrecy, is the constraint, and codecs (opus) are deferred (ADR-009).
