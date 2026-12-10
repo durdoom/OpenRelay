@@ -1,8 +1,11 @@
 package admin
 
 // uiHTML is the single-page admin UI (ADR-008): vanilla JS + fetch, no
-// build step. Login form → devices table (fingerprint, mode, rename,
-// reset-key) → audit tail. Deliberately minimal: the operator's tool.
+// build step. Operator-console shell: section rail (devices, audit),
+// device groups with live counters, device table with a per-row action
+// menu, audit tail with filters. Deliberately dependency-free: the
+// operator's tool. NOTE: served as a Go raw string — no backticks are
+// allowed anywhere below; JS uses string concatenation, not templates.
 const uiHTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -10,49 +13,220 @@ const uiHTML = `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OpenRelay admin</title>
 <style>
-  :root { color-scheme: light dark; }
-  body { font: 14px/1.5 system-ui, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
-  h1 { font-size: 1.2rem; } h2 { font-size: 1rem; margin-top: 2rem; }
-  table { border-collapse: collapse; width: 100%; }
-  th, td { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid #8884; font-variant-numeric: tabular-nums; }
-  input, button, select { font: inherit; padding: .3rem .6rem; }
-  code { font-size: .85rem; }
-  .online { color: #2a7; } .offline { color: #888; }
-  .err { color: #c33; } .ok { color: #2a7; }
-  #login { margin-top: 4rem; }
-  button.danger { color: #c33; }
+  :root{
+    --bg:#0a141d; --rail:#0c1a26; --side:#0f2030; --line:#1c3448;
+    --row:#112535; --text:#dce9f5; --mut:#8aa3b8;
+    --teal:#2dd4bf; --teal2:#14b8a6; --green:#34d399; --red:#f87171;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{height:100%}
+  body{background:var(--bg);color:var(--text);font:14px/1.45 "Segoe UI",system-ui,sans-serif}
+  button,input,select{font:inherit}
+  code{font-family:Consolas,monospace;font-size:12.5px;color:var(--mut)}
+
+  /* ---- shell ---- */
+  .shell{display:grid;grid-template-columns:64px 248px 1fr;height:100vh}
+  .rail{background:var(--rail);border-right:1px solid var(--line);display:flex;flex-direction:column;align-items:center;padding:14px 0;gap:6px}
+  .logo{width:38px;height:38px;border-radius:10px;background:linear-gradient(135deg,#2dd4bf,#0ea5e9);display:grid;place-items:center;font-weight:800;color:#04222b;font-size:15px;margin-bottom:16px}
+  .nav{width:44px;height:44px;border-radius:10px;display:grid;place-items:center;color:var(--mut);position:relative;border:none;background:none;cursor:pointer}
+  .nav svg{width:21px;height:21px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .nav:hover{color:var(--text);background:#102939}
+  .nav.on{background:#123540;color:var(--teal)}
+  .nav.on::before{content:"";position:absolute;left:-10px;top:10px;bottom:10px;width:3px;border-radius:3px;background:var(--teal)}
+  .nav.soon{opacity:.35;cursor:default}
+  .rail .sp{flex:1}
+  .side{background:var(--side);border-right:1px solid var(--line);padding:18px 14px;display:flex;flex-direction:column;gap:6px;min-width:0}
+  .cta{background:linear-gradient(180deg,#2dd4bf,#14b8a6);color:#04272b;font-weight:700;border:none;border-radius:9px;padding:11px 12px;font-size:14px;text-align:center;cursor:pointer}
+  .cta:hover{filter:brightness(1.07)}
+  .grp{padding:9px 10px;border-radius:8px;color:var(--mut);display:flex;justify-content:space-between;align-items:center;border:1px solid transparent;background:none;cursor:pointer;text-align:left;width:100%}
+  .grp b{color:var(--text);font-weight:600}
+  .grp:hover{background:#12303d}
+  .grp.on{background:#14333f;color:var(--teal);border-color:#1e4a56}
+  .grp.on b{color:var(--teal)}
+  .grp .n{font-size:12px;background:#1a3848;border-radius:20px;padding:1px 9px;color:#9fc2cf}
+  .grp.on .n{background:#0d3a40;color:var(--teal)}
+  .main{display:flex;flex-direction:column;min-width:0}
+  .top{display:flex;align-items:center;gap:12px;padding:13px 20px;border-bottom:1px solid var(--line);background:#0c1c29}
+  .top h1{font-size:16px;font-weight:700;white-space:nowrap}
+  .top h1 span{color:var(--mut);font-weight:400}
+  .q{margin-left:auto;background:#0f2836;border:1px solid var(--line);border-radius:9px;padding:8px 12px;width:280px;color:var(--text);font-size:13px;outline:none}
+  .q:focus{border-color:#2a5a6b}
+  .btn{border:1px solid var(--line);background:#10293a;border-radius:8px;padding:8px 14px;color:var(--text);font-size:13px;cursor:pointer}
+  .btn:hover{background:#153247}
+  .btn.out{color:#f3a6a6}
+  .foot{margin-top:auto;padding:11px 20px;color:var(--mut);font-size:12.5px;border-top:1px solid var(--line);display:flex;gap:18px;align-items:center}
+  .foot b{color:#9fd8d0}
+  .foot .r{margin-left:auto}
+
+  /* ---- tables ---- */
+  .scroll{overflow:auto;flex:1}
+  table{width:100%;border-collapse:collapse}
+  thead th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);text-align:left;padding:11px 14px;border-bottom:1px solid var(--line);background:#0d1e2b;position:sticky;top:0;z-index:1}
+  tbody td{padding:12px 14px;border-bottom:1px solid #14293a;font-size:13.5px;white-space:nowrap}
+  tbody tr:hover td{background:var(--row)}
+  .empty{color:var(--mut);padding:26px 14px !important;white-space:normal !important}
+  .dev{display:flex;align-items:center;gap:11px;font-weight:600}
+  .os{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;font-weight:800;font-size:14px;flex:none}
+  .os.w{background:#123a5c;color:#7cc4ff}.os.a{background:#0f3d2e;color:#5fe0a8}
+  .os.l{background:#3d340f;color:#ffd66b}.os.m{background:#2e2e36;color:#d6d8e0}
+  .os.x{background:#1a3848;color:#9fc2cf}
+  .dev small{display:block;font-weight:400;color:var(--mut);font-size:12px}
+  .chip{display:inline-flex;align-items:center;gap:6px;border-radius:20px;padding:3px 11px;font-size:12px;font-weight:600}
+  .chip i{width:7px;height:7px;border-radius:50%}
+  .chip.on{background:#0d2f22;color:var(--green)}.chip.on i{background:var(--green);box-shadow:0 0 8px var(--green)}
+  .chip.off{background:#1c2431;color:var(--mut)}.chip.off i{background:#5c6b7c}
+  .mode{font-size:12px;border-radius:6px;padding:3px 9px}
+  .mode.mg{background:#123243;color:#8fd6ff}.mode.as{background:#332b12;color:#ffd66b}
+  .view{background:var(--teal2);color:#03272a;font-weight:700;border:none;border-radius:7px;padding:7px 15px;font-size:13px;cursor:pointer;text-decoration:none;display:inline-block}
+  .view:hover{filter:brightness(1.07)}
+  .view.off{background:#1a2836;color:var(--mut);cursor:default}
+  .more{color:var(--mut);border:1px solid var(--line);background:none;border-radius:7px;padding:6px 11px;font-size:14px;cursor:pointer}
+  .more:hover{color:var(--text);background:#153247}
+
+  /* ---- row menu ---- */
+  .menuwrap{position:relative;display:inline-block}
+  .menu{position:absolute;right:0;top:calc(100% + 6px);background:#12283a;border:1px solid var(--line);border-radius:10px;box-shadow:0 14px 34px rgba(0,0,0,.5);min-width:200px;z-index:5;overflow:hidden}
+  .menu button{display:block;width:100%;text-align:left;background:none;border:none;color:var(--text);padding:10px 14px;font-size:13px;cursor:pointer}
+  .menu button:hover{background:#17334a}
+  .menu button[disabled]{color:#4d647a;cursor:default}
+  .menu button.danger{color:var(--red)}
+  .menu hr{border:none;border-top:1px solid var(--line)}
+
+  /* ---- audit ---- */
+  .bar{display:flex;gap:10px;align-items:center;padding:14px 20px;flex-wrap:wrap}
+  .bar label{color:var(--mut);font-size:12.5px}
+  .bar input,.bar select{background:#0f2836;border:1px solid var(--line);border-radius:8px;padding:7px 10px;color:var(--text)}
+  .act{background:var(--teal2);color:#03272a;font-weight:700;border:none;border-radius:8px;padding:8px 16px;cursor:pointer}
+
+  /* ---- login ---- */
+  .gate{display:grid;place-items:center;height:100vh}
+  .card{width:380px;background:var(--side);border:1px solid var(--line);border-radius:16px;padding:30px 30px 26px;text-align:center}
+  .card .logo{margin:0 auto 14px;width:44px;height:44px;font-size:17px}
+  .card h1{font-size:18px}
+  .card p{color:var(--mut);font-size:13px;margin:10px 0 18px}
+  .card input[type=text]{width:100%;background:#0f2836;border:1px solid var(--line);border-radius:9px;padding:12px;font-size:20px;letter-spacing:.35em;text-align:center;color:var(--text);outline:none}
+  .card input[type=text]:focus{border-color:var(--teal2)}
+  .signin{width:100%;margin-top:14px;background:linear-gradient(180deg,#2dd4bf,#14b8a6);color:#04272b;font-weight:800;border:none;border-radius:9px;padding:12px;font-size:15px;cursor:pointer}
+  .card label{display:flex;gap:8px;align-items:center;justify-content:center;color:var(--mut);font-size:13px;margin-top:14px;cursor:pointer}
+  .hint{margin-top:18px;padding-top:14px;border-top:1px dashed var(--line);color:#5f7c96;font-size:12px;line-height:1.5}
+  .err{color:var(--red);min-height:18px;font-size:13px;margin-top:10px !important}
+
+  /* ---- modal / toast ---- */
+  .ov{position:fixed;inset:0;background:rgba(4,10,16,.6);display:grid;place-items:center;z-index:20}
+  .dlg{width:560px;background:var(--side);border:1px solid var(--line);border-radius:16px;padding:24px 26px;box-shadow:0 24px 70px rgba(0,0,0,.55);text-align:left}
+  .dlg h2{font-size:16px;display:flex;align-items:center}
+  .dlg .x{margin-left:auto;background:none;border:none;color:var(--mut);font-size:18px;cursor:pointer}
+  .dlg p{color:var(--mut);font-size:13px;margin:12px 0 16px;line-height:1.55}
+  .cmd{background:#0a1c29;border:1px solid var(--line);border-radius:10px;padding:13px 14px;font-family:Consolas,monospace;font-size:12.5px;color:#9fd8d0;word-break:break-all}
+  .dlg .row{display:flex;gap:10px;margin-top:16px;justify-content:flex-end}
+  .toast{position:fixed;right:20px;bottom:20px;background:#123540;border:1px solid #1e4a56;color:var(--text);border-radius:10px;padding:12px 18px;font-size:13.5px;z-index:30;box-shadow:0 10px 30px rgba(0,0,0,.5)}
+  .toast.bad{border-color:#5b2a2a;color:#ffb4b4}
+  [hidden]{display:none !important}
 </style>
 </head>
 <body>
-<h1>OpenRelay admin</h1>
-<div id="login">
-  <p>Enter the 6-digit code from your authenticator app.</p>
-  <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456">
-  <button onclick="login()">Sign in</button>
-  <p><label><input type="checkbox" id="remember" checked> Remember this browser for 30 days</label></p>
-  <p id="msg" class="err"></p>
+
+<!-- gate -->
+<div id="login" class="gate">
+  <div class="card">
+    <div class="logo">OR</div>
+    <h1>OpenRelay admin</h1>
+    <p>Enter the 6-digit code from your authenticator app.</p>
+    <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="&bull;&bull;&bull;&bull;&bull;&bull;">
+    <button class="signin" onclick="login()">Sign in</button>
+    <label><input type="checkbox" id="remember" checked> Remember this browser for 30 days</label>
+    <p id="msg" class="err"></p>
+    <div class="hint">First time here? Run<br><code>openrelay-server -admin-qr</code><br>and scan the enrollment QR with your authenticator.</div>
+  </div>
 </div>
-<div id="app" hidden>
-  <button onclick="logout()" style="float:right">Sign out</button>
-  <h2>Devices <span id="overview" class="offline"></span></h2>
-  <table id="devices"><thead>
-    <tr><th>Name</th><th>Platform</th><th>Mode</th><th>Online</th><th>Key fingerprint</th>
-        <th>First seen</th><th>Last seen</th><th></th></tr>
-  </thead><tbody></tbody></table>
-  <h2>Audit log</h2>
-  <p>
-    actor <input id="f-actor" size="12" placeholder="admin">
-    action <input id="f-action" size="14" placeholder="device.">
-    <select id="f-limit"><option>50</option><option selected>100</option><option>300</option><option>500</option></select>
-    <button onclick="load()">Apply</button>
-  </p>
-  <table id="audit"><thead>
-    <tr><th>#</th><th>Time</th><th>Actor</th><th>Action</th><th>Details</th></tr>
-  </thead><tbody></tbody></table>
-  <p><button onclick="load()">Refresh</button> <span id="msg2" class="ok"></span></p>
+
+<!-- app shell -->
+<div id="app" class="shell" hidden>
+  <div class="rail">
+    <div class="logo">OR</div>
+    <button class="nav on" id="nav-devices" title="Devices" onclick="section('devices')">
+      <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></button>
+    <button class="nav soon" title="Sessions — coming soon" disabled>
+      <svg viewBox="0 0 24 24"><path d="M4 13a8 8 0 0 1 16 0"/><rect x="2" y="13" width="5" height="7" rx="2"/><rect x="17" y="13" width="5" height="7" rx="2"/></svg></button>
+    <button class="nav soon" title="Access — coming soon" disabled>
+      <svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12 21 3M17 6l3 3"/></svg></button>
+    <button class="nav" id="nav-audit" title="Audit" onclick="section('audit')">
+      <svg viewBox="0 0 24 24"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6"/></svg></button>
+    <button class="nav soon" title="Settings — coming soon" disabled>
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/></svg></button>
+    <div class="sp"></div>
+    <button class="nav" title="Sign out" onclick="logout()">
+      <svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg></button>
+  </div>
+
+  <div class="side" id="side">
+    <button class="cta" onclick="addDevice()">+&nbsp; Add device</button>
+    <div id="groups"></div>
+  </div>
+
+  <div class="main">
+    <div class="top">
+      <h1 id="title">All machines <span></span></h1>
+      <input id="q" class="q" placeholder="Search name, platform, fingerprint&hellip;" oninput="renderDevices()">
+      <button class="btn" onclick="load()">Refresh</button>
+    </div>
+
+    <div class="scroll">
+      <!-- devices -->
+      <div id="sec-devices">
+        <table id="devices"><thead><tr>
+          <th>Device</th><th>Status</th><th>Mode</th><th>Key fingerprint</th>
+          <th>First seen</th><th>Last seen</th><th style="width:130px"></th>
+        </tr></thead><tbody></tbody></table>
+      </div>
+      <!-- audit -->
+      <div id="sec-audit" hidden>
+        <div class="bar">
+          <label>actor</label> <input id="f-actor" size="12" placeholder="admin">
+          <label>action</label> <input id="f-action" size="14" placeholder="device.">
+          <select id="f-limit"><option>50</option><option selected>100</option><option>300</option><option>500</option></select>
+          <button class="act" onclick="loadAudit()">Apply</button>
+          <span id="msg2" style="color:var(--mut);font-size:12.5px"></span>
+        </div>
+        <table id="audit"><thead><tr>
+          <th>#</th><th>Time</th><th>Actor</th><th>Action</th><th>Details</th>
+        </tr></thead><tbody></tbody></table>
+      </div>
+    </div>
+
+    <div class="foot">
+      <span id="foot-controllers"></span>
+      <span class="r">TOTP-secured &middot; single-owner plane (ADR-008)</span>
+    </div>
+  </div>
 </div>
+
+<!-- add-device modal -->
+<div id="modal" class="ov" hidden>
+  <div class="dlg">
+    <h2>Add a device <button class="x" onclick="closeModal()">&times;</button></h2>
+    <p>Start an agent on the new machine and point it at this server.
+       It registers on first connect (TOFU); from then on its key is pinned.
+       Use <b>assisted</b> mode for interactive sessions on a human's desktop,
+       <b>managed</b> for unattended hosts.</p>
+    <div class="cmd" id="cmd"></div>
+    <div class="row">
+      <button class="btn" onclick="copyCmd()">Copy command</button>
+      <button class="btn" onclick="closeModal()">Close</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const $ = (id) => document.getElementById(id);
+const SECTION_TITLES = { devices: 'All machines ', audit: 'Audit log ' };
+let cur = 'devices', devs = [], group = 'all';
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+
 async function api(path, opts) {
   const r = await fetch('/admin/api/' + path, Object.assign({headers: {'Content-Type': 'application/json'}}, opts));
   if (r.status === 401 && path !== 'login') { showLogin(); throw new Error('unauthorized'); }
@@ -60,6 +234,7 @@ async function api(path, opts) {
   return r.json();
 }
 function showLogin() { $('login').hidden = false; $('app').hidden = true; }
+
 async function login() {
   try {
     await api('login', {method: 'POST', body: JSON.stringify({code: $('code').value, remember: $('remember').checked})});
@@ -67,74 +242,172 @@ async function login() {
     await boot();
   } catch (e) { $('msg').textContent = e.message; }
 }
-async function logout() { try { await api('logout', {method: 'POST'}); } catch {} showLogin(); }
+async function logout() { try { await api('logout', {method: 'POST'}); } catch (e) {} showLogin(); }
+
 async function boot() {
-  try { var s = await api('session'); } catch { return showLogin(); }
+  try { var s = await api('session'); } catch (e) { return showLogin(); }
   $('login').hidden = true; $('app').hidden = false;
-  $('overview').textContent = s.controllers != null
-    ? '\u00b7 ' + s.controllers + ' controller(s) connected' : '';
+  $('foot-controllers').innerHTML = s.controllers != null
+    ? '<b>' + s.controllers + ' controller(s) connected</b>' : '';
   await load();
 }
-function fmt(ts) { return ts ? new Date(ts * 1000).toLocaleString() : '\u2014'; }
+
+function section(name) {
+  cur = name;
+  $('nav-devices').className = 'nav' + (name === 'devices' ? ' on' : '');
+  $('nav-audit').className = 'nav' + (name === 'audit' ? ' on' : '');
+  $('side').hidden = name !== 'devices';
+  $('app').style.gridTemplateColumns = name === 'devices' ? '64px 248px 1fr' : '64px 1fr';
+  $('q').hidden = name !== 'devices';
+  $('sec-devices').hidden = name !== 'devices';
+  $('sec-audit').hidden = name !== 'audit';
+  $('title').innerHTML = SECTION_TITLES[name] + '<span id="cnt"></span>';
+  if (name === 'devices') { renderGroups(); renderDevices(); }
+  if (name === 'audit') loadAudit();
+}
+
 async function load() {
-  const devs = await api('devices');
-  const tb = $('devices').tBodies[0]; tb.innerHTML = '';
+  try {
+    devs = await api('devices');
+    if (cur === 'devices') { renderGroups(); renderDevices(); }
+  } catch (e) { toast(e.message, true); }
+  if (cur === 'audit') await loadAudit();
+}
+
+/* ---- devices ---- */
+function osClass(p) {
+  p = (p || '').toLowerCase();
+  if (p.indexOf('win') === 0) return 'w';
+  if (p.indexOf('android') === 0) return 'a';
+  if (p.indexOf('linux') === 0) return 'l';
+  if (p.indexOf('darwin') === 0 || p.indexOf('mac') === 0) return 'm';
+  return 'x';
+}
+function filtered() {
+  const q = $('q').value.trim().toLowerCase();
+  return devs.filter((d) => {
+    if (group === 'online' && !d.online) return false;
+    if (group === 'offline' && d.online) return false;
+    if (group === 'managed' && d.mode !== 'managed') return false;
+    if (group === 'assisted' && d.mode !== 'assisted') return false;
+    if (!q) return true;
+    return (d.name + ' ' + (d.platform || '') + ' ' + (d.key_fingerprint || '')).toLowerCase().indexOf(q) >= 0;
+  });
+}
+function renderGroups() {
+  const g = { all: devs.length, online: 0, managed: 0, assisted: 0, offline: 0 };
   for (const d of devs) {
+    if (d.online) g.online++; else g.offline++;
+    if (d.mode === 'managed') g.managed++; else g.assisted++;
+  }
+  const names = { all: 'All machines', online: 'Online', managed: 'Managed', assisted: 'Assisted', offline: 'Offline' };
+  const host = $('groups'); host.innerHTML = '';
+  for (const k of ['all', 'online', 'managed', 'assisted', 'offline']) {
+    const b = document.createElement('button');
+    b.className = 'grp' + (group === k ? ' on' : '');
+    b.innerHTML = '<b>' + names[k] + '</b><span class="n">' + g[k] + '</span>';
+    b.onclick = () => { group = k; renderGroups(); renderDevices(); };
+    host.append(b);
+  }
+  const c = $('cnt'); if (c) c.textContent = '\u00b7 ' + devs.length;
+}
+function fmt(ts) { return ts ? new Date(ts * 1000).toLocaleString() : '\u2014'; }
+
+function renderDevices() {
+  const tb = $('devices').tBodies[0]; tb.innerHTML = '';
+  const rows = filtered();
+  if (!rows.length) {
     const tr = document.createElement('tr');
-    tr.innerHTML = '<td></td><td></td><td></td>' +
-      '<td class="' + (d.online ? 'online">online' : 'offline">offline') + '</td>' +
-      '<td><code>' + (d.key_fingerprint || '\u2014 no key') + '</code></td>' +
+    tr.innerHTML = '<td class="empty" colspan="7">No devices here yet. Click <b>+ Add device</b>, start the agent on a machine, and it will register on first connect.</td>';
+    tb.append(tr); return;
+  }
+  for (const d of rows) {
+    const tr = document.createElement('tr');
+    const letter = (d.platform || '?').charAt(0).toUpperCase();
+    tr.innerHTML =
+      '<td><div class="dev"><div class="os ' + osClass(d.platform) + '">' + letter + '</div>' +
+      '<div>' + esc(d.name) + '<small>' + esc(d.platform || '\u2014') + '</small></div></div></td>' +
+      '<td>' + (d.online ? '<span class="chip on"><i></i>Online</span>' : '<span class="chip off"><i></i>Offline</span>') + '</td>' +
+      '<td><span class="mode ' + (d.mode === 'managed' ? 'mg">managed' : 'as">assisted') + '</span></td>' +
+      '<td><code>' + esc(d.key_fingerprint || '\u2014 no key') + '</code></td>' +
       '<td>' + fmt(d.first_seen) + '</td><td>' + fmt(d.last_seen) + '</td><td></td>';
-    const tds = tr.children;
-    tds[0].textContent = d.name; tds[1].textContent = d.platform || '\u2014';
-    const sel = document.createElement('select');
-    for (const m of ['assisted', 'managed']) {
-      const o = document.createElement('option'); o.value = m; o.textContent = m;
-      if (m === d.mode) o.selected = true; sel.append(o);
-    }
-    sel.onchange = () => patchDevice(d.id, {mode: sel.value});
-    tds[2].append(sel);
-    const ren = document.createElement('button'); ren.textContent = 'rename';
-    ren.onclick = async () => {
-      const n = prompt('New name for ' + d.name, d.name);
-      if (n) await patchDevice(d.id, {name: n});
-    };
-    const reset = document.createElement('button'); reset.textContent = 'reset key';
-    reset.className = 'danger';
-    reset.onclick = async () => {
-      if (!confirm('Reset the device key? The device must re-register on next connect.')) return;
-      try {
-        await api('devices/' + d.id + '/reset-key', {method: 'POST'});
-        $('msg2').textContent = 'key reset for ' + d.name; await load();
-      } catch (e) { alert(e.message); }
-    };
-    const kick = document.createElement('button'); kick.textContent = 'kick';
-    if (!d.online) kick.disabled = true;
-    kick.onclick = async () => {
-      if (!confirm('Drop the live connection of ' + d.name + '? It will reconnect.')) return;
-      try {
-        await api('devices/' + d.id + '/kick', {method: 'POST'});
-        $('msg2').textContent = 'kicked ' + d.name; await load();
-      } catch (e) { alert(e.message); }
-    };
-    const del = document.createElement('button'); del.textContent = 'delete';
-    del.className = 'danger';
-    del.onclick = async () => {
-      if (!confirm('Delete ' + d.name + ' entirely? Trust is revoked; the device must re-register from scratch.')) return;
-      try {
-        await api('devices/' + d.id, {method: 'DELETE'});
-        $('msg2').textContent = 'deleted ' + d.name; await load();
-      } catch (e) { alert(e.message); }
-    };
-    tds[7].append(ren, ' ', reset, ' ', kick, ' ', del);
+    const td = tr.children[6];
+
+    const link = document.createElement('a');
+    link.className = 'view' + (d.online ? '' : ' off');
+    link.href = '/';
+    link.textContent = '\u25b6 View';
+    link.title = d.online ? 'Open the controller console' : 'Device is offline';
+    link.onclick = (e) => { if (!d.online) e.preventDefault(); };
+    td.append(link);
+
+    const wrap = document.createElement('div'); wrap.className = 'menuwrap';
+    const more = document.createElement('button'); more.className = 'more'; more.textContent = '\u22ef';
+    const menu = document.createElement('div'); menu.className = 'menu'; menu.hidden = true;
+    more.onclick = (e) => { e.stopPropagation(); closeMenus(); menu.hidden = false; };
+    menu.append(
+      item('Rename\u2026', false, async () => {
+        const n = prompt('New name for ' + d.name, d.name);
+        if (n) await patchDevice(d.id, {name: n});
+      }),
+      item('Switch to ' + (d.mode === 'managed' ? 'assisted' : 'managed'), false, async () => {
+        await patchDevice(d.id, {mode: d.mode === 'managed' ? 'assisted' : 'managed'});
+      }),
+      item('Reset key\u2026', false, async () => {
+        if (!confirm('Reset the device key? The device must re-register on next connect.')) return;
+        try { await api('devices/' + d.id + '/reset-key', {method: 'POST'}); toast('key reset for ' + d.name); load(); }
+        catch (e) { toast(e.message, true); }
+      }),
+      item('Kick', !d.online, async () => {
+        if (!confirm('Drop the live connection of ' + d.name + '? It will reconnect.')) return;
+        try { await api('devices/' + d.id + '/kick', {method: 'POST'}); toast('kicked ' + d.name); load(); }
+        catch (e) { toast(e.message, true); }
+      }),
+      sep(),
+      item('Delete\u2026', false, async () => {
+        if (!confirm('Delete ' + d.name + ' entirely? Trust is revoked; the device must re-register from scratch.')) return;
+        try { await api('devices/' + d.id, {method: 'DELETE'}); toast('deleted ' + d.name); load(); }
+        catch (e) { toast(e.message, true); }
+      }, true)
+    );
+    wrap.append(more, menu); td.append(' ', wrap);
     tb.append(tr);
   }
+}
+function item(label, disabled, fn, danger) {
+  const b = document.createElement('button');
+  b.textContent = label; if (danger) b.className = 'danger';
+  if (disabled) { b.disabled = true; b.title = 'device is offline'; }
+  else b.onclick = () => { closeMenus(); fn(); };
+  return b;
+}
+function sep() { const h = document.createElement('hr'); return h; }
+function closeMenus() { for (const m of document.querySelectorAll('.menu')) m.hidden = true; }
+document.addEventListener('click', closeMenus);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeMenus(); closeModal(); } });
+
+async function patchDevice(id, body) {
+  try {
+    await api('devices/' + id, {method: 'PATCH', body: JSON.stringify(body)});
+    toast('saved'); load();
+  } catch (e) { toast(e.message, true); }
+}
+
+/* ---- audit ---- */
+async function loadAudit() {
   const q = new URLSearchParams();
   if ($('f-actor').value) q.set('actor', $('f-actor').value);
   if ($('f-action').value) q.set('action', $('f-action').value);
   q.set('limit', $('f-limit').value);
-  const audit = await api('audit?' + q.toString());
+  let audit;
+  try { audit = await api('audit?' + q.toString()); }
+  catch (e) { if (e.message !== 'unauthorized') toast(e.message, true); return; }
   const atb = $('audit').tBodies[0]; atb.innerHTML = '';
+  if (!audit.length) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td class="empty" colspan="5">No audit entries match the filter.</td>';
+    atb.append(tr); return;
+  }
   for (const e of audit) {
     const tr = document.createElement('tr');
     for (const v of [e.id, fmt(e.ts), e.actor, e.action, e.details]) {
@@ -142,13 +415,36 @@ async function load() {
     }
     atb.append(tr);
   }
+  $('msg2').textContent = audit.length + ' entries';
 }
-async function patchDevice(id, body) {
-  try {
-    await api('devices/' + id, {method: 'PATCH', body: JSON.stringify(body)});
-    $('msg2').textContent = 'saved'; await load();
-  } catch (e) { alert(e.message); }
+
+/* ---- add-device modal ---- */
+function addDevice() {
+  const u = new URL(location.href);
+  const ws = (u.protocol === 'https:' ? 'wss://' : 'ws://') + u.host + '/ws';
+  $('cmd').textContent = 'openrelay-agent.exe -server ' + ws + ' -state agent-data -name new-host -mode managed';
+  $('modal').hidden = false;
 }
+function closeModal() { $('modal').hidden = true; }
+function copyCmd() {
+  navigator.clipboard.writeText($('cmd').textContent).then(() => toast('command copied'));
+}
+
+/* ---- toast ---- */
+let toastTimer = 0;
+function toast(text, bad) {
+  let t = $('toast-el');
+  if (!t) { t = document.createElement('div'); t.id = 'toast-el'; t.className = 'toast'; document.body.append(t); }
+  t.textContent = text; t.className = 'toast' + (bad ? ' bad' : '');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.remove(); }, 3200);
+}
+
+/* ---- auto refresh (visible tab only) ---- */
+setInterval(() => {
+  if ($('app').hidden || document.visibilityState !== 'visible') return;
+  load();
+}, 15000);
+
 boot();
 </script>
 </body>
