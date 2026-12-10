@@ -1,0 +1,121 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+func openTest(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func TestDeviceLifecycle(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+
+	if _, err := s.GetDevice(ctx, "gone"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	id := "11111111111111111111111111111111"
+	if err := s.UpsertDevice(ctx, Device{ID: id, Name: "first", Platform: "windows"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	d, err := s.GetDevice(ctx, id)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if d.Mode != "assisted" {
+		t.Fatalf("default mode must be assisted, got %q", d.Mode)
+	}
+	firstUnix := d.FirstSeenAt.Unix()
+	if d.LastSeenAt.Unix() != firstUnix {
+		t.Fatalf("first insert must stamp both columns identically")
+	}
+
+	// Travel one hour forward and re-register: identity fields refresh,
+	// first_seen stays.
+	nowFunc = func() time.Time { return time.Unix(firstUnix+3600, 0) }
+	t.Cleanup(func() { nowFunc = time.Now })
+	if err := s.UpsertDevice(ctx, Device{ID: id, Name: "second", Platform: "linux"}); err != nil {
+		t.Fatalf("upsert 2: %v", err)
+	}
+	d, err = s.GetDevice(ctx, id)
+	if err != nil {
+		t.Fatalf("get 2: %v", err)
+	}
+	if d.Name != "second" || d.Platform != "linux" {
+		t.Fatalf("identity fields must refresh: %+v", d)
+	}
+	if d.FirstSeenAt.Unix() != firstUnix {
+		t.Fatalf("first_seen must not change: got %d want %d", d.FirstSeenAt.Unix(), firstUnix)
+	}
+	if d.LastSeenAt.Unix() != firstUnix+3600 {
+		t.Fatalf("last_seen must update: got %d want %d", d.LastSeenAt.Unix(), firstUnix+3600)
+	}
+
+	// Mode is preserved across conflict updates. The second device registers
+	// another hour later, so list ordering is deterministic.
+	nowFunc = func() time.Time { return time.Unix(firstUnix+7200, 0) }
+	id2 := "22222222222222222222222222222222"
+	if err := s.UpsertDevice(ctx, Device{ID: id2, Name: "m", Mode: "managed"}); err != nil {
+		t.Fatalf("upsert managed: %v", err)
+	}
+	if err := s.UpsertDevice(ctx, Device{ID: id2, Name: "m2"}); err != nil {
+		t.Fatalf("upsert default: %v", err)
+	}
+	d2, err := s.GetDevice(ctx, id2)
+	if err != nil {
+		t.Fatalf("get managed: %v", err)
+	}
+	if d2.Mode != "managed" {
+		t.Fatalf("mode must survive conflict updates, got %q", d2.Mode)
+	}
+
+	list, err := s.ListDevices(ctx)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("want 2 devices, got %d", len(list))
+	}
+	if list[0].ID != id2 || list[1].ID != id {
+		t.Fatalf("list must be newest-first: [%s %s]", list[0].ID, list[1].ID)
+	}
+}
+
+func TestConcurrentUpserts(t *testing.T) {
+	s := openTest(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 25; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := fmt.Sprintf("%032x", i)
+			err := s.UpsertDevice(context.Background(), Device{ID: id, Name: "n", Platform: "p"})
+			if err != nil {
+				t.Errorf("upsert %s: %v", id, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	list, err := s.ListDevices(context.Background())
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(list) != 25 {
+		t.Fatalf("want 25 devices, got %d", len(list))
+	}
+}
