@@ -23,11 +23,12 @@ jobs:
   go-test:
     strategy:
       fail-fast: false
-      # macos-latest (the shared ARM pool) repeatedly queues >15 min and
-      # GitHub cancels the job before a runner is assigned; pin to the
-      # older, quieter macos-14 pool instead.
+      # macos runner history on this repo: macos-latest (shared ARM pool)
+      # queued >15 min and got cancelled three runs in a row; pinned
+      # macos-14 turned out to be in a deprecation brownout (cancelled
+      # 1 s in). Pin macos-15 — the oldest image without either problem.
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-14]
+        os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
