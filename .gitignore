@@ -7,6 +7,9 @@ coverage.out
 # Go binaries
 *.exe
 
+# Release tooling output
+/dist/
+
 # Runtime state (backing up <data_dir> is the deployment backup)
 /data/
 /agent-state/
