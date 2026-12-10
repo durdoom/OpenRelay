@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -49,6 +50,16 @@ func supervise(ctx context.Context, logFile string) error {
 	// (session 0, SYSTEM) must stay writable by the user-session child
 	// so password.json and agent.log survive the session switch.
 	grantUsersModify(filepath.Dir(logFile))
+
+	// Kill-on-close job: every child is assigned to it, so a hard-killed
+	// supervisor (Stop-Process on the service, crash) cannot leave an
+	// orphan holding the state dir or the agent binary — the OS closes
+	// the job handle and terminates the child.
+	job, err := newKillOnCloseJob()
+	if err != nil {
+		return fmt.Errorf("create job object: %w", err)
+	}
+	defer job.close()
 
 	var (
 		child     *childProc
@@ -83,7 +94,7 @@ func supervise(ctx context.Context, logFile string) error {
 				case <-time.After(backoff):
 				}
 			}
-			c, err := spawnChild(exe, cmdline, userSession)
+			c, err := spawnChild(exe, cmdline, userSession, job)
 			if err != nil {
 				if wantUser {
 					userSession.close()
@@ -181,10 +192,13 @@ type childProc struct {
 	exited bool
 }
 
-func spawnChild(exe, cmdline string, user *consoleSessionToken) (*childProc, error) {
-	// STARTF_USESTDHANDLES with nil handles would hand the child an
-	// invalid stdio triple; leave flags zero — the child has no console
-	// either way and mirrors its logs through -log-file.
+func spawnChild(exe, cmdline string, user *consoleSessionToken, job *jobObject) (*childProc, error) {
+	// CREATE_NO_WINDOW keeps the headless console child invisible in the
+	// user session; the child mirrors its logs through -log-file.
+	const flags = windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NO_WINDOW
+	// Without STARTF_USESTDHANDLES the child gets no stdio at all —
+	// logging.New writes to stderr, whose writes fail harmlessly (the
+	// failover writer keeps the log file alive).
 	si := &windows.StartupInfo{}
 	pi := &windows.ProcessInformation{}
 	cmdlinePtr, err := windows.UTF16PtrFromString(exe + ` ` + cmdline)
@@ -205,17 +219,25 @@ func spawnChild(exe, cmdline string, user *consoleSessionToken) (*childProc, err
 		si.Desktop = desktop
 		if err := windows.CreateProcessAsUser(
 			user.tok, nil, cmdlinePtr, nil, nil, false,
-			windows.CREATE_UNICODE_ENVIRONMENT, envBlock, nil, si, pi,
+			flags, envBlock, nil, si, pi,
 		); err != nil {
 			return nil, fmt.Errorf("create user-session child: %w", err)
 		}
 	} else {
 		if err := windows.CreateProcess(
-			nil, cmdlinePtr, nil, nil, false, windows.CREATE_UNICODE_ENVIRONMENT,
+			nil, cmdlinePtr, nil, nil, false, flags,
 			nil, nil, si, pi,
 		); err != nil {
 			return nil, fmt.Errorf("create session-0 child: %w", err)
 		}
+	}
+	// Assign first, exit-check later: from this moment the OS guarantees
+	// the child dies with the supervisor even on a hard kill.
+	if err := job.assign(pi.Process); err != nil {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		_ = windows.CloseHandle(pi.Process)
+		_ = windows.CloseHandle(pi.Thread)
+		return nil, fmt.Errorf("assign to job: %w", err)
 	}
 	return &childProc{pi: *pi}, nil
 }
@@ -256,3 +278,31 @@ func grantUsersModify(dir string) {
 	cmd := exec.Command("icacls", dir, "/grant", "*S-1-5-32-545:(OI)(CI)M")
 	_ = cmd.Run() // failure is logged by the child if it matters
 }
+
+// jobObject wraps a kill-on-close job: assigned children are terminated
+// by the kernel when the supervisor process dies, so a hard service kill
+// cannot orphan them.
+type jobObject struct{ h windows.Handle }
+
+func newKillOnCloseJob() (*jobObject, error) {
+	h, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	info := &windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(
+		h, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(info)), uint32(unsafe.Sizeof(*info)),
+	); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	return &jobObject{h: h}, nil
+}
+
+func (j *jobObject) assign(p windows.Handle) error {
+	return windows.AssignProcessToJobObject(j.h, p)
+}
+
+func (j *jobObject) close() { _ = windows.CloseHandle(j.h) }
