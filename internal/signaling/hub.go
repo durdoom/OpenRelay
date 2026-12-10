@@ -1,0 +1,274 @@
+package signaling
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"openrelay/internal/metrics"
+	"openrelay/internal/version"
+)
+
+// DeviceStore persists the device registry; the hub updates it when hosts
+// register. Implementations must tolerate concurrent calls.
+type DeviceStore interface {
+	UpsertHost(ctx context.Context, id, name, platform string) error
+}
+
+// session is one registered connection.
+type session struct {
+	id       string
+	role     string
+	name     string
+	platform string
+	conn     Conn
+}
+
+// Hub routes envelopes between registered sessions (ADR-001).
+type Hub struct {
+	mu          sync.RWMutex
+	hosts       map[string]*session
+	controllers map[string]*session
+
+	store DeviceStore
+	met   *metrics.Metrics
+	log   *slog.Logger
+}
+
+// NewHub builds a hub. store and met may be nil (tests).
+func NewHub(store DeviceStore, met *metrics.Metrics, log *slog.Logger) *Hub {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Hub{
+		hosts:       make(map[string]*session),
+		controllers: make(map[string]*session),
+		store:       store,
+		met:         met,
+		log:         log,
+	}
+}
+
+// HandleConn runs the full lifecycle of one connection: hello handshake,
+// registration, relay loop. It always closes conn before returning.
+func (h *Hub) HandleConn(ctx context.Context, conn Conn) {
+	defer conn.Close()
+
+	s, welcome, err := h.handshake(conn)
+	if err != nil {
+		h.log.Debug("handshake failed", "err", err)
+		return
+	}
+	if err := conn.WriteEnvelope(welcome); err != nil {
+		h.log.Debug("welcome write failed", "device", s.id, "err", err)
+		return
+	}
+	h.register(s)
+	defer h.unregister(s)
+
+	if s.role == RoleHost && h.store != nil {
+		go h.storeDevice(s.id, s.name, s.platform)
+	}
+
+	h.readLoop(ctx, s)
+}
+
+func (h *Hub) storeDevice(id, name, platform string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.store.UpsertHost(ctx, id, name, platform); err != nil {
+		h.log.Warn("device upsert failed", "device", id, "err", err)
+	}
+}
+
+// handshake reads and validates the first envelope and builds the welcome
+// reply. It enforces the hello timeout when the transport supports deadlines.
+func (h *Hub) handshake(conn Conn) (*session, *Envelope, error) {
+	if ds, ok := conn.(deadlineSetter); ok {
+		_ = ds.SetReadDeadline(time.Now().Add(HelloTimeout))
+	}
+	env, err := conn.ReadEnvelope()
+	if ds, ok := conn.(deadlineSetter); ok {
+		_ = ds.SetReadDeadline(time.Time{})
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("read hello: %w", err)
+	}
+	if env.Type != TypeHello {
+		h.reject(conn, env, CodeBadPayload, "first message must be hello")
+		return nil, nil, errors.New("first message is not hello")
+	}
+	if env.V != ProtoVersion {
+		h.reject(conn, env, CodeUnsupportedVersion,
+			fmt.Sprintf("protocol version %d not supported, want %d", env.V, ProtoVersion))
+		return nil, nil, errors.New("unsupported protocol version")
+	}
+	var hp HelloPayload
+	if err := json.Unmarshal(env.Payload, &hp); err != nil {
+		h.reject(conn, env, CodeBadPayload, "malformed hello payload")
+		return nil, nil, fmt.Errorf("decode hello: %w", err)
+	}
+	if err := ValidateHello(&hp); err != nil {
+		h.reject(conn, env, CodeBadPayload, err.Error())
+		return nil, nil, err
+	}
+	if h.met != nil {
+		h.met.Hello()
+	}
+	welcome := &Envelope{
+		V:    ProtoVersion,
+		Type: TypeWelcome,
+		Payload: MustPayload(WelcomePayload{
+			DeviceID: hp.DeviceID,
+			Proto:    ProtoVersion,
+			Server:   "openrelay/" + version.String(),
+			ICE:      []ICEServer{},
+		}),
+	}
+	return &session{
+		id:       hp.DeviceID,
+		role:     hp.Role,
+		name:     hp.Name,
+		platform: hp.Platform,
+		conn:     conn,
+	}, welcome, nil
+}
+
+// register inserts the session, replacing any older session with the same id
+// (ADR-001 rule 2: reconnect semantics).
+func (h *Hub) register(s *session) {
+	h.mu.Lock()
+	m := h.registry(s.role)
+	if old, ok := m[s.id]; ok && old != s {
+		_ = old.conn.Close()
+		h.log.Info("session replaced", "role", s.role, "device", s.id)
+	}
+	m[s.id] = s
+	h.mu.Unlock()
+	h.countOnline(s.role, 1)
+	h.log.Info("session registered", "role", s.role, "device", s.id, "name", s.name)
+}
+
+// unregister removes the session if it is still the registered one.
+func (h *Hub) unregister(s *session) {
+	h.mu.Lock()
+	m := h.registry(s.role)
+	if cur, ok := m[s.id]; ok && cur == s {
+		delete(m, s.id)
+	}
+	h.mu.Unlock()
+	h.countOnline(s.role, -1)
+	h.log.Info("session closed", "role", s.role, "device", s.id)
+}
+
+func (h *Hub) countOnline(role string, delta int64) {
+	if h.met == nil {
+		return
+	}
+	if role == RoleHost {
+		h.met.HostOnline(delta)
+	} else {
+		h.met.ControllerOnline(delta)
+	}
+}
+
+func (h *Hub) registry(role string) map[string]*session {
+	if role == RoleHost {
+		return h.hosts
+	}
+	return h.controllers
+}
+
+// relayedTypes lists envelope types the hub forwards verbatim (ADR-001).
+var relayedTypes = map[string]bool{
+	TypeOffer:  true,
+	TypeAnswer: true,
+	TypeICE:    true,
+	TypeBye:    true,
+	TypeCtrl:   true,
+}
+
+func (h *Hub) readLoop(ctx context.Context, s *session) {
+	for {
+		env, err := s.conn.ReadEnvelope()
+		if err != nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		h.route(s, env)
+	}
+}
+
+// route dispatches one envelope from a registered session.
+func (h *Hub) route(s *session, env *Envelope) {
+	if !relayedTypes[env.Type] {
+		if env.Type == TypeHello {
+			h.reject(s.conn, env, CodeBadPayload, "already registered")
+		} else {
+			h.reject(s.conn, env, CodeUnknownType, "unknown message type "+env.Type)
+		}
+		return
+	}
+	if env.To == "" || env.To == s.id {
+		h.reject(s.conn, env, CodeBadPayload, `relay requires a peer id in "to"`)
+		return
+	}
+	dst := h.lookup(env.To)
+	if dst == nil {
+		if h.met != nil {
+			h.met.RelayError()
+		}
+		h.reject(s.conn, env, CodePeerOffline, "peer is not connected")
+		return
+	}
+	out := &Envelope{
+		V:       ProtoVersion,
+		Type:    env.Type,
+		ID:      env.ID,
+		From:    s.id,
+		Payload: env.Payload,
+	}
+	if err := dst.conn.WriteEnvelope(out); err != nil {
+		if h.met != nil {
+			h.met.RelayError()
+		}
+		h.log.Warn("relay write failed", "from", s.id, "to", dst.id, "err", err)
+		return
+	}
+	if h.met != nil {
+		h.met.Relayed()
+	}
+}
+
+func (h *Hub) lookup(id string) *session {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if s, ok := h.hosts[id]; ok {
+		return s
+	}
+	return h.controllers[id]
+}
+
+// reject writes an error envelope back to conn, referencing the original
+// message id when present. Write errors are ignored: the connection is dying
+// anyway.
+func (h *Hub) reject(conn Conn, orig *Envelope, code, msg string) {
+	var id string
+	if orig != nil {
+		id = orig.ID
+	}
+	_ = conn.WriteEnvelope(&Envelope{
+		V:       ProtoVersion,
+		Type:    TypeError,
+		ID:      id,
+		Payload: MustPayload(ErrorPayload{Code: code, Message: msg}),
+	})
+}
