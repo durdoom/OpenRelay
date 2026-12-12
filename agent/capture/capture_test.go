@@ -28,11 +28,21 @@ func (s *stubSource) Frame() (image.Image, error) {
 	return img, nil
 }
 
-type errSource struct{ n int }
+type flakySource struct {
+	n      atomic.Int64
+	fails  int64 // fail the first n calls, then succeed
+	called atomic.Int64
+}
 
-func (e *errSource) Frame() (image.Image, error) {
-	e.n++
-	return nil, fmt.Errorf("capture boom %d", e.n)
+func (f *flakySource) Frame() (image.Image, error) {
+	i := f.n.Add(1)
+	f.called.Store(i)
+	if i <= f.fails {
+		return nil, fmt.Errorf("capture boom %d", i)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	return img, nil
 }
 
 func TestLoopProducesJPEGFrames(t *testing.T) {
@@ -62,12 +72,29 @@ func TestLoopProducesJPEGFrames(t *testing.T) {
 	}
 }
 
-func TestLoopStopsAfterConsecutiveErrors(t *testing.T) {
-	src := &errSource{}
+// A UAC secure desktop or lock screen fails capture continuously for
+// seconds — the loop must survive that and resume frames when the source
+// recovers, never dying from consecutive failures.
+func TestLoopSurvivesConsecutiveErrorsAndRecovers(t *testing.T) {
+	src := &flakySource{fails: 6}
 	got := make(chan []byte, 1)
-	err := Loop(context.Background(), src, 50, NewEncoder(50), func(j []byte) { got <- j })
-	if err == nil {
-		t.Fatal("want error after consecutive failures")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Loop(ctx, src, 50, NewEncoder(50), func(j []byte) { got <- j }) }()
+
+	select {
+	case j := <-got:
+		if len(j) == 0 {
+			t.Fatal("empty jpeg after recovery")
+		}
+	case <-time.After(10 * time.Second):
+		cancel()
+		t.Fatalf("no frame after source recovery (calls=%d)", src.called.Load())
+	}
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("loop error: %v", err)
 	}
 }
 

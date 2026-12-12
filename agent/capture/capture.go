@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
+	"time"
 
 	"github.com/kbinani/screenshot"
 )
@@ -67,9 +68,13 @@ func (e *Encoder) Encode(img image.Image) ([]byte, error) {
 }
 
 // Loop runs the capture→encode pipeline until ctx is done, calling onFrame
-// with each JPEG payload (copied, owned by the callee). Errors from the
-// source are counted and, after three consecutive failures, stop the loop;
-// a single sporadic failure (e.g. a locked session) is skipped.
+// with each JPEG payload (copied, owned by the callee). Source failures are
+// routine, not fatal: a UAC secure desktop, a lock screen or a display
+// mode change makes GDI capture fail for seconds at a time, and killing
+// the loop there would freeze the stream forever with the data channel
+// still open. Instead the loop keeps retrying — at capture rate for the
+// first few failures, then throttled to one try per second until the
+// source recovers (frames resume automatically).
 func Loop(ctx context.Context, src Source, fps int, enc *Encoder, onFrame func(jpeg []byte)) error {
 	if fps < 1 {
 		fps = 1
@@ -85,8 +90,14 @@ func Loop(ctx context.Context, src Source, fps int, enc *Encoder, onFrame func(j
 			img, err := src.Frame()
 			if err != nil {
 				consecutiveErr++
-				if consecutiveErr >= 3 {
-					return fmt.Errorf("capture failed %d times: %w", consecutiveErr, err)
+				// Back off to 1 Hz while the source is failing so a
+				// minutes-long lock screen costs almost no CPU.
+				if consecutiveErr > 3 {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(time.Second):
+					}
 				}
 				continue
 			}
