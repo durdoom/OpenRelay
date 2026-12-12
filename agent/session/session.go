@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -360,6 +361,14 @@ func (m *Manager) stream(act *activeSession, dc *webrtc.DataChannel) {
 	enc := capture.NewEncoder(m.cfg.Quality)
 	var seq uint32
 	var dropped uint64
+	// The overlay cursor: GDI capture never includes the pointer, so its
+	// normalized position rides along as a text message whenever it moves
+	// (best-effort; browsers without support ignore text frames).
+	type cursorSource interface {
+		CursorPos() (float64, float64, bool)
+	}
+	cs, hasCursor := m.src.(cursorSource)
+	var lastCX, lastCY float64 = -1, -1
 
 	go func() {
 		defer close(act.done)
@@ -367,6 +376,14 @@ func (m *Manager) stream(act *activeSession, dc *webrtc.DataChannel) {
 			if dc.BufferedAmount() > m.cfg.BufferedAmountLimit {
 				dropped++
 				return
+			}
+			if hasCursor {
+				if cx, cy, cok := cs.CursorPos(); cok && (cx != lastCX || cy != lastCY) {
+					lastCX, lastCY = cx, cy
+					_ = dc.SendText(`{"v":1,"type":"cursor","x":` +
+						strconv.FormatFloat(cx, 'f', 4, 64) +
+						`,"y":` + strconv.FormatFloat(cy, 'f', 4, 64) + `}`)
+				}
 			}
 			chunks, err := frames.Chunk(seq, jpeg)
 			if err != nil {

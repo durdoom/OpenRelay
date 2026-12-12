@@ -43,6 +43,7 @@ export function App() {
     bytes: 0,
   });
   const [controlOn, setControlOn] = useState(false);
+  const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null);
   const [files, setFiles] = useState<FilesState>(initialFilesState());
   const [term, setTerm] = useState<TermState>(initialTermState());
   const [audio, setAudio] = useState<AudioState>(initialAudioState());
@@ -112,6 +113,7 @@ export function App() {
       session.onIce = (c) => sig.ice(device.id, c);
       session.onOpen = () => setPhase({ kind: "streaming", device });
       session.onStat = (frames, bytes) => setStreamStats({ frames, bytes });
+      session.onCursor = (x, y) => setCursor({ x, y });
       const dc = pc.createDataChannel("or1", { ordered: true });
       session.attachDataChannel(dc);
 
@@ -175,6 +177,7 @@ export function App() {
     setPhase({ kind: "idle" });
     setStreamNote(null);
     setControlOn(false);
+    setCursor(null);
     setFiles(initialFilesState());
     setTerm(initialTermState());
     setAudio(initialAudioState());
@@ -347,6 +350,22 @@ export function App() {
           </div>
           <div class="canvasbox" ref={boxRef}>
             <canvas ref={canvasRef} width="1280" height="720" tabIndex={0} />
+            {cursor && (
+              <svg
+                class="cursorov"
+                style={{ left: `${cursor.x * 100}%`, top: `${cursor.y * 100}%` }}
+                width="22"
+                height="22"
+                viewBox="0 0 22 22"
+              >
+                <path
+                  d="M4 2 L4 17 L8.2 13.4 L10.8 19.6 L13.6 18.4 L11 12.4 L16.6 12.4 Z"
+                  fill="#fff"
+                  stroke="#111"
+                  stroke-width="1.2"
+                />
+              </svg>
+            )}
             {controlOn && (
               <div class="ctlbadge">CONTROL — clicks and keys go to the host</div>
             )}
@@ -496,6 +515,7 @@ class ActiveSession {
   onIce: ((c: string) => void) | null = null;
   onOpen: (() => void) | null = null;
   onStat: ((frames: number, bytes: number) => void) | null = null;
+  onCursor: ((x: number, y: number) => void) | null = null;
 
   constructor(
     sig: Signal,
@@ -587,6 +607,18 @@ class ActiveSession {
   }
 
   private onMediaChunk(data: unknown) {
+    // Cursor overlay updates ride along as JSON text messages.
+    if (typeof data === "string") {
+      try {
+        const m = JSON.parse(data) as { type?: string; x?: number; y?: number };
+        if (m.type === "cursor" && typeof m.x === "number" && typeof m.y === "number") {
+          this.onCursor?.(m.x, m.y);
+        }
+      } catch {
+        // ignore malformed cursor messages
+      }
+      return;
+    }
     if (!(data instanceof ArrayBuffer)) return;
     const frame = this.reasm.feed(new Uint8Array(data));
     if (!frame) return;
