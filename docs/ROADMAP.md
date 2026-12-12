@@ -1,0 +1,158 @@
+# OpenRelay Development Roadmap
+
+Last updated: 2026-12-12 (after ADR-010 relay transport shipped, `6c91ae5`).
+
+This file is the working backlog. Items move to ADRs when a design
+decision is made, and to commits when shipped. Sizes: S (< day), M
+(days), L (a week or more).
+
+## Baselines (measured, 2026-12-12)
+
+Local host (TEST-LOCAL, p2p and relay): 73 KB/frame average on a busy
+desktop (down from 330 KB before the adaptive stream), 15 fps target,
+input-to-cursor-overlay round trip ~330 ms.
+
+Lenovo-7840HS over the VPN (Keenetic tunnel, isolated from the LAN —
+the motivating ADR-010 case), relay transport:
+
+- p2p → fallback choreography works end to end: p2p offer, 3.5 s ICE
+  window, "p2p failed — retrying through the hub relay…", streaming at
+  t+4 s. Click → first frame 6.8 s total.
+- Forced relay: first frame in 2.3 s.
+- Static desktop: ~1.4 fps (forced keyframes every 2 s), ~0.2 MB/s —
+  the static-frame skip pays off exactly as designed.
+- Input (mouse) round trip: median ~730 ms — dominated by something
+  unprofiled yet (VPN RTT? capture tick on the 2880×1800 panel? input
+  path queueing?). One move of six produced no overlay update — to
+  investigate. This is the number the performance track must crush.
+
+## Now: verification and hygiene
+
+- [ ] **CI**: GitHub Actions matrix (go vet/test/race, golangci-lint,
+  web tsc+build) — quota returns Dec 31; make the first push after that
+  visibly green. Add goreleaser dry-run. Size: S.
+- [ ] **gofmt hygiene**: format or relocate the `.smoke` probes so
+  `gofmt -l` output is empty. Size: S.
+- [ ] **Release v0.1**: tag, goreleaser artifacts (server + 6 agent
+  targets), checksums. Size: S after CI.
+- [ ] **Hub relay integration test over real WebSocket pair** (relay
+  forwarding, peer-offline `To` correlation). Size: S.
+
+## Quick wins (S, each < a day)
+
+- [ ] **Keyframe on demand**: controller sends a `ctrl` envelope when
+  the reassembler lost sync (or after N ms without a frame); the
+  encoder forces the next frame. Recovery from a lost frame drops from
+  ≤2 s to one RTT. Size: S.
+- [ ] **Stream HUD**: fps / KB-s / quality / input round-trip overlay
+  toggled from the toolbar. All counters exist client-side; the input
+  RTT needs a cursor-echo timestamp (relay: piggyback a send timestamp
+  on input envelopes, echo it back in the cursor envelope). This also
+  answers the 730 ms question per environment. Size: S/M.
+- [ ] **Clipboard sync** on demand (button or Ctrl+V in session):
+  text clipboard over an or1 text message (p2p) / relay text envelope
+  (relay). Windows clipboard via syscalls, no cgo. Size: M.
+- [ ] **Admin: active sessions panel** — current session per device
+  (p2p/relay, bytes, fps), a kick button (hub forwards `bye` / agent
+  `CloseAll`). Pairs with the new `Manager.ActivePeer()`. Size: M.
+- [ ] **Preview thumbnails** in the device list: agent serves a tiny
+  JPEG (240 px, q40) on request, polled only while the list is open;
+  privacy toggle per device. Size: M.
+- [ ] **Pairing code**: the agent console shows a short one-time code;
+  the controller enters it instead of the device password; the agent
+  verifies and records the pairing. Needs a small ADR (ADR-011) —
+  password bootstrap is security-sensitive. Size: M.
+- [ ] **Firewall rule installer** for the hub port (server flag or
+  admin action; netsh on Windows). Size: S.
+- [ ] **Controller auto-reconnect**: on signaling drop, re-hello and
+  re-offer with the same transport instead of a dead "connection
+  lost". Size: M.
+
+## Performance track (the biggest wins live here)
+
+- [ ] **DXGI Desktop Duplication capture** (Windows, pure syscalls /
+  COM vtables — no cgo, cross-build stays intact): `AcquireNextFrame`
+  yields dirty rects and ~16 ms frames instead of GDI's 30–60 ms
+  BitBlt + full-screen copy. GDI stays as fallback (lock screen, UAC
+  secure desktop). Size: L. Acceptance: capture ≤ 20 ms p95 on the
+  2880×1800 panel; CPU per session halved.
+- [ ] **Tile-based delta encoding**: split the frame into 32×32-px
+  tiles, hash each, ship only dirty tiles with a compact header; the
+  browser composites onto a persistent canvas. Pairs naturally with
+  DXGI dirty rects (and works over GDI hashes too). Expected: office
+  workloads (typing, cursor) drop from ~73 KB/frame to a few KB; the
+  static-skip generalizes to per-tile skip. Size: L. Acceptance: ≥5×
+  traffic reduction on a typing-only workload, no visual tearing
+  beyond today's.
+- [ ] **Input path profiling + tuning**: break the 730 ms round trip
+  into envelope RTT, agent dispatch, capture-tick alignment, and
+  cursor-echo latency (the HUD item provides the instrumentation).
+  Track per-leg numbers in the HUD. Size: M.
+- [ ] **Binary relay framing**: raw chunk bytes in binary WS frames
+  (or a v2 envelope), hub forwards verbatim; saves the ~33% base64
+  overhead plus JSON parse on the hottest path. Feature-negotiate via
+  the hello `proto` field so old peers keep working. Size: M.
+- [ ] **Adaptive fps ladder**: under congestion, step fps down before
+  quality (12→8→5 fps), using the p2p `bufferedAmount` / relay
+  send-queue depth as the signal — mirrors the existing quality
+  ladder. Size: M.
+- [ ] **Keyframe rate on loss**: reassembler resync count reported
+  upstream; the agent temporarily shortens the keyframe interval.
+  Size: S.
+
+## Platform and parity
+
+- [ ] **Multi-monitor**: display selector (agent captures display N or
+  a union; browser gets the aspect and a switcher; relay carries a
+  display tag in the chunk header). Size: M/L.
+- [ ] **Files, terminal, audio over relay** (deferred by ADR-010):
+  envelope-framed or-files/or-term/or-audio so a VPN session reaches
+  feature parity. Order: clipboard (see quick wins) → files →
+  terminal → audio. Size: L total.
+- [ ] **Keyboard quality pass**: RU layout / IME / dead keys matrix;
+  prefer `code`-based mapping with layout-aware fallback; document
+  known gaps. Size: M.
+- [ ] **Agent auto-update**: `/dl` serves build metadata; the agent
+  compares versions, self-replaces with a service restart, verifies
+  the hash. Removes the manual 4-command upgrade (today's Lenovo
+  dance). Needs stable versioning (drop the `"dist"` placeholder).
+  Size: M/L. Small ADR for the upgrade protocol.
+- [ ] **Wake-on-LAN** from the device list (store the host MAC at
+  registration). Size: S/M.
+- [ ] **Android client**: evaluate the existing `mobile/` package —
+  WebRTC (p2p) is straightforward with Google's stack; relay-only is
+  trivial (plain WebSocket). Decide after the desktop core stabilizes.
+  Size: L.
+
+## Security and operations
+
+- [ ] **Session audit page**: history (who, when, how long, bytes,
+  input events) in the store; admin table + per-device view. Size: M.
+- [ ] **TOTP 2FA** for view sessions (optional per device; TOTPSecret
+  in the device record, verified next to the password). Size: M.
+- [ ] **Session lifetime limits**: max duration / idle timeout,
+  configurable per device; the agent ends the session at the limit
+  with a `ctrl` notice. Size: S/M.
+- [ ] **mDNS discovery** (`_openrelay._tcp`) for zero-config LAN
+  onboarding of controllers. Size: M.
+
+## Quality
+
+- [ ] **Web unit tests (vitest)**: `ActiveSession.onMediaChunk` (would
+  have caught the Uint8Array bug), `FrameReassembler` edge cases
+  (chunk loss, resync, interleaved channels), fallback-timer logic.
+  Size: M.
+- [ ] **Load test**: N hosts × M controllers through one hub, envelope
+  forwarding bench, relay fan-out; publish numbers. Size: M.
+- [ ] **Docs pass**: deployment guide (hub behind TLS, ports, service
+  install), agent flags reference, troubleshooting (the capture WARN
+  and its meanings). Size: M.
+
+## Parking lot (ideas without a slot yet)
+
+- Region capture / "share a window" mode.
+- Remote audio capture on the host side (mic forwarding) — privacy-
+  sensitive, behind explicit consent.
+- Per-device bandwidth caps enforced by the hub.
+- Plugin-friendly control hooks (webhook on session start/end).
+- Multi-hub mesh for site-to-site topologies.
