@@ -43,7 +43,11 @@ type Config struct {
 	// BufferedAmountLimit stops sending new frames once the DataChannel has
 	// this many bytes queued; frames are dropped whole (never queued) past it.
 	BufferedAmountLimit uint64
-	Log                 *slog.Logger
+	// MaxWidth downscales frames wider than it before encoding (0 keeps
+	// native resolution). The default 1920 turns a 2880-wide 200%-DPI
+	// desktop into its logical 1440 — a quarter of the bytes per frame.
+	MaxWidth int
+	Log      *slog.Logger
 	// Source overrides real screen capture (tests). nil = primary display.
 	Source capture.Source
 	// Peer overrides the pion peer connection (tests). nil = real.
@@ -108,10 +112,11 @@ type Manager struct {
 type activeSession struct {
 	peerID    string
 	pc        *webrtc.PeerConnection
-	dc        *webrtc.DataChannel // set on controller-created or1; action replies
-	cancelMu  sync.Mutex          // guards cancel: written by stream (OnOpen), read by closeLocked
-	cancel    context.CancelFunc  // stops the capture loop
-	done      chan struct{}       // closed when the capture loop exited
+	dc        *webrtc.DataChannel                // set on controller-created or1; action replies
+	video     atomic.Pointer[webrtc.DataChannel] // lossy or-video frames channel (optional)
+	cancelMu  sync.Mutex                         // guards cancel: written by stream (OnOpen), read by closeLocked
+	cancel    context.CancelFunc                 // stops the capture loop
+	done      chan struct{}                      // closed when the capture loop exited
 	remoteOK  bool
 	pending   []webrtc.ICECandidateInit
 	inputOK   bool // input control authorized for this session
@@ -271,6 +276,11 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 				m.log.Info("data channel closed", "from", from)
 				m.Drop(from)
 			})
+		case "or-video":
+			// Lossy frame channel (ADR-003): unordered, no retransmits —
+			// congestion drops stale frames instead of queueing them.
+			// No inbound traffic; just remember it for stream().
+			act.video.Store(dc)
 		case "or-files":
 			if m.cfg.Files == nil {
 				m.log.Debug("file transfer unsupported on this host", "from", from)
@@ -343,7 +353,11 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 }
 
 // stream runs the capture→encode→chunk→send loop until the session ends.
-// Frames are dropped whole when the DataChannel is congested (ADR-003).
+// Frames go to the lossy or-video channel when the controller opened one
+// (stale frames are dropped in flight instead of queueing behind slower
+// ones), falling back to the reliable or1 channel otherwise. Frames are
+// dropped whole when the DataChannel is congested (ADR-003), and JPEG
+// quality adapts down under congestion, back up when the link is idle.
 func (m *Manager) stream(act *activeSession, dc *webrtc.DataChannel) {
 	ctx, cancel := context.WithCancel(context.Background())
 	// act.cancel is written here (the view channel's OnOpen) and read in
@@ -359,8 +373,31 @@ func (m *Manager) stream(act *activeSession, dc *webrtc.DataChannel) {
 	act.cancel = cancel
 	act.cancelMu.Unlock()
 	enc := capture.NewEncoder(m.cfg.Quality)
+	enc.MaxWidth = m.cfg.MaxWidth
+	enc.KeyframeInterval = 2 * m.cfg.FPS
 	var seq uint32
 	var dropped uint64
+	// Adaptive quality (RustDesk-style, JPEG flavor): congestion or a
+	// busy send queue steps the quality down; an idle queue steps it back
+	// toward the configured level. The floor keeps text readable.
+	const (
+		qFloor     = 30
+		stepDown   = 10
+		stepUp     = 5
+		adaptEvery = 30 // ticks (~2 s at 15 fps)
+		idleQueue  = 64 * 1024
+		videoQueue = 512 * 1024
+	)
+	q := m.cfg.Quality
+	var lastDropped uint64
+	var ticks int
+	// Frame channel: the lossy or-video when it is open, else or1.
+	videoOut := func() *webrtc.DataChannel {
+		if v := act.video.Load(); v != nil && v.ReadyState() == webrtc.DataChannelStateOpen {
+			return v
+		}
+		return dc
+	}
 	// The overlay cursor: GDI capture never includes the pointer, so its
 	// normalized position rides along as a text message whenever it moves
 	// (best-effort; browsers without support ignore text frames).
@@ -373,9 +410,29 @@ func (m *Manager) stream(act *activeSession, dc *webrtc.DataChannel) {
 	go func() {
 		defer close(act.done)
 		_ = capture.Loop(ctx, m.src, m.cfg.FPS, enc, func(jpeg []byte) {
-			if dc.BufferedAmount() > m.cfg.BufferedAmountLimit {
+			out := videoOut()
+			limit := m.cfg.BufferedAmountLimit
+			if out != dc {
+				limit = videoQueue
+			}
+			if out.BufferedAmount() > limit {
 				dropped++
 				return
+			}
+			ticks++
+			if ticks%adaptEvery == 0 {
+				switch {
+				case dropped > lastDropped || out.BufferedAmount() > limit/4:
+					if q > qFloor {
+						q -= stepDown
+					}
+				case out.BufferedAmount() < idleQueue:
+					if q < m.cfg.Quality {
+						q += stepUp
+					}
+				}
+				lastDropped = dropped
+				enc.Quality = q
 			}
 			if hasCursor {
 				if cx, cy, cok := cs.CursorPos(); cok && (cx != lastCX || cy != lastCY) {
@@ -385,18 +442,21 @@ func (m *Manager) stream(act *activeSession, dc *webrtc.DataChannel) {
 						`,"y":` + strconv.FormatFloat(cy, 'f', 4, 64) + `}`)
 				}
 			}
+			if jpeg == nil {
+				return // static screen; cursor update above was the payload
+			}
 			chunks, err := frames.Chunk(seq, jpeg)
 			if err != nil {
 				return
 			}
 			for _, c := range chunks {
-				if err := dc.Send(c); err != nil {
+				if err := out.Send(c); err != nil {
 					return
 				}
 			}
 			seq++
 		})
-		m.log.Info("capture loop stopped", "from", act.peerID, "frames", seq, "dropped", dropped)
+		m.log.Info("capture loop stopped", "from", act.peerID, "frames", seq, "dropped", dropped, "quality", q)
 	}()
 }
 

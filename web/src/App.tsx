@@ -117,6 +117,14 @@ export function App() {
       const dc = pc.createDataChannel("or1", { ordered: true });
       session.attachDataChannel(dc);
 
+      // Video frames ride a lossy channel (ADR-003): unordered, no
+      // retransmits — congestion drops stale frames instead of queueing
+      // them behind fresher ones. Agents without support never use it
+      // (they keep sending frames over or1); a dropped chunk just skips
+      // one frame, and the reassembler resyncs on the next frame head.
+      const video = pc.createDataChannel("or-video", { ordered: false, maxRetransmits: 0 });
+      session.attachVideoChannel(video);
+
       // File transfer runs on its own channel (ADR-009 M4a); a host
       // without the service simply never answers (10 s timeout surfaces
       // that in the panel).
@@ -549,6 +557,12 @@ class ActiveSession {
       this.onOpen?.();
     };
     dc.onclose = () => this.note("data channel closed");
+    dc.onmessage = (ev) => this.onMediaChunk(ev.data);
+  }
+
+  // attachVideoChannel binds the lossy frame channel; messages share the
+  // media path (binary frames + text cursor updates).
+  attachVideoChannel(dc: RTCDataChannel) {
     dc.onmessage = (ev) => this.onMediaChunk(ev.data);
   }
 

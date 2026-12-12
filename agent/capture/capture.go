@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"hash/fnv"
 	"image"
 	"image/jpeg"
 	"time"
@@ -42,7 +43,21 @@ func (ScreenSource) Frame() (image.Image, error) {
 // Encoder turns frames into JPEG bytes.
 type Encoder struct {
 	Quality int
-	buf     bytes.Buffer
+	// MaxWidth downscales frames wider than it by an integer factor
+	// before encoding (0 disables). A 2x box-decimation of a 2880-wide
+	// 200%-DPI desktop yields the logical 1440x900 — a quarter of the
+	// bytes per frame — which is what keeps the stream ahead of a WiFi
+	// link and the picture behind the cursor, not seconds behind it.
+	MaxWidth int
+	// KeyframeInterval is how many ticks a static screen may skip before
+	// an identical frame is sent anyway (loss recovery on the lossy
+	// video channel). <=0 disables forced resends.
+	KeyframeInterval int
+
+	buf       bytes.Buffer
+	lastHash  uint64
+	hasHash   bool
+	sinceSent int
 }
 
 // NewEncoder returns an encoder; quality is clamped to 1..100.
@@ -59,16 +74,99 @@ func NewEncoder(quality int) *Encoder {
 // Encode JPEG-compresses one frame. The returned slice is owned by the
 // encoder's internal buffer and is valid until the next Encode call —
 // copy it if it must outlive that (the media loop copies when chunking).
+// A pixel-identical frame (after downscaling) returns (nil, nil): the
+// desktop is static, so the bytes and the encode CPU are better spent on
+// nothing; callers keep sending cursor/control updates, and a keyframe
+// goes out every KeyframeInterval ticks so a lost frame on the lossy
+// video channel can never wedge the view on stale content.
 func (e *Encoder) Encode(img image.Image) ([]byte, error) {
+	src := decimated(img, e.MaxWidth)
+	h := pixHash(src)
+	since := e.sinceSent
+	e.sinceSent++
+	if e.hasHash && h == e.lastHash {
+		if e.KeyframeInterval <= 0 || since < e.KeyframeInterval {
+			return nil, nil
+		}
+	}
+	e.lastHash = h
+	e.hasHash = true
+	e.sinceSent = 0
+
 	e.buf.Reset()
-	if err := jpeg.Encode(&e.buf, img, &jpeg.Options{Quality: e.Quality}); err != nil {
+	if err := jpeg.Encode(&e.buf, src, &jpeg.Options{Quality: e.Quality}); err != nil {
 		return nil, fmt.Errorf("jpeg encode: %w", err)
 	}
 	return e.buf.Bytes(), nil
 }
 
+// decimated returns img box-decimated so its width fits maxWidth
+// (integer factor; non-RGBA images pass through untouched).
+func decimated(img image.Image, maxWidth int) image.Image {
+	rgba, ok := img.(*image.RGBA)
+	if !ok || maxWidth <= 0 {
+		return img
+	}
+	f := decimateFactor(rgba.Bounds().Dx(), maxWidth)
+	if f <= 1 {
+		return img
+	}
+	return decimate(rgba, f)
+}
+
+// decimateFactor returns the integer block size that brings width down to
+// max (1 = no scaling); e.g. 2880 -> max 1920 gives 2 (to 1440).
+func decimateFactor(width, max int) int {
+	if max <= 0 || width <= max {
+		return 1
+	}
+	return (width + max - 1) / max
+}
+
+// decimate averages f x f blocks of src into a smaller RGBA (box filter).
+func decimate(src *image.RGBA, f int) *image.RGBA {
+	w := src.Bounds().Dx() / f
+	h := src.Bounds().Dy() / f
+	out := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			var r, g, b, n int
+			for dy := 0; dy < f; dy++ {
+				row := src.Pix[src.PixOffset(x*f, y*f+dy):]
+				for dx := 0; dx < f; dx++ {
+					r += int(row[dx*4])
+					g += int(row[dx*4+1])
+					b += int(row[dx*4+2])
+					n++
+				}
+			}
+			i := (y*w + x) * 4
+			out.Pix[i] = uint8(r / n)
+			out.Pix[i+1] = uint8(g / n)
+			out.Pix[i+2] = uint8(b / n)
+			out.Pix[i+3] = 255
+		}
+	}
+	return out
+}
+
+// pixHash hashes the pixel bytes (post-decimation, so a full-screen
+// re-render at native resolution that decimates identically is still
+// detected as unchanged).
+func pixHash(img image.Image) uint64 {
+	rgba, ok := img.(*image.RGBA)
+	if !ok {
+		return 0
+	}
+	h := fnv.New64a()
+	_, _ = h.Write(rgba.Pix)
+	return h.Sum64()
+}
+
 // Loop runs the capture→encode pipeline until ctx is done, calling onFrame
-// with each JPEG payload (copied, owned by the callee). Source failures are
+// with each JPEG payload (copied, owned by the callee). A nil payload means
+// the frame was pixel-identical to the previous one (static screen): no
+// bytes to ship, cursor/control updates still flow. Source failures are
 // routine, not fatal: a UAC secure desktop, a lock screen or a display
 // mode change makes GDI capture fail for seconds at a time, and killing
 // the loop there would freeze the stream forever with the data channel
@@ -104,6 +202,12 @@ func Loop(ctx context.Context, src Source, fps int, enc *Encoder, onFrame func(j
 			consecutiveErr = 0
 			j, err := enc.Encode(img)
 			if err != nil {
+				continue
+			}
+			if j == nil {
+				// Static screen: no frame to ship, but the callback still
+				// runs so cursor/control updates keep flowing.
+				onFrame(nil)
 				continue
 			}
 			out := make([]byte, len(j))

@@ -54,7 +54,8 @@ func run() error {
 		password   = flag.String("password", "", "device password for view sessions (default: generated once, stored in <state>/password.json)")
 		pin        = flag.String("pin", "", "deprecated alias for -password")
 		fps        = flag.Int("fps", 15, "screen capture frame rate")
-		quality    = flag.Int("jpeg-quality", 70, "JPEG quality 1..100")
+		quality    = flag.Int("jpeg-quality", 70, "JPEG quality 1..100 (floors adaptively under congestion)")
+		maxWidth   = flag.Int("max-width", 1920, "downscale frames wider than this before encoding (0 = native resolution)")
 		mode       = flag.String("mode", signaling.ModeAssisted, "device mode: managed or assisted (ADR-004)")
 		allowInput = flag.Bool("allow-input", false, "enable input control on an ASSISTED host (managed hosts always have it)")
 		filesOn    = flag.Bool("files", true, "serve the file-transfer channel (uploads/downloads in <state>/Transfers, ADR-009)")
@@ -154,6 +155,7 @@ func run() error {
 		PasswordHash: pwHash,
 		FPS:          *fps,
 		Quality:      *quality,
+		MaxWidth:     *maxWidth,
 		Log:          log,
 		Injector:     injector,
 		Files:        filesStore,
