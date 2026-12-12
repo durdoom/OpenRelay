@@ -70,6 +70,74 @@ func (r *recorder) reply(typ string, payload any) error {
 	return nil
 }
 
+// TestSessionNoWedgeAfterFailedICE reproduces the field failure: an offer
+// is accepted, the DataChannel never opens (ICE never connects), the
+// session is dropped — the manager must stay alive and answer the NEXT
+// offer. The old closeLocked waited on act.done unconditionally, which
+// no closer exists for when stream() never ran, deadlocking the manager
+// (mu held forever) after every failed-ICE session.
+func TestSessionNoWedgeAfterFailedICE(t *testing.T) {
+	rec := newRecorder(t)
+	hash, err := passcred.Hash("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := session.NewManager(session.Config{
+		PasswordHash: hash,
+		Source:       &stubSource{},
+	})
+	offer := loopbackOffer(t)
+
+	// First session: accepted, but its channel never opens and ICE dies.
+	go mgr.HandleOffer("ctrl-1", signaling.OfferPayload{SDP: offer.SDP, Password: "pw"}, rec.reply)
+	select {
+	case <-rec.answers:
+	case <-rec.ctrl:
+		t.Fatal("first offer must be accepted")
+	case <-time.After(5 * time.Second):
+		t.Fatal("no answer for the first offer")
+	}
+	// The failed-ICE path: teardown without a started capture loop.
+	mgr.Drop("ctrl-1")
+
+	// The manager must still answer: run the second offer on a goroutine
+	// so a regression (mu wedged) fails via timeout, not test deadlock.
+	go mgr.HandleOffer("ctrl-2", signaling.OfferPayload{SDP: offer.SDP, Password: "pw"}, rec.reply)
+	select {
+	case <-rec.answers:
+	case <-rec.ctrl:
+		t.Fatal("second offer must be accepted")
+	case <-time.After(5 * time.Second):
+		t.Fatal("manager wedged: no answer after a dropped never-opened session")
+	}
+}
+
+// loopbackOffer builds a valid offer SDP from a throwaway peer.
+func loopbackOffer(t *testing.T) webrtc.SessionDescription {
+	t.Helper()
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pc.Close() }()
+	if _, err := pc.CreateDataChannel("or1", nil); err != nil {
+		t.Fatal(err)
+	}
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	// Let ICE gathering finish so the SDP is complete and reusable.
+	select {
+	case <-webrtc.GatheringCompletePromise(pc):
+	case <-time.After(3 * time.Second):
+	}
+	return *pc.LocalDescription()
+}
+
 // TestSessionLoopback runs the full media path in-process: controller offer
 // → agent password check → answer → ICE exchange → DataChannel → JPEG frames.
 func TestSessionLoopback(t *testing.T) {

@@ -521,15 +521,20 @@ func (m *Manager) closeLocked(reason string) {
 	// has not run yet makes stream() stop itself immediately.
 	act.cancelMu.Lock()
 	cancel := act.cancel
-	published := cancel != nil
-	if !published {
+	started := cancel != nil // stream() published a real cancel → capture loop runs
+	if !started {
 		act.cancel = func() {} // stream will see this and self-stop
 	}
 	act.cancelMu.Unlock()
-	if published {
+	if started {
 		cancel()
 	}
-	if act.done != nil {
+	// Wait for the capture loop only if it actually started: when ICE
+	// never connected, OnOpen never fired, stream() never ran, and done
+	// has no closer — waiting here would deadlock the manager (holding
+	// mu) and wedge every later offer. That is exactly the failed-ICE
+	// wedge seen in the field.
+	if started && act.done != nil {
 		<-act.done
 	}
 	m.log.Info("session closed",
