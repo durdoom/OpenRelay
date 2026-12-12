@@ -48,6 +48,7 @@ export function App() {
   const [audio, setAudio] = useState<AudioState>(initialAudioState());
   const [rec, setRec] = useState<RecState>(initialRecState());
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
   const sessionRef = useRef<ActiveSession | null>(null);
   const ftRef = useRef<FileTransfer | null>(null);
   const termRef = useRef<TermSession | null>(null);
@@ -344,12 +345,24 @@ export function App() {
               <button onClick={stopSession}>Disconnect</button>
             </span>
           </div>
-          <div class="canvasbox">
+          <div class="canvasbox" ref={boxRef}>
             <canvas ref={canvasRef} width="1280" height="720" tabIndex={0} />
             {controlOn && (
               <div class="ctlbadge">CONTROL — clicks and keys go to the host</div>
             )}
             {rec.rec && <div class="recbadge">● REC</div>}
+            <button
+              class="fsbtn"
+              onClick={() => {
+                const box = boxRef.current;
+                if (!box) return;
+                if (document.fullscreenElement) void document.exitFullscreen();
+                else void box.requestFullscreen().catch(() => {});
+              }}
+              title="Fullscreen view (Esc to exit)"
+            >
+              ⛶
+            </button>
           </div>
           <p class="note">
             {streamNote ?? ""}
