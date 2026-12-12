@@ -536,6 +536,7 @@ class ActiveSession {
           .setRemoteDescription({ type: "answer", sdp: p.sdp })
           .then(() => {
             this.remoteSet = true;
+            // Pending candidates already carry sdpMid: "0" (set on arrival).
             for (const c of this.pendingIce) void this.pc.addIceCandidate(c);
             this.pendingIce = [];
           })
@@ -544,7 +545,11 @@ class ActiveSession {
       }
       case "ice": {
         const p = e.payload as { candidate: string };
-        const init: RTCIceCandidateInit = { candidate: p.candidate };
+        // sdpMid is mandatory in Firefox: a candidate with no media-line
+        // binding is rejected outright ("Cannot add a candidate without
+        // either sdpMid or sdpMLineIndex"), which kills the whole ICE
+        // attempt. The datachannel-only SDP has exactly one section, 0.
+        const init: RTCIceCandidateInit = { candidate: p.candidate, sdpMid: "0" };
         if (this.remoteSet) {
           void this.pc.addIceCandidate(init).catch(() => {});
         } else {
