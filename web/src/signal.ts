@@ -84,8 +84,13 @@ export class Signal {
     }
   }
 
-  offer(to: string, sdp: string, password: string) {
-    this.emit({ v: PROTO, type: "offer", to, payload: { sdp, password } });
+  offer(to: string, sdp: string, password: string, transport = "") {
+    this.emit({ v: PROTO, type: "offer", to, payload: { sdp, password, transport } });
+  }
+
+  /** One relay-transport envelope (ADR-010): input events, cursor, control. */
+  relay(to: string, text: string) {
+    this.emit({ v: PROTO, type: "relay", to, payload: { text } });
   }
 
   ice(to: string, candidate: string) {

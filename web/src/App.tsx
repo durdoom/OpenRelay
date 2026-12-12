@@ -161,9 +161,36 @@ export function App() {
       rc.onState = (s) => setRec(s);
       recRef.current = rc;
 
+      // ?transport=relay skips the p2p attempt entirely (known-broken
+      // ICE, or diagnosing the relay path): no WebRTC offer is sent.
+      const forceRelay = new URLSearchParams(location.search).get("transport") === "relay";
+      if (forceRelay) {
+        session.switchToRelay();
+        sig.offer(device.id, "", pinValue, "relay");
+        return;
+      }
+
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       sig.offer(device.id, pc.localDescription!.sdp, pinValue);
+
+      // Relay fallback (ADR-010): if ICE cannot connect in time (VPN/NAT
+      // topologies where host candidates do not route), retry the whole
+      // handshake with transport "relay" and pull the media through the
+      // hub — the same fallback RustDesk performs with its relay servers.
+      let offered = false;
+      const fallback = window.setTimeout(() => {
+        if (session.opened || offered || session.transport === "relay") return;
+        offered = true;
+        session.switchToRelay();
+        setStreamNote("p2p failed — retrying through the hub relay…");
+        sig.offer(device.id, "", pinValue, "relay");
+      }, 3500);
+      const prevOnOpen = session.onOpen;
+      session.onOpen = () => {
+        window.clearTimeout(fallback);
+        prevOnOpen?.();
+      };
     } catch (e) {
       session.stop();
       sessionRef.current = null;
@@ -520,6 +547,10 @@ class ActiveSession {
   private dc: RTCDataChannel | null = null;
   private frames = 0;
   private bytes = 0;
+  /** Media transport: p2p WebRTC, or hub relay (ADR-010) after ICE fails. */
+  transport: "p2p" | "relay" = "p2p";
+  /** True once the host confirmed the session (dc open / relay answer). */
+  opened = false;
   onIce: ((c: string) => void) | null = null;
   onOpen: (() => void) | null = null;
   onStat: ((frames: number, bytes: number) => void) | null = null;
@@ -553,10 +584,13 @@ class ActiveSession {
     // Binary messages arrive as Blobs by default; we want ArrayBuffers.
     dc.binaryType = "arraybuffer";
     dc.onopen = () => {
+      this.opened = true;
       this.note("streaming…");
       this.onOpen?.();
     };
-    dc.onclose = () => this.note("data channel closed");
+    dc.onclose = () => {
+      if (!this.stopped && this.transport === "p2p") this.note("data channel closed");
+    };
     dc.onmessage = (ev) => this.onMediaChunk(ev.data);
   }
 
@@ -566,19 +600,51 @@ class ActiveSession {
     dc.onmessage = (ev) => this.onMediaChunk(ev.data);
   }
 
-  /** Send one input event as a text frame (ADR-004). */
+  /** Send one input event: or1 text frame (p2p) or relay envelope (ADR-010). */
   sendInput(ev: Record<string, unknown>): boolean {
+    const text = JSON.stringify(ev);
+    if (this.transport === "relay") {
+      this.sig.relay(this.peerID, text);
+      return true;
+    }
     const dc = this.dc;
     if (!dc || dc.readyState !== "open") return false;
-    dc.send(JSON.stringify(ev));
+    dc.send(text);
     return true;
+  }
+
+  /**
+   * Fall back to the hub relay (ADR-010): tear the peer connection down
+   * (ICE cannot connect — VPN/NAT topology) and mark the session so the
+   * next offer is sent with transport:"relay". Files/term/audio need
+   * their own channels and stay p2p-only; view + input keep working.
+   */
+  switchToRelay() {
+    if (this.stopped || this.transport === "relay") return;
+    this.transport = "relay";
+    this.pendingIce = [];
+    this.dc = null;
+    try {
+      void this.pc.close();
+    } catch {
+      /* already failed */
+    }
   }
 
   onEnvelope(e: Envelope) {
     if (this.stopped) return;
     switch (e.type) {
       case "answer": {
-        const p = e.payload as { sdp: string };
+        const p = e.payload as { sdp: string; transport?: string };
+        if (p.transport === "relay") {
+          // Relay offer accepted (ADR-010): frames follow as relay
+          // envelopes through the hub; no peer connection involved.
+          this.opened = true;
+          this.note("streaming via hub relay…");
+          this.onOpen?.();
+          break;
+        }
+        if (this.transport !== "p2p") break; // late answer to a torn-down p2p attempt
         void this.pc
           .setRemoteDescription({ type: "answer", sdp: p.sdp })
           .then(() => {
@@ -590,6 +656,18 @@ class ActiveSession {
           .catch((err) => this.note(`bad answer: ${String(err)}`));
         break;
       }
+      case "relay": {
+        const p = e.payload as { text?: string; data?: string };
+        if (p.data) {
+          const bin = atob(p.data);
+          const chunk = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) chunk[i] = bin.charCodeAt(i);
+          this.onMediaChunk(chunk);
+        } else if (p.text) {
+          this.onMediaChunk(p.text);
+        }
+        break;
+      }
       case "ice": {
         const p = e.payload as { candidate: string };
         // sdpMid is mandatory in Firefox: a candidate with no media-line
@@ -597,6 +675,7 @@ class ActiveSession {
         // either sdpMid or sdpMLineIndex"), which kills the whole ICE
         // attempt. The datachannel-only SDP has exactly one section, 0.
         const init: RTCIceCandidateInit = { candidate: p.candidate, sdpMid: "0" };
+        if (this.transport !== "p2p") break;
         if (this.remoteSet) {
           void this.pc.addIceCandidate(init).catch(() => {});
         } else {
@@ -633,8 +712,17 @@ class ActiveSession {
       }
       return;
     }
-    if (!(data instanceof ArrayBuffer)) return;
-    const frame = this.reasm.feed(new Uint8Array(data));
+    // p2p delivers ArrayBuffers (binaryType), the relay path feeds
+    // decoded Uint8Arrays — both go into the same chunk parser.
+    let bytes: Uint8Array;
+    if (data instanceof ArrayBuffer) {
+      bytes = new Uint8Array(data);
+    } else if (data instanceof Uint8Array) {
+      bytes = data;
+    } else {
+      return;
+    }
+    const frame = this.reasm.feed(bytes);
     if (!frame) return;
     this.frames++;
     this.bytes += frame.byteLength;

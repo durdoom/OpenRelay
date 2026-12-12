@@ -251,6 +251,16 @@ func (c *Client) handle(sender *lockedSender, env *signaling.Envelope) {
 			c.opts.Manager.Drop(env.From)
 		}
 		c.log.Info("peer ended session", "from", env.From)
+	case signaling.TypeRelay:
+		if c.opts.Manager == nil {
+			return
+		}
+		var rp signaling.RelayPayload
+		if err := signaling.DecodePayload(env, &rp); err != nil {
+			c.log.Debug("bad relay payload", "from", env.From, "err", err)
+			return
+		}
+		c.opts.Manager.HandleRelay(env.From, rp)
 	case signaling.TypeAnswer, signaling.TypeCtrl:
 		c.log.Info("ctrl received", "from", env.From, "type", env.Type, "payload", string(env.Payload))
 	case signaling.TypeError:
@@ -260,6 +270,14 @@ func (c *Client) handle(sender *lockedSender, env *signaling.Envelope) {
 			return
 		}
 		c.log.Warn("server error", "code", ep.Code, "message", ep.Message)
+		if ep.Code == signaling.CodePeerOffline && ep.To != "" && c.opts.Manager != nil {
+			// A unicast envelope never reached its peer: for a relay
+			// session (ADR-010) that means the controller is gone — the
+			// writes themselves still succeed through the hub, so this
+			// async error is the only liveness signal. Without it the
+			// capture loop would stream into a dead peer forever.
+			c.opts.Manager.HandlePeerOffline(ep.To)
+		}
 	default:
 		c.log.Warn("unknown message type", "type", env.Type)
 	}

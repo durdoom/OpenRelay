@@ -7,6 +7,7 @@ package session
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"log/slog"
 	"strconv"
@@ -111,9 +112,10 @@ type Manager struct {
 
 type activeSession struct {
 	peerID    string
-	pc        *webrtc.PeerConnection
+	pc        *webrtc.PeerConnection             // nil for relay-transport sessions (ADR-010)
 	dc        *webrtc.DataChannel                // set on controller-created or1; action replies
 	video     atomic.Pointer[webrtc.DataChannel] // lossy or-video frames channel (optional)
+	relay     Reply                              // hub-relay transport: persistent envelope writer (ADR-010)
 	cancelMu  sync.Mutex                         // guards cancel: written by stream (OnOpen), read by closeLocked
 	cancel    context.CancelFunc                 // stops the capture loop
 	done      chan struct{}                      // closed when the capture loop exited
@@ -211,6 +213,33 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 		return
 	}
 
+	// Relay transport (ADR-010): the controller asked to skip WebRTC and
+	// pull the media through the hub — for VPN/NAT topologies where ICE
+	// cannot connect. The Reply lives as long as the signaling
+	// connection, so the capture loop streams through it; a dead socket
+	// fails the writes and ends the session.
+	if op.Transport == signaling.TransportRelay {
+		act := &activeSession{peerID: from, done: make(chan struct{}), relay: reply}
+		act.inputOK = m.inputAllowed()
+		m.active = act
+		m.mu.Unlock()
+		m.log.Info("relay session accepted", "from", from)
+		if act.inputOK {
+			m.log.Warn("INPUT CONTROL ENABLED: controller may move the mouse and type",
+				"from", from, "mode", m.cfg.Mode,
+				"consent", m.cfg.Mode == signaling.ModeManaged, "transport", "relay")
+		}
+		if err := reply(signaling.TypeAnswer, signaling.AnswerPayload{
+			Transport: signaling.TransportRelay,
+		}); err != nil {
+			m.log.Warn("relay answer failed", "from", from, "err", err)
+			m.Drop(from)
+			return
+		}
+		m.stream(act, relaySink{reply})
+		return
+	}
+
 	pc, err := m.peer()
 	if err != nil {
 		m.mu.Unlock()
@@ -240,7 +269,7 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 		switch st {
 		case webrtc.ICEConnectionStateFailed, webrtc.ICEConnectionStateDisconnected, webrtc.ICEConnectionStateClosed:
 			m.log.Info("ice connection ended", "from", from, "state", st.String())
-			m.Drop(from)
+			m.dropIfCurrent(act)
 		}
 	})
 	// The controller (offerer) creates the DataChannels; they show up
@@ -270,11 +299,11 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 					m.log.Warn("INPUT CONTROL ENABLED: controller may move the mouse and type",
 						"from", from, "mode", m.cfg.Mode, "consent", m.cfg.Mode == signaling.ModeManaged)
 				}
-				m.stream(act, dc)
+				m.stream(act, dcSink{dc})
 			})
 			dc.OnClose(func() {
 				m.log.Info("data channel closed", "from", from)
-				m.Drop(from)
+				m.dropIfCurrent(act)
 			})
 		case "or-video":
 			// Lossy frame channel (ADR-003): unordered, no retransmits —
@@ -352,13 +381,66 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 	}
 }
 
+// mediaSink is where the capture loop writes: a DataChannel (p2p) or the
+// signaling relay (ADR-010).
+type mediaSink interface {
+	Send(b []byte) error
+	SendText(s string) error
+	// BufferedAmount reports queued-but-unsent bytes (0 for the relay:
+	// WebSocket writes block on TCP backpressure instead of queueing,
+	// which throttles the capture loop directly).
+	BufferedAmount() uint64
+}
+
+// dcSink adapts a DataChannel to mediaSink.
+type dcSink struct{ dc *webrtc.DataChannel }
+
+func (s dcSink) Send(b []byte) error     { return s.dc.Send(b) }
+func (s dcSink) SendText(t string) error { return s.dc.SendText(t) }
+func (s dcSink) BufferedAmount() uint64  { return s.dc.BufferedAmount() }
+
+// relaySink adapts a session Reply to mediaSink: chunks and cursor/input
+// text travel as relay envelopes through the hub (ADR-010).
+type relaySink struct{ reply Reply }
+
+func (s relaySink) Send(b []byte) error {
+	return s.reply(signaling.TypeRelay, signaling.RelayPayload{
+		Data: base64.StdEncoding.EncodeToString(b),
+	})
+}
+
+func (s relaySink) SendText(t string) error {
+	return s.reply(signaling.TypeRelay, signaling.RelayPayload{Text: t})
+}
+
+func (s relaySink) BufferedAmount() uint64 { return 0 }
+
+// videoQueueLimit backs the lossy or-video channel (ADR-003): stale
+// frames are dropped once this much is queued — roughly 3-4 downscaled
+// frames, versus ~6 on the old full-resolution stream.
+const videoQueueLimit = 512 * 1024
+
+// frameSink picks the outbound path for frame bytes: the lossy or-video
+// channel when it is open, else the reliable or1 (p2p), else the relay.
+// It also returns the congestion limit that applies to that path.
+func (act *activeSession) frameSink(defaultSink mediaSink, defaultLimit uint64) (mediaSink, uint64) {
+	if act.relay != nil {
+		return relaySink{act.relay}, defaultLimit
+	}
+	if v := act.video.Load(); v != nil && v.ReadyState() == webrtc.DataChannelStateOpen {
+		return dcSink{v}, videoQueueLimit
+	}
+	return defaultSink, defaultLimit
+}
+
 // stream runs the capture→encode→chunk→send loop until the session ends.
 // Frames go to the lossy or-video channel when the controller opened one
 // (stale frames are dropped in flight instead of queueing behind slower
 // ones), falling back to the reliable or1 channel otherwise. Frames are
 // dropped whole when the DataChannel is congested (ADR-003), and JPEG
 // quality adapts down under congestion, back up when the link is idle.
-func (m *Manager) stream(act *activeSession, dc *webrtc.DataChannel) {
+func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
+	m.log.Info("stream starting", "from", act.peerID, "relay", act.relay != nil, "fps", m.cfg.FPS)
 	ctx, cancel := context.WithCancel(context.Background())
 	// act.cancel is written here (the view channel's OnOpen) and read in
 	// closeLocked (session teardown) — these race, so both sides take
@@ -386,18 +468,10 @@ func (m *Manager) stream(act *activeSession, dc *webrtc.DataChannel) {
 		stepUp     = 5
 		adaptEvery = 30 // ticks (~2 s at 15 fps)
 		idleQueue  = 64 * 1024
-		videoQueue = 512 * 1024
 	)
 	q := m.cfg.Quality
 	var lastDropped uint64
 	var ticks int
-	// Frame channel: the lossy or-video when it is open, else or1.
-	videoOut := func() *webrtc.DataChannel {
-		if v := act.video.Load(); v != nil && v.ReadyState() == webrtc.DataChannelStateOpen {
-			return v
-		}
-		return dc
-	}
 	// The overlay cursor: GDI capture never includes the pointer, so its
 	// normalized position rides along as a text message whenever it moves
 	// (best-effort; browsers without support ignore text frames).
@@ -410,11 +484,7 @@ func (m *Manager) stream(act *activeSession, dc *webrtc.DataChannel) {
 	go func() {
 		defer close(act.done)
 		_ = capture.Loop(ctx, m.src, m.cfg.FPS, enc, func(jpeg []byte) {
-			out := videoOut()
-			limit := m.cfg.BufferedAmountLimit
-			if out != dc {
-				limit = videoQueue
-			}
+			out, limit := act.frameSink(defaultSink, m.cfg.BufferedAmountLimit)
 			if out.BufferedAmount() > limit {
 				dropped++
 				return
@@ -437,7 +507,7 @@ func (m *Manager) stream(act *activeSession, dc *webrtc.DataChannel) {
 			if hasCursor {
 				if cx, cy, cok := cs.CursorPos(); cok && (cx != lastCX || cy != lastCY) {
 					lastCX, lastCY = cx, cy
-					_ = dc.SendText(`{"v":1,"type":"cursor","x":` +
+					_ = defaultSink.SendText(`{"v":1,"type":"cursor","x":` +
 						strconv.FormatFloat(cx, 'f', 4, 64) +
 						`,"y":` + strconv.FormatFloat(cy, 'f', 4, 64) + `}`)
 				}
@@ -458,6 +528,23 @@ func (m *Manager) stream(act *activeSession, dc *webrtc.DataChannel) {
 		})
 		m.log.Info("capture loop stopped", "from", act.peerID, "frames", seq, "dropped", dropped, "quality", q)
 	}()
+}
+
+// HandleRelay delivers one relay-transport envelope from the controller
+// of the active relay session (ADR-010). Text carries input events and
+// §5 action envelopes — byte-identical to or1 text frames on the p2p
+// path. Inbound binary is reserved: v1 streams agent→controller only.
+func (m *Manager) HandleRelay(from string, rp signaling.RelayPayload) {
+	m.mu.Lock()
+	act := m.active
+	match := act != nil && act.peerID == from && act.relay != nil
+	m.mu.Unlock()
+	if !match {
+		return
+	}
+	if rp.Text != "" {
+		m.handleInput(act, []byte(rp.Text))
+	}
 }
 
 // handleInput parses and applies one text-frame DataChannel message:
@@ -507,12 +594,23 @@ func (m *Manager) handleAction(act *activeSession, data []byte) {
 	m.replyAction(act, m.cfg.DeviceActions.DispatchAction(data))
 }
 
-// replyAction writes one action-result text frame back to the controller.
+// replyAction writes one action-result text frame back to the controller:
+// or1 on the p2p path, a relay envelope on the relay path (ADR-010).
 func (m *Manager) replyAction(act *activeSession, result []byte) {
+	if len(result) == 0 {
+		return
+	}
+	if act.relay != nil {
+		sink := relaySink{act.relay}
+		if err := sink.SendText(string(result)); err != nil {
+			m.log.Debug("action relay reply failed", "from", act.peerID, "err", err)
+		}
+		return
+	}
 	m.mu.Lock()
 	dc := act.dc
 	m.mu.Unlock()
-	if dc == nil || len(result) == 0 {
+	if dc == nil {
 		return
 	}
 	if err := dc.SendText(string(result)); err != nil {
@@ -573,6 +671,45 @@ func (m *Manager) Drop(peerID string) {
 	m.closeLocked("peer ended session")
 }
 
+// dropIfCurrent ends the session only if it is still the active one.
+// Stale teardown callbacks from a replaced session (ICE closed, data
+// channel closed) fire after its successor is installed — and a relay
+// session succeeds a p2p attempt with the SAME peer id (ADR-010) — so
+// matching by id alone would kill the new session.
+func (m *Manager) dropIfCurrent(act *activeSession) {
+	m.mu.Lock()
+	if m.active == act {
+		m.closeLocked("peer ended session")
+	}
+	m.mu.Unlock()
+}
+
+// ActivePeer returns the peer id of the current session, if any (used by
+// tests and status surfaces).
+func (m *Manager) ActivePeer() (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.active == nil {
+		return "", false
+	}
+	return m.active.peerID, true
+}
+
+// HandlePeerOffline ends the active relay session when a unicast envelope
+// to its controller bounced (ADR-010). Relay writes succeed all the way
+// to the hub even after the controller vanishes — the async peer-offline
+// error is the only liveness signal — and a stale error for an old peer
+// id must not kill a successor session, hence the id check.
+func (m *Manager) HandlePeerOffline(peerID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.active == nil || m.active.relay == nil || m.active.peerID != peerID {
+		return
+	}
+	m.log.Info("relay controller gone (peer-offline); ending session", "from", peerID)
+	m.closeLocked("relay peer offline")
+}
+
 // CloseAll ends any active session (used when the signaling connection
 // dies: the peer can no longer be reached through it).
 func (m *Manager) CloseAll() {
@@ -620,7 +757,11 @@ func (m *Manager) closeLocked(reason string) {
 		"actions", act.actions.Load(), "transfers", act.transfers.Load(),
 		"term_sessions", act.terms.Load(), "audio_sessions", act.audios.Load(),
 		"offers_rate_limited_total", m.rateLimited.Load())
-	go func(pc *webrtc.PeerConnection) {
-		_ = pc.Close()
-	}(act.pc)
+	// Relay sessions have no peer connection to close (ADR-010); the
+	// capture loop is already stopped above via cancel.
+	if act.pc != nil {
+		go func(pc *webrtc.PeerConnection) {
+			_ = pc.Close()
+		}(act.pc)
+	}
 }

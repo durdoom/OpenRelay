@@ -10,6 +10,7 @@ import (
 	"hash/fnv"
 	"image"
 	"image/jpeg"
+	"log/slog"
 	"time"
 
 	"github.com/kbinani/screenshot"
@@ -178,6 +179,7 @@ func Loop(ctx context.Context, src Source, fps int, enc *Encoder, onFrame func(j
 		fps = 1
 	}
 	consecutiveErr := 0
+	var lastWarn time.Time
 	tick := newTicker(fps)
 	defer tick.Stop()
 	for {
@@ -188,6 +190,15 @@ func Loop(ctx context.Context, src Source, fps int, enc *Encoder, onFrame func(j
 			img, err := src.Frame()
 			if err != nil {
 				consecutiveErr++
+				// A locked workstation (secure desktop) fails BitBlt for
+				// as long as it lasts — silent retries there cost hours
+				// of "why is the stream empty" debugging, so surface the
+				// condition, throttled.
+				if consecutiveErr >= 3 && time.Since(lastWarn) >= 10*time.Second {
+					lastWarn = time.Now()
+					slog.Warn("screen capture failing; retrying",
+						"consecutive", consecutiveErr, "err", err)
+				}
 				// Back off to 1 Hz while the source is failing so a
 				// minutes-long lock screen costs almost no CPU.
 				if consecutiveErr > 3 {

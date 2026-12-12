@@ -289,12 +289,16 @@ func (h *Hub) registry(role string) map[string]*session {
 }
 
 // relayedTypes lists envelope types the hub forwards verbatim (ADR-001).
+// TypeRelay carries relay-transport media (ADR-010): opaque chunk/text
+// payloads between an authorized controller and a host that accepted a
+// relay offer.
 var relayedTypes = map[string]bool{
 	TypeOffer:  true,
 	TypeAnswer: true,
 	TypeICE:    true,
 	TypeBye:    true,
 	TypeCtrl:   true,
+	TypeRelay:  true,
 }
 
 func (h *Hub) readLoop(ctx context.Context, s *session) {
@@ -398,14 +402,15 @@ func (h *Hub) OnlineControllers() int {
 // message id when present. Write errors are ignored: the connection is dying
 // anyway.
 func (h *Hub) reject(conn Conn, orig *Envelope, code, msg string) {
-	var id string
+	var id, to string
 	if orig != nil {
 		id = orig.ID
+		to = orig.To
 	}
 	_ = conn.WriteEnvelope(&Envelope{
 		V:       ProtoVersion,
 		Type:    TypeError,
 		ID:      id,
-		Payload: MustPayload(ErrorPayload{Code: code, Message: msg}),
+		Payload: MustPayload(ErrorPayload{Code: code, Message: msg, To: to}),
 	})
 }

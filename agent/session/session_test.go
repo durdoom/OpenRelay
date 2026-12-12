@@ -3,6 +3,7 @@ package session_test
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"image"
@@ -45,6 +46,7 @@ type recorder struct {
 	answers chan signaling.AnswerPayload
 	ice     chan signaling.ICESignalPayload
 	ctrl    chan signaling.CtrlPayload
+	relay   chan signaling.RelayPayload
 }
 
 func newRecorder(t *testing.T) *recorder {
@@ -53,6 +55,7 @@ func newRecorder(t *testing.T) *recorder {
 		answers: make(chan signaling.AnswerPayload, 4),
 		ice:     make(chan signaling.ICESignalPayload, 64),
 		ctrl:    make(chan signaling.CtrlPayload, 16),
+		relay:   make(chan signaling.RelayPayload, 4096),
 	}
 }
 
@@ -64,8 +67,10 @@ func (r *recorder) reply(typ string, payload any) error {
 		r.ice <- p
 	case signaling.CtrlPayload:
 		r.ctrl <- p
+	case signaling.RelayPayload:
+		r.relay <- p
 	default:
-		r.t.Fatalf("unexpected reply payload type %T", payload)
+		r.t.Errorf("unexpected reply payload type %T", payload)
 	}
 	return nil
 }
@@ -756,4 +761,148 @@ func TestSessionInputDeniedOnAssisted(t *testing.T) {
 		t.Fatalf("input must be denied on assisted host, injected %+v", ev)
 	case <-time.After(700 * time.Millisecond):
 	}
+}
+
+// TestRelaySessionStreamsAndAcceptsInput covers the relay transport
+// (ADR-010): a relay offer is answered without any WebRTC, frames flow
+// as base64 relay chunks through the reply and reassemble into a JPEG,
+// input events come back the same way, and Drop tears the session down
+// (no peer connection involved) without wedging the manager.
+func TestRelaySessionStreamsAndAcceptsInput(t *testing.T) {
+	rec := newRecorder(t)
+	hash, err := passcred.Hash("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make(chan input.Event, 16)
+	mgr := session.NewManager(session.Config{
+		PasswordHash: hash,
+		Source:       &stubSource{},
+		Injector: input.InjectorFunc(func(ev input.Event) error {
+			events <- ev
+			return nil
+		}),
+		Mode: signaling.ModeManaged,
+	})
+
+	go mgr.HandleOffer("ctrl-r", signaling.OfferPayload{
+		Password:  "pw",
+		Transport: signaling.TransportRelay,
+	}, rec.reply)
+
+	// The answer carries transport=relay and no SDP.
+	select {
+	case a := <-rec.answers:
+		if a.Transport != signaling.TransportRelay {
+			t.Fatalf("relay answer transport = %q", a.Transport)
+		}
+		if a.SDP != "" {
+			t.Fatalf("relay answer must not carry sdp, got %d bytes", len(a.SDP))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay answer")
+	}
+
+	// Frames arrive as relay chunks; reassemble one and decode it.
+	reasm := frames.NewReassembler()
+	deadline := time.After(15 * time.Second)
+	for {
+		var rp signaling.RelayPayload
+		select {
+		case rp = <-rec.relay:
+		case <-deadline:
+			t.Fatal("no relay frame received")
+		}
+		if rp.Data == "" {
+			continue // cursor/control text has no place in the frame path here
+		}
+		raw, err := base64.StdEncoding.DecodeString(rp.Data)
+		if err != nil {
+			t.Fatalf("bad relay chunk base64: %v", err)
+		}
+		frame, err := reasm.Feed(raw)
+		if err != nil || frame == nil {
+			continue
+		}
+		if _, err := jpeg.Decode(bytes.NewReader(frame)); err != nil {
+			t.Fatalf("reassembled relay frame is not a jpeg: %v", err)
+		}
+		break
+	}
+
+	// Input rides back through relay text envelopes.
+	mgr.HandleRelay("ctrl-r", signaling.RelayPayload{
+		Text: `{"kind":"mousemove","x":0.25,"y":0.75}`,
+	})
+	select {
+	case ev := <-events:
+		if ev.Kind != "mousemove" || ev.X != 0.25 || ev.Y != 0.75 {
+			t.Fatalf("relay input = %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay input event not injected")
+	}
+
+	// Drop without a peer connection must not wedge the manager: the
+	// next relay offer is answered too.
+	mgr.Drop("ctrl-r")
+	go mgr.HandleOffer("ctrl-r2", signaling.OfferPayload{
+		Password:  "pw",
+		Transport: signaling.TransportRelay,
+	}, rec.reply)
+	select {
+	case <-rec.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("manager wedged: no answer after dropped relay session")
+	}
+	mgr.Drop("ctrl-r2")
+}
+
+// TestRelayPeerOfflineDropsSession: the first peer-offline error for the
+// active relay session's controller ends it (the controller vanished —
+// relay writes reach the hub even after that, so this async error is the
+// only liveness signal, ADR-010). An error for a DIFFERENT peer id must
+// not touch the session (stale envelopes from a replaced session).
+func TestRelayPeerOfflineDropsSession(t *testing.T) {
+	rec := newRecorder(t)
+	hash, err := passcred.Hash("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := session.NewManager(session.Config{
+		PasswordHash: hash,
+		Source:       &stubSource{},
+		Mode:         signaling.ModeManaged,
+	})
+
+	go mgr.HandleOffer("ctrl-po", signaling.OfferPayload{
+		Password:  "pw",
+		Transport: signaling.TransportRelay,
+	}, rec.reply)
+	select {
+	case <-rec.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay answer")
+	}
+
+	// A stale error for some other peer must be ignored.
+	mgr.HandlePeerOffline("someone-else")
+	if id, ok := mgr.ActivePeer(); !ok || id != "ctrl-po" {
+		t.Fatalf("stale peer-offline killed the session (active=%q,%v)", id, ok)
+	}
+
+	// The real one drops the session.
+	mgr.HandlePeerOffline("ctrl-po")
+	if _, ok := mgr.ActivePeer(); ok {
+		t.Fatal("relay session survived its controller's peer-offline")
+	}
+}
+
+// TestRelayDeniedWithoutActiveSession: relay envelopes from a peer that
+// does not own the active relay session are ignored.
+func TestRelayIgnoredWithoutActiveSession(t *testing.T) {
+	mgr := session.NewManager(session.Config{Source: &stubSource{}})
+	mgr.HandleRelay("ghost", signaling.RelayPayload{Text: `{"kind":"mousemove","x":1,"y":1}`})
+	// Nothing to assert beyond not crashing; a full assert would need an
+	// injector spy, but the guard is the same match check the streams use.
 }

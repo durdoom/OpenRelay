@@ -310,6 +310,9 @@ func TestHubPeerOffline(t *testing.T) {
 	if err := DecodePayload(got, &ep); err != nil || ep.Code != CodePeerOffline {
 		t.Fatalf("expected peer-offline, got %+v (err %v)", ep, err)
 	}
+	if ep.To != testPeerID {
+		t.Fatalf("error payload must mirror the rejected To, got %q", ep.To)
+	}
 	if met.Snapshot().Messages.RelayErrorsTotal != 1 {
 		t.Fatal("relay error must be counted")
 	}

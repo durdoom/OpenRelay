@@ -34,7 +34,17 @@ const (
 	TypeICE     = "ice"
 	TypeBye     = "bye"
 	TypeCtrl    = "ctrl"
+	TypeRelay   = "relay"
 	TypeError   = "error"
+)
+
+// Session transports (ADR-010). The default ("", "p2p") is peer-to-peer
+// WebRTC with host candidates (M1 is LAN-only); "relay" pulls the media
+// through the hub for topologies where ICE cannot connect (VPN, NAT) —
+// the same fallback RustDesk uses with its relay servers.
+const (
+	TransportP2P   = ""
+	TransportRelay = "relay"
 )
 
 // Roles announced in hello payloads.
@@ -126,24 +136,45 @@ type ICEServer struct {
 	Credential string   `json:"credential,omitempty"`
 }
 
-// ErrorPayload explains a rejected message.
+// ErrorPayload explains a rejected message. To mirrors the To of the
+// rejected envelope when there was one, so a unicast sender can tell
+// which peer vanished (ADR-010: the host ends a relay session on the
+// first peer-offline for its controller).
 type ErrorPayload struct {
 	Code    string `json:"code"`
 	Message string `json:"message,omitempty"`
+	To      string `json:"to,omitempty"`
 }
 
 // OfferPayload is sent by a controller to a host to start a media session
 // (ADR-003). The password is verified host-side against the stored
 // argon2id hash and never persists anywhere but the host's memory
-// (ADR-005); M1/M2 called this field "pin".
+// (ADR-005); M1/M2 called this field "pin". Transport selects the media
+// path: "" (p2p) carries the WebRTC offer SDP; "relay" skips WebRTC
+// entirely (SDP empty) and streams through the hub (ADR-010).
 type OfferPayload struct {
-	SDP      string `json:"sdp"`
-	Password string `json:"password,omitempty"`
+	SDP       string `json:"sdp"`
+	Password  string `json:"password,omitempty"`
+	Transport string `json:"transport,omitempty"`
 }
 
-// AnswerPayload is the host's reply to a valid offer.
+// AnswerPayload is the host's reply to a valid offer. For a relay offer
+// (ADR-010) SDP is empty and Transport is "relay"; the frames follow as
+// relay envelopes.
 type AnswerPayload struct {
-	SDP string `json:"sdp"`
+	SDP       string `json:"sdp"`
+	Transport string `json:"transport,omitempty"`
+}
+
+// RelayPayload carries one media message through the hub for relay
+// sessions (ADR-010). Agent → controller: Data holds one base64 frame
+// chunk ([u32 seq][u8 flags][u16 idx][u16 count][u16 len] + payload,
+// ADR-003) and Text carries cursor JSON; controller → agent: Text
+// carries input events and §5 action envelopes — byte-identical to the
+// or1 text frames of the p2p path.
+type RelayPayload struct {
+	Text string `json:"text,omitempty"`
+	Data string `json:"data,omitempty"`
 }
 
 // ICESignalPayload carries one trickled ICE candidate as its SDP string.
