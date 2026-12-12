@@ -129,6 +129,8 @@ type activeSession struct {
 	transfers atomic.Int64 // completed file transfers (up+down, ADR-009)
 	terms     atomic.Int64 // terminal shells started (ADR-009 M4b)
 	audios    atomic.Int64 // audio capture sessions (ADR-009 M4c)
+	// lastTS is the newest echoed input timestamp (HUD round trip).
+	lastTS atomic.Int64
 }
 
 // NewManager builds a Manager with defaults for zero fields.
@@ -509,9 +511,15 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 			if hasCursor {
 				if cx, cy, cok := cs.CursorPos(); cok && (cx != lastCX || cy != lastCY) {
 					lastCX, lastCY = cx, cy
-					_ = defaultSink.SendText(`{"v":1,"type":"cursor","x":` +
+					cursor := `{"v":1,"type":"cursor","x":` +
 						strconv.FormatFloat(cx, 'f', 4, 64) +
-						`,"y":` + strconv.FormatFloat(cy, 'f', 4, 64) + `}`)
+						`,"y":` + strconv.FormatFloat(cy, 'f', 4, 64)
+					// Echo the newest input timestamp so the controller
+					// measures the input round trip (stream HUD).
+					if ts := act.lastTS.Load(); ts > 0 {
+						cursor += `,"ts":` + strconv.FormatInt(ts, 10)
+					}
+					_ = defaultSink.SendText(cursor + `}`)
 				}
 			}
 			if jpeg == nil {
@@ -579,6 +587,9 @@ func (m *Manager) handleInput(act *activeSession, data []byte) {
 		return
 	}
 	act.events.Add(1)
+	if ev.TS > 0 {
+		act.lastTS.Store(ev.TS) // echoed in the next cursor envelope (HUD)
+	}
 	if err := m.cfg.Injector.Inject(ev); err != nil {
 		act.bad.Add(1)
 		m.log.Debug("inject failed", "from", act.peerID, "kind", ev.Kind, "err", err)

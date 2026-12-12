@@ -43,6 +43,10 @@ type Event struct {
 	// including modifier state, for hosts with text input (the Android
 	// IME). Desktop injectors ignore it and map Key instead.
 	Text string `json:"text,omitempty"`
+	// TS is the controller's monotonic send timestamp (ms). The host
+	// echoes it in the next cursor envelope so the controller can
+	// measure the input round trip (stream HUD); purely observational.
+	TS int64 `json:"ts,omitempty"`
 }
 
 // maxEventBytes bounds one text frame; legitimate events are tiny.

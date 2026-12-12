@@ -54,11 +54,12 @@ the motivating ADR-010 case), relay transport:
   tick late. The controller asks on reassembler resync (1.5 s throttle)
   and once 600 ms after open if no frame arrived (join mid-stream).
   Plus a 2 s wall-clock keyframe floor in the encoder.
-- [ ] **Stream HUD**: fps / KB-s / quality / input round-trip overlay
-  toggled from the toolbar. All counters exist client-side; the input
-  RTT needs a cursor-echo timestamp (relay: piggyback a send timestamp
-  on input envelopes, echo it back in the cursor envelope). This also
-  answers the 730 ms question per environment. Size: S/M.
+- [x] **Stream HUD** (shipped): toolbar toggle; overlay shows transport,
+  rolling fps/bandwidth, input round trip (last + median of 10), frame
+  totals. Input envelopes carry a monotonic send timestamp (`ts`); the
+  host echoes the newest one in the next cursor envelope — an honest
+  round trip with no extra traffic. Old peers degrade gracefully
+  (no echo → "awaiting input echo").
 - [ ] **Clipboard sync** on demand (button or Ctrl+V in session):
   text clipboard over an or1 text message (p2p) / relay text envelope
   (relay). Windows clipboard via syscalls, no cgo. Size: M.

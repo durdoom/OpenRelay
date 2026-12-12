@@ -18,6 +18,7 @@ import (
 
 	"github.com/pion/webrtc/v4"
 
+	"openrelay/agent/capture"
 	"openrelay/agent/files"
 	"openrelay/agent/frames"
 	"openrelay/agent/input"
@@ -906,6 +907,65 @@ func (staticSource) Frame() (image.Image, error) {
 	img := image.NewRGBA(image.Rect(0, 0, 320, 180))
 	img.Set(9, 9, color.RGBA{R: 77, G: 111, B: 144, A: 255})
 	return img, nil
+}
+
+// cursorSource wraps a source with a host cursor position that changes
+// every read so the session streams cursor envelopes (needed to test the
+// HUD timestamp echo — envelopes ship only when the cursor moved).
+type cursorSource struct {
+	capture.Source
+	n atomic.Int64
+}
+
+func (c *cursorSource) CursorPos() (float64, float64, bool) {
+	n := c.n.Add(1)
+	return 0.5, float64(n%50) / 100, true
+}
+
+// TestRelayInputTimestampEcho: input events carry the controller's send
+// timestamp; the next cursor envelope echoes it back so the controller's
+// HUD can measure the input round trip.
+func TestRelayInputTimestampEcho(t *testing.T) {
+	rec := newRecorder(t)
+	hash, err := passcred.Hash("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := session.NewManager(session.Config{
+		PasswordHash: hash,
+		Source:       &cursorSource{Source: staticSource{}},
+		FPS:          4,
+		Mode:         signaling.ModeManaged,
+		Injector:     input.InjectorFunc(func(input.Event) error { return nil }),
+	})
+
+	go mgr.HandleOffer("ctrl-ts", signaling.OfferPayload{
+		Password:  "pw",
+		Transport: signaling.TransportRelay,
+	}, rec.reply)
+	select {
+	case <-rec.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay answer")
+	}
+
+	// Input event carrying a send timestamp.
+	mgr.HandleRelay("ctrl-ts", signaling.RelayPayload{
+		Text: `{"kind":"mousemove","x":0.25,"y":0.25,"ts":1712900000123}`,
+	})
+
+	// The next cursor envelope must echo the timestamp.
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case rp := <-rec.relay:
+			if rp.Text != "" && strings.Contains(rp.Text, `"ts":1712900000123`) {
+				return // echoed
+			}
+		case <-deadline:
+			t.Fatal("no cursor envelope echoed the input timestamp")
+		}
+	}
 }
 
 // TestRelayKeyframeRequestShipsStaticFrame: a {"kind":"keyframe"} text

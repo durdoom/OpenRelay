@@ -210,6 +210,19 @@ button.ctl.on:hover {
   pointer-events: none;
 }
 
+.hud {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  background: rgba(12, 16, 22, 0.78);
+  color: #d7e3f4;
+  font: 0.72rem/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  padding: 0.35rem 0.6rem;
+  border-radius: 6px;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
 canvas {
   width: 100%;
   background: #000;

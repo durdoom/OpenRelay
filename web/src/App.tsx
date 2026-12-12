@@ -43,6 +43,8 @@ export function App() {
     bytes: 0,
   });
   const [controlOn, setControlOn] = useState(false);
+  const [hudOn, setHudOn] = useState(false);
+  const [hud, setHud] = useState<ReturnType<ActiveSession["stats"]> | null>(null);
   const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null);
   const [files, setFiles] = useState<FilesState>(initialFilesState());
   const [term, setTerm] = useState<TermState>(initialTermState());
@@ -85,6 +87,17 @@ export function App() {
       clearInterval(timer);
     };
   }, []);
+
+  // Stream HUD poll: fps/bandwidth are computed by the session between
+  // polls, so a steady 500 ms cadence gives a ~1 s rolling window.
+  useEffect(() => {
+    if (!hudOn) return;
+    const iv = setInterval(() => {
+      const s = sessionRef.current;
+      if (s) setHud(s.stats());
+    }, 500);
+    return () => clearInterval(iv);
+  }, [hudOn]);
 
   // Close any active session on unmount.
   useEffect(() => () => sessionRef.current?.stop(), []);
@@ -380,6 +393,16 @@ export function App() {
               >
                 {rec.rec ? "Stop REC" : "REC"}
               </button>
+              <button
+                class={hudOn ? "ctl on" : "ctl"}
+                onClick={() => {
+                  setHudOn(!hudOn);
+                  if (hudOn) setHud(null);
+                }}
+                title="Stream overlay: fps, bandwidth, input round trip"
+              >
+                HUD
+              </button>
               <button onClick={stopSession}>Disconnect</button>
             </span>
           </div>
@@ -403,6 +426,25 @@ export function App() {
             )}
             {controlOn && (
               <div class="ctlbadge">CONTROL — clicks and keys go to the host</div>
+            )}
+            {hudOn && hud && (
+              <div class="hud">
+                <div>
+                  {hud.transport} · {hud.fps.toFixed(1)} fps ·{" "}
+                  {hud.kbps < 1024
+                    ? `${hud.kbps.toFixed(0)} KB/s`
+                    : `${(hud.kbps / 1024).toFixed(2)} MB/s`}
+                </div>
+                <div>
+                  input:{" "}
+                  {hud.rtt != null
+                    ? `${hud.rtt} ms${hud.rttMed != null ? ` (med ${hud.rttMed})` : ""}`
+                    : "— (awaiting input echo)"}
+                </div>
+                <div>
+                  {hud.frames} frames · {(hud.bytes / 1048576).toFixed(1)} MB
+                </div>
+              </div>
             )}
             {rec.rec && <div class="recbadge">● REC</div>}
             <button
@@ -551,6 +593,14 @@ class ActiveSession {
   private seenResyncs = 0;
   /** Throttle for keyframe-on-demand requests. */
   private lastKeyframeReq = 0;
+  /** Recent input round trips (ms) for the HUD, newest last. */
+  private rttHist: number[] = [];
+  /** Poll anchors for the HUD's rolling fps/bandwidth. */
+  private pollFrames = 0;
+  private pollBytes = 0;
+  private pollAt = 0;
+  private fps = 0;
+  private kbps = 0;
   /** Media transport: p2p WebRTC, or hub relay (ADR-010) after ICE fails. */
   transport: "p2p" | "relay" = "p2p";
   /** True once the host confirmed the session (dc open / relay answer). */
@@ -609,9 +659,51 @@ class ActiveSession {
     dc.onmessage = (ev) => this.onMediaChunk(ev.data);
   }
 
-  /** Send one input event: or1 text frame (p2p) or relay envelope (ADR-010). */
+  /** Send one input event: or1 text frame (p2p) or relay envelope (ADR-010).
+   * A monotonic send timestamp rides along; the host echoes it in the next
+   * cursor envelope so the HUD can show the input round trip. */
   sendInput(ev: Record<string, unknown>): boolean {
-    return this.sendText(JSON.stringify(ev));
+    return this.sendText(JSON.stringify({ ...ev, ts: Math.round(performance.now()) }));
+  }
+
+  /** HUD snapshot: totals plus rolling fps/bandwidth over the poll gap. */
+  stats(): {
+    frames: number;
+    bytes: number;
+    fps: number;
+    kbps: number;
+    rtt: number | null;
+    rttMed: number | null;
+    transport: string;
+  } {
+    const now = performance.now();
+    if (this.pollAt > 0) {
+      const dt = (now - this.pollAt) / 1000;
+      if (dt > 0.2) {
+        this.fps = (this.frames - this.pollFrames) / dt;
+        this.kbps = (this.bytes - this.pollBytes) / 1024 / dt;
+        this.pollFrames = this.frames;
+        this.pollBytes = this.bytes;
+        this.pollAt = now;
+      }
+    } else {
+      this.pollFrames = this.frames;
+      this.pollBytes = this.bytes;
+      this.pollAt = now;
+    }
+    const rtt = this.rttHist.length ? this.rttHist[this.rttHist.length - 1] : null;
+    const med = this.rttHist.length
+      ? [...this.rttHist].sort((a, b) => a - b)[Math.floor(this.rttHist.length / 2)]
+      : null;
+    return {
+      frames: this.frames,
+      bytes: this.bytes,
+      fps: this.fps,
+      kbps: this.kbps,
+      rtt,
+      rttMed: med,
+      transport: this.transport,
+    };
   }
 
   private sendText(text: string): boolean {
@@ -732,9 +824,17 @@ class ActiveSession {
     // Cursor overlay updates ride along as JSON text messages.
     if (typeof data === "string") {
       try {
-        const m = JSON.parse(data) as { type?: string; x?: number; y?: number };
+        const m = JSON.parse(data) as { type?: string; x?: number; y?: number; ts?: number };
         if (m.type === "cursor" && typeof m.x === "number" && typeof m.y === "number") {
           this.onCursor?.(m.x, m.y);
+          // The host echoed our newest input timestamp: honest round trip.
+          if (typeof m.ts === "number") {
+            const rtt = performance.now() - m.ts;
+            if (rtt >= 0 && rtt < 10000) {
+              this.rttHist.push(Math.round(rtt));
+              if (this.rttHist.length > 10) this.rttHist.shift();
+            }
+          }
         }
       } catch {
         // ignore malformed cursor messages
