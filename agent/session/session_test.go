@@ -898,6 +898,68 @@ func TestRelayPeerOfflineDropsSession(t *testing.T) {
 	}
 }
 
+// staticSource emits the identical frame every tick: static-skip hides
+// everything after the primer until a keyframe ships it again.
+type staticSource struct{}
+
+func (staticSource) Frame() (image.Image, error) {
+	img := image.NewRGBA(image.Rect(0, 0, 320, 180))
+	img.Set(9, 9, color.RGBA{R: 77, G: 111, B: 144, A: 255})
+	return img, nil
+}
+
+// TestRelayKeyframeRequestShipsStaticFrame: a {"kind":"keyframe"} text
+// envelope forces the next frame out even though the screen is static —
+// well before the 2 s keyframe interval would.
+func TestRelayKeyframeRequestShipsStaticFrame(t *testing.T) {
+	rec := newRecorder(t)
+	hash, err := passcred.Hash("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := session.NewManager(session.Config{
+		PasswordHash: hash,
+		Source:       staticSource{},
+		FPS:          1,
+		Mode:         signaling.ModeManaged,
+	})
+
+	go mgr.HandleOffer("ctrl-kf", signaling.OfferPayload{
+		Password:  "pw",
+		Transport: signaling.TransportRelay,
+	}, rec.reply)
+	select {
+	case <-rec.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay answer")
+	}
+
+	readDataChunk := func() {
+		for {
+			select {
+			case rp := <-rec.relay:
+				if rp.Data != "" {
+					return
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("no relay data chunk")
+			}
+		}
+	}
+	// Primer frame establishes the hash baseline.
+	readDataChunk()
+
+	// Ask for a keyframe right away: the next tick (1 s at FPS 1) must
+	// ship a frame — the 2 s interval alone would not fire for another
+	// tick after that.
+	mgr.HandleRelay("ctrl-kf", signaling.RelayPayload{Text: `{"kind":"keyframe"}`})
+	start := time.Now()
+	readDataChunk()
+	if elapsed := time.Since(start); elapsed > 1800*time.Millisecond {
+		t.Fatalf("keyframe request took %s; the static-skip interval fired instead", elapsed)
+	}
+}
+
 // TestRelayDeniedWithoutActiveSession: relay envelopes from a peer that
 // does not own the active relay session are ignored.
 func TestRelayIgnoredWithoutActiveSession(t *testing.T) {

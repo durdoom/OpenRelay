@@ -25,6 +25,13 @@ the motivating ADR-010 case), relay transport:
   unprofiled yet (VPN RTT? capture tick on the 2880×1800 panel? input
   path queueing?). One move of six produced no overlay update — to
   investigate. This is the number the performance track must crush.
+- Follow-up profiling (same evening): the Lenovo GDI capture tick runs
+  ~700 ms (~1.4 fps effective) — the cursor echo and the keyframe
+  cadence both ride that tick, which explains most of the input round
+  trip; VPN RTT is the remainder. A static desktop with slow ticks
+  also stretched the tick-counted keyframe interval from 2 s to ~21 s
+  — fixed by a wall-clock keyframe floor (2 s). The DXGI item below is
+  the real cure for the tick rate.
 
 ## Now: verification and hygiene
 
@@ -40,10 +47,13 @@ the motivating ADR-010 case), relay transport:
 
 ## Quick wins (S, each < a day)
 
-- [ ] **Keyframe on demand**: controller sends a `ctrl` envelope when
-  the reassembler lost sync (or after N ms without a frame); the
-  encoder forces the next frame. Recovery from a lost frame drops from
-  ≤2 s to one RTT. Size: S.
+- [x] **Keyframe on demand** (shipped): a `{"kind":"keyframe"}` text
+  envelope (p2p or1 / relay — no input consent needed, outside the
+  audit counters) reaches the session encoder; `Encoder.RequestKeyframe`
+  is consumed at Encode entry so the static-skip decision can't be a
+  tick late. The controller asks on reassembler resync (1.5 s throttle)
+  and once 600 ms after open if no frame arrived (join mid-stream).
+  Plus a 2 s wall-clock keyframe floor in the encoder.
 - [ ] **Stream HUD**: fps / KB-s / quality / input round-trip overlay
   toggled from the toolbar. All counters exist client-side; the input
   RTT needs a cursor-echo timestamp (relay: piggyback a send timestamp

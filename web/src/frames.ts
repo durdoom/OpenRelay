@@ -14,6 +14,9 @@ export class FrameReassembler {
   private count = 0;
   private got = 0;
   private active = false;
+  /** Bumped whenever incoming chunks stop matching the frame in flight —
+   * the receiver uses it to ask for a keyframe (loss recovery). */
+  resyncs = 0;
 
   /** Returns a complete JPEG payload, or null while mid-frame. */
   feed(chunk: Uint8Array): Uint8Array | null {
@@ -38,16 +41,19 @@ export class FrameReassembler {
     } else if (seq !== this.seq) {
       // Missed frame boundary: resynchronize at the next first chunk.
       this.active = false;
+      this.resyncs++;
       return this.feed(chunk);
     }
 
     if (idx !== this.got) {
       this.active = false;
+      this.resyncs++;
       return null;
     }
     this.got++;
     if (this.bufLen + len > MAX_FRAME || this.got > this.count) {
       this.active = false;
+      this.resyncs++;
       return null;
     }
     this.buf.push(chunk.slice(HEADER));

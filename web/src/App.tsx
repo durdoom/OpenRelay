@@ -547,6 +547,10 @@ class ActiveSession {
   private dc: RTCDataChannel | null = null;
   private frames = 0;
   private bytes = 0;
+  /** Resync counter last seen from the reassembler (keyframe requests). */
+  private seenResyncs = 0;
+  /** Throttle for keyframe-on-demand requests. */
+  private lastKeyframeReq = 0;
   /** Media transport: p2p WebRTC, or hub relay (ADR-010) after ICE fails. */
   transport: "p2p" | "relay" = "p2p";
   /** True once the host confirmed the session (dc open / relay answer). */
@@ -587,6 +591,11 @@ class ActiveSession {
       this.opened = true;
       this.note("streaming…");
       this.onOpen?.();
+      // A fresh controller joins mid-stream: the next static-skip
+      // keyframe is up to 2 s away — ask for one now.
+      window.setTimeout(() => {
+        if (!this.stopped && this.frames === 0) this.requestKeyframe();
+      }, 600);
     };
     dc.onclose = () => {
       if (!this.stopped && this.transport === "p2p") this.note("data channel closed");
@@ -602,7 +611,10 @@ class ActiveSession {
 
   /** Send one input event: or1 text frame (p2p) or relay envelope (ADR-010). */
   sendInput(ev: Record<string, unknown>): boolean {
-    const text = JSON.stringify(ev);
+    return this.sendText(JSON.stringify(ev));
+  }
+
+  private sendText(text: string): boolean {
     if (this.transport === "relay") {
       this.sig.relay(this.peerID, text);
       return true;
@@ -611,6 +623,19 @@ class ActiveSession {
     if (!dc || dc.readyState !== "open") return false;
     dc.send(text);
     return true;
+  }
+
+  /**
+   * Keyframe on demand: after a stream resync the next forced keyframe
+   * is up to the 2 s static-skip interval away — ask the host to ship
+   * one now instead of staring at a torn frame. Throttled so congestion
+   * loss cannot turn this into a keyframe storm.
+   */
+  private requestKeyframe() {
+    const now = Date.now();
+    if (now - this.lastKeyframeReq < 1500) return;
+    this.lastKeyframeReq = now;
+    this.sendText(JSON.stringify({ kind: "keyframe" }));
   }
 
   /**
@@ -642,6 +667,10 @@ class ActiveSession {
           this.opened = true;
           this.note("streaming via hub relay…");
           this.onOpen?.();
+          // Same join-mid-stream nudge as the p2p open path.
+          window.setTimeout(() => {
+            if (!this.stopped && this.frames === 0) this.requestKeyframe();
+          }, 600);
           break;
         }
         if (this.transport !== "p2p") break; // late answer to a torn-down p2p attempt
@@ -723,6 +752,10 @@ class ActiveSession {
       return;
     }
     const frame = this.reasm.feed(bytes);
+    if (this.reasm.resyncs !== this.seenResyncs) {
+      this.seenResyncs = this.reasm.resyncs;
+      if (!frame) this.requestKeyframe();
+    }
     if (!frame) return;
     this.frames++;
     this.bytes += frame.byteLength;

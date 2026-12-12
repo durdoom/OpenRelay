@@ -116,6 +116,7 @@ type activeSession struct {
 	dc        *webrtc.DataChannel                // set on controller-created or1; action replies
 	video     atomic.Pointer[webrtc.DataChannel] // lossy or-video frames channel (optional)
 	relay     Reply                              // hub-relay transport: persistent envelope writer (ADR-010)
+	enc       atomic.Pointer[capture.Encoder]    // this session's stream encoder (keyframe requests)
 	cancelMu  sync.Mutex                         // guards cancel: written by stream (OnOpen), read by closeLocked
 	cancel    context.CancelFunc                 // stops the capture loop
 	done      chan struct{}                      // closed when the capture loop exited
@@ -457,6 +458,7 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 	enc := capture.NewEncoder(m.cfg.Quality)
 	enc.MaxWidth = m.cfg.MaxWidth
 	enc.KeyframeInterval = 2 * m.cfg.FPS
+	act.enc.Store(enc) // keyframe requests target this stream's encoder
 	var seq uint32
 	var dropped uint64
 	// Adaptive quality (RustDesk-style, JPEG flavor): congestion or a
@@ -554,6 +556,15 @@ func (m *Manager) HandleRelay(from string, rp signaling.RelayPayload) {
 func (m *Manager) handleInput(act *activeSession, data []byte) {
 	if kind, ok := peekKind(data); ok && kind == "action" {
 		m.handleAction(act, data)
+		return
+	}
+	// Keyframe request: a view-only controller may ask for one (loss
+	// recovery, join mid-stream) — no input consent involved, and it is
+	// not an input event, so it stays out of the audit counters.
+	if kind, ok := peekKind(data); ok && kind == "keyframe" {
+		if e := act.enc.Load(); e != nil {
+			e.RequestKeyframe()
+		}
 		return
 	}
 	ev, err := input.ParseEvent(data)

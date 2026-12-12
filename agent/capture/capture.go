@@ -11,6 +11,7 @@ import (
 	"image"
 	"image/jpeg"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/kbinani/screenshot"
@@ -54,12 +55,28 @@ type Encoder struct {
 	// an identical frame is sent anyway (loss recovery on the lossy
 	// video channel). <=0 disables forced resends.
 	KeyframeInterval int
+	// KeyframeIntervalTime is the wall-clock floor for forced resends:
+	// KeyframeInterval counts ticks, so a host with a slow capture loop
+	// (big panel, busy CPU) silently stretches the 2 s recovery promise
+	// into tens of seconds. When both a tick budget and this much time
+	// have passed since the last sent frame, one ships regardless.
+	// <=0 disables the time floor (unit tests use tick semantics).
+	KeyframeIntervalTime time.Duration
 
 	buf       bytes.Buffer
 	lastHash  uint64
 	hasHash   bool
 	sinceSent int
+	lastSent  time.Time
+	// keyReq is the cross-goroutine keyframe-on-demand flag: a
+	// controller that lost sync asks for the next Encode to ship a full
+	// frame (ADR-010 loss recovery). Consumed at Encode entry — the
+	// static-skip decision below would otherwise be a tick late.
+	keyReq atomic.Bool
 }
+
+// keyframeFloor is the wall-clock resend floor used by NewEncoder.
+const keyframeFloor = 2 * time.Second
 
 // NewEncoder returns an encoder; quality is clamped to 1..100.
 func NewEncoder(quality int) *Encoder {
@@ -69,7 +86,23 @@ func NewEncoder(quality int) *Encoder {
 	if quality > 100 {
 		quality = 100
 	}
-	return &Encoder{Quality: quality}
+	return &Encoder{Quality: quality, KeyframeIntervalTime: keyframeFloor}
+}
+
+// Invalidate drops the static-skip hash so the next Encode ships a full
+// frame even if the pixels are unchanged — keyframe on demand: a
+// controller that lost stream sync asks for one instead of waiting up to
+// the whole KeyframeInterval (ADR-010 loss recovery). Same-goroutine
+// form; cross-goroutine callers use RequestKeyframe.
+func (e *Encoder) Invalidate() {
+	e.hasHash = false
+}
+
+// RequestKeyframe flags the encoder from any goroutine: the next Encode
+// ships a full frame regardless of the static-skip hash (consumed at
+// Encode entry, before the skip decision).
+func (e *Encoder) RequestKeyframe() {
+	e.keyReq.Store(true)
 }
 
 // Encode JPEG-compresses one frame. The returned slice is owned by the
@@ -81,18 +114,26 @@ func NewEncoder(quality int) *Encoder {
 // goes out every KeyframeInterval ticks so a lost frame on the lossy
 // video channel can never wedge the view on stale content.
 func (e *Encoder) Encode(img image.Image) ([]byte, error) {
+	if e.keyReq.CompareAndSwap(true, false) {
+		e.hasHash = false
+	}
 	src := decimated(img, e.MaxWidth)
 	h := pixHash(src)
 	since := e.sinceSent
 	e.sinceSent++
 	if e.hasHash && h == e.lastHash {
-		if e.KeyframeInterval <= 0 || since < e.KeyframeInterval {
+		static := e.KeyframeInterval <= 0 || since < e.KeyframeInterval
+		if e.KeyframeIntervalTime > 0 && time.Since(e.lastSent) >= e.KeyframeIntervalTime {
+			static = false // wall-clock floor: slow ticks must not stretch recovery
+		}
+		if static {
 			return nil, nil
 		}
 	}
 	e.lastHash = h
 	e.hasHash = true
 	e.sinceSent = 0
+	e.lastSent = time.Now()
 
 	e.buf.Reset()
 	if err := jpeg.Encode(&e.buf, src, &jpeg.Options{Quality: e.Quality}); err != nil {

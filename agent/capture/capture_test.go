@@ -190,6 +190,39 @@ func TestEncoderSkipsStaticFramesAndForceKeyframe(t *testing.T) {
 		t.Fatal("keyframe interval must force a resend")
 	}
 
+	// Invalidate (keyframe on demand) must ship the next frame even
+	// while the screen is static and the interval has not elapsed.
+	enc.KeyframeInterval = 0 // interval alone would never fire here
+	if j, err = enc.Encode(img); err != nil || j != nil {
+		t.Fatalf("static frame must skip after the forced resend (err %v)", err)
+	}
+	enc.Invalidate()
+	j, err = enc.Encode(img)
+	if err != nil {
+		t.Fatalf("encode after invalidate: %v", err)
+	}
+	if j == nil {
+		t.Fatal("Invalidate must force the next frame out")
+	}
+	// And the skip is re-armed afterwards (hash re-established).
+	if j, err = enc.Encode(img); err != nil || j != nil {
+		t.Fatalf("static frame must skip again after the invalidated frame (err %v)", err)
+	}
+
+	// RequestKeyframe is the cross-goroutine form (flag consumed at the
+	// next Encode entry, before the skip decision).
+	enc.RequestKeyframe()
+	j, err = enc.Encode(img)
+	if err != nil {
+		t.Fatalf("encode after request: %v", err)
+	}
+	if j == nil {
+		t.Fatal("RequestKeyframe must force the next frame out")
+	}
+	if j, err = enc.Encode(img); err != nil || j != nil {
+		t.Fatalf("static frame must skip after the requested frame (err %v)", err)
+	}
+
 	img.Set(6, 5, color.RGBA{R: 40, G: 90, B: 200, A: 255}) // one pixel moves
 	j, err = enc.Encode(img)
 	if err != nil {
@@ -208,5 +241,36 @@ func TestEncoderSkipsStaticFramesAndForceKeyframe(t *testing.T) {
 		if i > 0 && j != nil {
 			t.Fatalf("tick %d: no keyframe expected when disabled", i)
 		}
+	}
+}
+
+// TestEncoderKeyframeTimeFloor: a static screen ships a keyframe once the
+// wall-clock floor elapses even if the tick budget has not — a slow
+// capture loop must not stretch the 2 s recovery promise (the Lenovo GDI
+// loop runs ~700 ms ticks, turning a 30-tick interval into ~21 s).
+func TestEncoderKeyframeTimeFloor(t *testing.T) {
+	enc := NewEncoder(70)
+	enc.KeyframeInterval = 1000 // tick budget far away
+	enc.KeyframeIntervalTime = 30 * time.Millisecond
+	img := image.NewRGBA(image.Rect(0, 0, 32, 32))
+	img.Set(5, 5, color.RGBA{R: 200, A: 255})
+
+	if j, err := enc.Encode(img); err != nil || j == nil {
+		t.Fatalf("primer frame (err %v)", err)
+	}
+	var shipped bool
+	for i := 0; i < 4; i++ {
+		time.Sleep(15 * time.Millisecond)
+		j, err := enc.Encode(img)
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		if j != nil {
+			shipped = true
+			break
+		}
+	}
+	if !shipped {
+		t.Fatal("time floor must force a static resend within ~45 ms")
 	}
 }
