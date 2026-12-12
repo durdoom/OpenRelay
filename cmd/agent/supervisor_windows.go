@@ -217,11 +217,22 @@ func spawnChild(exe, cmdline string, user *consoleSessionToken, job *jobObject) 
 			return nil, err
 		}
 		si.Desktop = desktop
+		// Run the child with high integrity: the UAC-filtered session
+		// token is medium IL, and Windows silently drops SendInput from a
+		// medium-IL process into elevated windows — remote control dies
+		// whenever the host user focuses an admin console. Duplicating the
+		// token and raising the mandatory label needs the service's
+		// SeTcbPrivilege; falling back to the plain token keeps the
+		// session alive (minus input into elevated apps) if it fails.
+		runTok, elevated := elevateToken(user.tok)
+		if runTok != user.tok {
+			defer func() { _ = runTok.Close() }()
+		}
 		if err := windows.CreateProcessAsUser(
-			user.tok, nil, cmdlinePtr, nil, nil, false,
+			runTok, nil, cmdlinePtr, nil, nil, false,
 			flags, envBlock, nil, si, pi,
 		); err != nil {
-			return nil, fmt.Errorf("create user-session child: %w", err)
+			return nil, fmt.Errorf("create user-session child (elevated=%v): %w", elevated, err)
 		}
 	} else {
 		if err := windows.CreateProcess(
@@ -306,3 +317,35 @@ func (j *jobObject) assign(p windows.Handle) error {
 }
 
 func (j *jobObject) close() { _ = windows.CloseHandle(j.h) }
+
+// elevateToken returns a duplicate of the session token with the mandatory
+// label raised to high integrity, so the child's SendInput reaches elevated
+// windows (an admin console otherwise silently swallows every key and
+// click — UIPI). Raising another token's label needs the service's
+// SeTcbPrivilege; when that fails the plain token keeps the session alive,
+// just without input into elevated apps.
+func elevateToken(base windows.Token) (windows.Token, bool) {
+	var dup windows.Token
+	if err := windows.DuplicateTokenEx(
+		base, windows.TOKEN_ALL_ACCESS, nil,
+		windows.SecurityImpersonation, windows.TokenPrimary, &dup,
+	); err != nil {
+		return base, false
+	}
+	sid, err := windows.CreateWellKnownSid(windows.WinHighLabelSid)
+	if err != nil {
+		_ = dup.Close()
+		return base, false
+	}
+	lbl := windows.Tokenmandatorylabel{
+		Label: windows.SIDAndAttributes{Sid: sid, Attributes: 0},
+	}
+	if err := windows.SetTokenInformation(
+		dup, windows.TokenIntegrityLevel,
+		(*byte)(unsafe.Pointer(&lbl)), uint32(unsafe.Sizeof(lbl)),
+	); err != nil {
+		_ = dup.Close()
+		return base, false
+	}
+	return dup, true
+}

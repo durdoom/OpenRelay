@@ -168,6 +168,11 @@ func run() error {
 		"mode", *mode, "input", map[bool]string{true: "enabled", false: "disabled"}[inputEnabled],
 		"files", map[bool]string{true: filesStore.Dir(), false: "disabled"}[filesStore != nil],
 		"term", map[bool]string{true: "enabled", false: "disabled"}[*termShell != ""])
+	// Integrity matters for input: UIPI silently drops SendInput into
+	// elevated targets from a medium-IL process.
+	log.Info("process integrity",
+		"il", integrityLevel(), "elevated", tokenElevated(),
+		"elevated-input", map[bool]string{true: "works", false: "blocked-into-elevated"}[tokenElevated()])
 	log.Info("device password (needed by the controller to start a view session)",
 		"password", pw, "source", pwSource)
 
