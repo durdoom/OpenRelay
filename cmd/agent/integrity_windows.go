@@ -19,14 +19,18 @@ func integrityLevel() uint32 {
 		return 0
 	}
 	defer func() { _ = tok.Close() }()
-	var lbl windows.Tokenmandatorylabel
+	// GetTokenInformation writes the label struct AND the SID it points
+	// to into one buffer; passing exactly sizeof(Tokenmandatorylabel)
+	// always fails with ERROR_INSUFFICIENT_BUFFER (the SID needs room
+	// after it), so allocate a generous block and reinterpret the head.
+	buf := make([]byte, 64)
 	var retLen uint32
 	if err := windows.GetTokenInformation(
-		tok, windows.TokenIntegrityLevel,
-		(*byte)(unsafe.Pointer(&lbl)), uint32(unsafe.Sizeof(lbl)), &retLen,
+		tok, windows.TokenIntegrityLevel, &buf[0], uint32(len(buf)), &retLen,
 	); err != nil {
 		return 0
 	}
+	lbl := (*windows.Tokenmandatorylabel)(unsafe.Pointer(&buf[0]))
 	// The RID is the last (and only) subauthority of the label SID.
 	return uint32(lbl.Label.Sid.SubAuthority(0))
 }
