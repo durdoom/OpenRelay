@@ -91,7 +91,9 @@ type Encoder struct {
 	lastSent     time.Time
 	hasTiles     bool
 	tileW, tileH int
+	tileQ        int // JPEG quality the tile baseline was built at
 	tileHashes   []uint64
+	pend         *tilePending // state update awaiting CommitTiles
 	// keyReq is the cross-goroutine keyframe-on-demand flag: a
 	// controller that lost sync asks for the next Encode to ship a full
 	// frame (ADR-010 loss recovery). Consumed at Encode entry — the
@@ -121,6 +123,7 @@ func NewEncoder(quality int) *Encoder {
 func (e *Encoder) Invalidate() {
 	e.hasHash = false
 	e.hasTiles = false
+	e.pend = nil
 }
 
 // RequestKeyframe flags the encoder from any goroutine: the next Encode
@@ -142,6 +145,7 @@ func (e *Encoder) Encode(img image.Image) ([]byte, error) {
 	if e.keyReq.CompareAndSwap(true, false) {
 		e.hasHash = false
 		e.hasTiles = false // keyframe request: rebuild the tile baseline
+		e.pend = nil       // and drop any uncommitted delta state
 	}
 	src := decimated(img, e.MaxWidth)
 	if e.Tiles {

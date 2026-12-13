@@ -36,6 +36,19 @@ func tilesEncoder() *Encoder {
 	return e
 }
 
+// ship mimics the stream loop: Encode, then commit on success. A test
+// that skips the commit simulates a frame the transport dropped.
+func ship(e *Encoder, img image.Image) ([]byte, error) {
+	p, err := e.Encode(img)
+	if err != nil {
+		return nil, err
+	}
+	if p != nil {
+		e.CommitTiles()
+	}
+	return p, nil
+}
+
 func isJPEG(p []byte) bool {
 	return len(p) > 2 && p[0] == 0xFF && p[1] == 0xD8
 }
@@ -71,7 +84,7 @@ func parseDelta(t *testing.T, p []byte) (w, h, tsz int, entries [][3]int, jpgs [
 
 func TestTilesFirstFrameIsKeyframe(t *testing.T) {
 	e := tilesEncoder()
-	p, err := e.Encode(tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 40, 20))
+	p, err := ship(e, tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 500, 500))
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -82,11 +95,11 @@ func TestTilesFirstFrameIsKeyframe(t *testing.T) {
 
 func TestTilesStaticSkips(t *testing.T) {
 	e := tilesEncoder()
-	img := tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 40, 20)
-	if _, err := e.Encode(img); err != nil {
+	img := tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 500, 500)
+	if _, err := ship(e, img); err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	p, err := e.Encode(img)
+	p, err := ship(e, img)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -100,11 +113,11 @@ func TestTilesDeltaShipsOnlyChangedTile(t *testing.T) {
 	// Plain base (square coordinates off-canvas); the next frame draws
 	// a square only inside tile (2, 1) of the 96x64 -> 3x2 grid.
 	base := tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 500, 500)
-	if _, err := e.Encode(base); err != nil {
+	if _, err := ship(e, base); err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	next := tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 72, 40)
-	p, err := e.Encode(next)
+	p, err := ship(e, next)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -140,12 +153,87 @@ func TestTilesDeltaShipsOnlyChangedTile(t *testing.T) {
 	}
 }
 
-func TestTilesResolutionChangeShipsFull(t *testing.T) {
+func TestTilesUncommittedFrameReships(t *testing.T) {
+	// A frame the transport dropped must not consume the tile state:
+	// re-encoding the same image re-ships the same tiles, and the
+	// static-skip must not trigger until a commit lands.
 	e := tilesEncoder()
-	if _, err := e.Encode(tileImage(96, 64, color.RGBA{10, 10, 10, 255}, 0, 0)); err != nil {
+	if _, err := ship(e, tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 500, 500)); err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	p, err := e.Encode(tileImage(128, 64, color.RGBA{10, 10, 10, 255}, 0, 0))
+	dropped := tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 72, 40)
+	p1, err := e.Encode(dropped) // no commit: the transport dropped it
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if !isDelta(p1) {
+		t.Fatalf("want delta, got %x", p1[:4])
+	}
+	p2, err := e.Encode(dropped)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if !isDelta(p2) {
+		t.Fatalf("dropped tiles must re-ship, got %x", p2[:4])
+	}
+	// After a commit the same image is static.
+	e.CommitTiles()
+	if p, _ := e.Encode(dropped); p != nil {
+		t.Fatal("committed state must static-skip identical frames")
+	}
+}
+
+func TestTilesHighDirtyShipsFull(t *testing.T) {
+	// 96x64 -> 3x2 grid; repaint everything = 100% dirty > 30% cutoff.
+	e := tilesEncoder()
+	if _, err := ship(e, tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 500, 500)); err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	next := tileImage(96, 64, color.RGBA{200, 190, 180, 255}, 500, 500)
+	p, err := ship(e, next)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if !isJPEG(p) {
+		t.Fatalf("a >30%% dirty frame must ship a full JPEG, got %x", p[:4])
+	}
+}
+
+func TestTilesQualityStepShipsFull(t *testing.T) {
+	// The adaptive quality changed since the baseline was built: a
+	// delta would seam against the baseline's quantization, so a full
+	// frame must rebuild it. 320x192 -> 10x6 tiles: a single square is
+	// well below the 30% dirty cutoff, so the full frame here is due to
+	// the quality step alone.
+	e := tilesEncoder()
+	if _, err := ship(e, tileImage(320, 192, color.RGBA{40, 60, 80, 255}, 500, 500)); err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	e.Quality = 70
+	next := tileImage(320, 192, color.RGBA{40, 60, 80, 255}, 288, 160)
+	p, err := ship(e, next)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if !isJPEG(p) {
+		t.Fatalf("quality step must ship a full JPEG, got %x", p[:4])
+	}
+	// And the baseline now carries the new quality: deltas flow again.
+	p, err = ship(e, tileImage(320, 192, color.RGBA{40, 60, 80, 255}, 8, 8))
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if !isDelta(p) {
+		t.Fatalf("deltas must resume after the rebuild, got %x", p[:4])
+	}
+}
+
+func TestTilesResolutionChangeShipsFull(t *testing.T) {
+	e := tilesEncoder()
+	if _, err := ship(e, tileImage(96, 64, color.RGBA{10, 10, 10, 255}, 500, 500)); err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	p, err := ship(e, tileImage(128, 64, color.RGBA{10, 10, 10, 255}, 500, 500))
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -158,13 +246,13 @@ func TestTilesKeyframeIntervalShipsFull(t *testing.T) {
 	e := tilesEncoder()
 	e.KeyframeInterval = 2 // after the static-tick budget ship a full frame
 	img := tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 500, 500)
-	if _, err := e.Encode(img); err != nil {
+	if _, err := ship(e, img); err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	var p []byte
 	var err error
 	for i := 0; i < 6 && p == nil; i++ {
-		p, err = e.Encode(img)
+		p, err = ship(e, img)
 		if err != nil {
 			t.Fatalf("encode: %v", err)
 		}
@@ -179,12 +267,12 @@ func TestTilesKeyframeIntervalShipsFull(t *testing.T) {
 
 func TestTilesRequestKeyframeShipsFull(t *testing.T) {
 	e := tilesEncoder()
-	img := tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 40, 20)
-	if _, err := e.Encode(img); err != nil {
+	img := tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 500, 500)
+	if _, err := ship(e, img); err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	e.RequestKeyframe()
-	p, err := e.Encode(img)
+	p, err := ship(e, img)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -193,7 +281,7 @@ func TestTilesRequestKeyframeShipsFull(t *testing.T) {
 	}
 	// And the baseline must be rebuilt: next delta works again.
 	next := tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 8, 8)
-	p, err = e.Encode(next)
+	p, err = ship(e, next)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -204,16 +292,17 @@ func TestTilesRequestKeyframeShipsFull(t *testing.T) {
 
 func TestTilesDecimatedDimsInHeader(t *testing.T) {
 	e := tilesEncoder()
-	e.MaxWidth = 64 // 96 -> factor 2 -> 48x32
-	p, err := e.Encode(tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 40, 20))
+	e.MaxWidth = 64 // 320 -> factor 5 -> 64x... wait: factor 5 -> 64x38
+	// Use a width that decimates exactly: 320/64 = 5 -> 64x38 (192/5=38).
+	p, err := ship(e, tileImage(320, 192, color.RGBA{40, 60, 80, 255}, 500, 500))
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	if !isJPEG(p) {
 		t.Fatalf("first frame must be full JPEG, got %x", p[:4])
 	}
-	next := tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 72, 40)
-	p, err = e.Encode(next)
+	next := tileImage(320, 192, color.RGBA{40, 60, 80, 255}, 288, 160)
+	p, err = ship(e, next)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -221,19 +310,19 @@ func TestTilesDecimatedDimsInHeader(t *testing.T) {
 		t.Fatalf("want delta, got %x", p[:4])
 	}
 	w, h, _, _, _ := parseDelta(t, p)
-	if w != 48 || h != 32 {
-		t.Fatalf("header must carry decimated dims 48x32, got %dx%d", w, h)
+	if w != 64 || h != 38 {
+		t.Fatalf("header must carry decimated dims 64x38, got %dx%d", w, h)
 	}
 }
 
 func TestTilesEdgeTilePartial(t *testing.T) {
 	// 70x50: tiles (2,*) and (*,1) are partial (6x32, 32x18, 6x18).
 	e := tilesEncoder()
-	if _, err := e.Encode(tileImage(70, 50, color.RGBA{30, 30, 30, 255}, 500, 500)); err != nil {
+	if _, err := ship(e, tileImage(70, 50, color.RGBA{30, 30, 30, 255}, 500, 500)); err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	next := tileImage(70, 50, color.RGBA{30, 30, 30, 255}, 66, 44) // in tile (2,1)
-	p, err := e.Encode(next)
+	p, err := ship(e, next)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -252,12 +341,12 @@ func TestTilesEdgeTilePartial(t *testing.T) {
 func TestTilesStaticFloorShipsFullAfterTime(t *testing.T) {
 	e := tilesEncoder()
 	e.KeyframeIntervalTime = 30 * time.Millisecond
-	img := tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 40, 20)
-	if _, err := e.Encode(img); err != nil {
+	img := tileImage(96, 64, color.RGBA{40, 60, 80, 255}, 500, 500)
+	if _, err := ship(e, img); err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	time.Sleep(40 * time.Millisecond)
-	p, err := e.Encode(img)
+	p, err := ship(e, img)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}

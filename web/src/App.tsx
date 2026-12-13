@@ -720,6 +720,9 @@ class ActiveSession {
   private baseCtx: CanvasRenderingContext2D | null = this.baseCanvas.getContext("2d");
   /** Monotonic frame counter; guards stale tile draws/blits. */
   private frameNo = 0;
+  /** True after a full frame stamped the baseline; tile deltas only
+   * composite onto a proven baseline (a lost frame would leave holes). */
+  private baseValid = false;
   /** Recent input round trips (ms) for the HUD, newest last. */
   private rttHist: number[] = [];
   /** Poll anchors for the HUD's rolling fps/bandwidth. */
@@ -1011,6 +1014,9 @@ class ActiveSession {
     const frame = this.reasm.feed(bytes);
     if (this.reasm.resyncs !== this.seenResyncs) {
       this.seenResyncs = this.reasm.resyncs;
+      // A frame was lost mid-stream: the tile baseline may have holes.
+      // Deltas wait until the next full frame re-stamps it.
+      this.baseValid = false;
       if (!frame) this.requestKeyframe();
     }
     if (!frame) return;
@@ -1050,6 +1056,7 @@ class ActiveSession {
           base.height = bmp.height;
         }
         bctx?.drawImage(bmp, 0, 0);
+        this.baseValid = true;
         bmp.close();
       })
       .catch((err) => this.note(`frame decode failed: ${String(err)}`));
@@ -1067,8 +1074,8 @@ class ActiveSession {
     const h = view.getUint16(6, true);
     const n = view.getUint16(9, true);
     const base = this.baseCanvas;
-    if (base.width !== w || base.height !== h || !this.baseCtx) {
-      this.requestKeyframe(); // no baseline to composite onto
+    if (!this.baseValid || base.width !== w || base.height !== h || !this.baseCtx) {
+      this.requestKeyframe(); // no proven baseline to composite onto
       return;
     }
     this.frameNo++;

@@ -573,9 +573,10 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 			}
 			for _, c := range chunks {
 				if err := out.Send(c); err != nil {
-					return
+					return // frame lost mid-flight: no commit, tiles stay dirty
 				}
 			}
+			enc.CommitTiles() // frame went out: apply the tile-state update
 			seq++
 		})
 		m.log.Info("capture loop stopped", "from", act.peerID, "frames", seq, "dropped", dropped, "quality", q)
