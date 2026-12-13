@@ -989,6 +989,81 @@ func TestRelayInputTimestampEcho(t *testing.T) {
 	}
 }
 
+// TestRelayPerfEnvelope: the stream periodically ships a perf envelope
+// with per-leg latency numbers (capture, encode, input→frame, window
+// fps, drops) so the controller's HUD can profile the pipeline.
+func TestRelayPerfEnvelope(t *testing.T) {
+	rec := newRecorder(t)
+	hash, err := passcred.Hash("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := session.NewManager(session.Config{
+		PasswordHash: hash,
+		Source:       staticSource{},
+		FPS:          30, // plenty of ticks inside the 2 s perf window
+		Mode:         signaling.ModeManaged,
+		Injector:     input.InjectorFunc(func(input.Event) error { return nil }),
+	})
+
+	go mgr.HandleOffer("ctrl-perf", signaling.OfferPayload{
+		Password:  "pw",
+		Transport: signaling.TransportRelay,
+	}, rec.reply)
+	select {
+	case <-rec.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay answer")
+	}
+
+	// Keep injecting inputs so the newest injection is always inside
+	// the perf window when it closes (i2f reports the fresh leg).
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			mgr.HandleRelay("ctrl-perf", signaling.RelayPayload{
+				Text: `{"kind":"mousemove","x":0.5,"y":0.5,"ts":1712900000123}`,
+			})
+			time.Sleep(300 * time.Millisecond)
+		}
+	}()
+
+	deadline := time.After(8 * time.Second)
+	for {
+		select {
+		case rp := <-rec.relay:
+			if rp.Text == "" || !strings.Contains(rp.Text, `"type":"perf"`) {
+				continue
+			}
+			var perf struct {
+				Cap  int `json:"cap"`
+				Enc  int `json:"enc"`
+				I2F  int `json:"i2f"`
+				FPS  int `json:"fps"`
+				Drop int `json:"drop"`
+			}
+			if err := json.Unmarshal([]byte(rp.Text), &perf); err != nil {
+				t.Fatalf("bad perf envelope %s: %v", rp.Text, err)
+			}
+			if perf.Cap < 0 || perf.Enc < 0 || perf.FPS <= 0 || perf.Drop < 0 {
+				t.Fatalf("nonsense perf numbers: %+v", perf)
+			}
+			if perf.I2F <= 0 {
+				t.Fatalf("input was injected but i2f never reported: %+v", perf)
+			}
+			return // sane envelope with a fresh input→frame leg
+		case <-deadline:
+			t.Fatal("no perf envelope arrived")
+		}
+	}
+}
+
 // fakeClipboard records WriteText and answers ReadText — no system state.
 type fakeClipboard struct {
 	mu   sync.Mutex

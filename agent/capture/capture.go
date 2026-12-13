@@ -88,6 +88,11 @@ type Encoder struct {
 	// fps down (a wide frame interval) before quality would. The
 	// session wires it to the frame sink's BufferedAmount.
 	Congested func() bool
+	// LastCapMs and LastEncMs carry the most recent tick's capture and
+	// encode durations for the stream's perf envelope. Plain fields:
+	// Loop and its callback run on one goroutine.
+	LastCapMs int
+	LastEncMs int
 
 	buf          bytes.Buffer
 	lastHash     uint64
@@ -277,9 +282,12 @@ func Loop(ctx context.Context, src Source, fps int, enc *Encoder, wake <-chan st
 
 	// capture runs one source→encode→deliver cycle; it reports whether
 	// the screen visibly changed (a frame went out) and how big the
-	// payload was, so the caller can pick the pacing.
+	// payload was, so the caller can pick the pacing. Per-leg durations
+	// land on the encoder for the perf envelope.
 	capture := func() (bool, int) {
+		t0 := time.Now()
 		img, err := src.Frame()
+		capMs := int(time.Since(t0).Milliseconds())
 		if err != nil {
 			consecutiveErr++
 			// A locked workstation (secure desktop) fails BitBlt for
@@ -303,7 +311,9 @@ func Loop(ctx context.Context, src Source, fps int, enc *Encoder, wake <-chan st
 			return false, 0
 		}
 		consecutiveErr = 0
+		t1 := time.Now()
 		j, err := enc.Encode(img)
+		enc.LastCapMs, enc.LastEncMs = capMs, int(time.Since(t1).Milliseconds())
 		if err != nil {
 			return false, 0
 		}

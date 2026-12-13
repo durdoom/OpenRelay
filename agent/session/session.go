@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/pion/webrtc/v4"
 
@@ -145,6 +146,10 @@ type activeSession struct {
 	audios    atomic.Int64 // audio capture sessions (ADR-009 M4c)
 	// lastTS is the newest echoed input timestamp (HUD round trip).
 	lastTS atomic.Int64
+	// lastInject is the agent-clock unix-milli stamp of the newest
+	// successful input injection; the perf envelope diffs it against
+	// frame time to report the input→frame leg (HUD profiling).
+	lastInject atomic.Int64
 	// tilesOK: the controller announced tile-delta support
 	// ({"kind":"proto","tiles":1}) — the stream encoder may ship ORT1
 	// tile frames. Session-scoped, so a stale client keeps getting
@@ -528,6 +533,11 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 	}
 	cs, hasCursor := m.src.(cursorSource)
 	var lastCX, lastCY float64 = -1, -1
+	// Perf-envelope window: per-leg latency numbers (capture, encode,
+	// input→frame) plus window fps and drops, sent every ~2 s so the
+	// controller's HUD can profile the pipeline (roadmap: input path).
+	winStart := time.Now()
+	winFrames, winDrop := 0, uint64(0)
 
 	go func() {
 		defer close(act.done)
@@ -569,6 +579,25 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 					}
 					_ = defaultSink.SendText(cursor + `}`)
 				}
+			}
+			// Perf envelope: ship the window's per-leg numbers every
+			// couple of seconds. i2f rides as 0 (hidden client-side)
+			// unless an input was injected within the window.
+			winFrames++
+			if elapsed := time.Since(winStart); elapsed >= 2*time.Second {
+				i2f := 0
+				if t := act.lastInject.Load(); t > 0 {
+					if ms := time.Now().UnixMilli() - t; ms >= 0 && ms < 2_000 {
+						i2f = int(ms)
+					}
+				}
+				_ = defaultSink.SendText(`{"v":1,"type":"perf","cap":` +
+					strconv.Itoa(enc.LastCapMs) +
+					`,"enc":` + strconv.Itoa(enc.LastEncMs) +
+					`,"i2f":` + strconv.Itoa(i2f) +
+					`,"fps":` + strconv.Itoa(winFrames*1000/int(elapsed.Milliseconds()+1)) +
+					`,"drop":` + strconv.FormatUint(dropped-winDrop, 10) + `}`)
+				winStart, winFrames, winDrop = time.Now(), 0, dropped
 			}
 			if jpeg == nil {
 				return // static screen; cursor update above was the payload
@@ -662,6 +691,7 @@ func (m *Manager) handleInput(act *activeSession, data []byte) {
 		m.log.Debug("inject failed", "from", act.peerID, "kind", ev.Kind, "err", err)
 		return
 	}
+	act.lastInject.Store(time.Now().UnixMilli())
 	// The host just changed under the injected input — capture now so
 	// the controller sees the reaction instead of waiting out the idle
 	// tick (the dominant latency share on slow-capture hosts).

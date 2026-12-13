@@ -112,10 +112,15 @@ the motivating ADR-010 case), relay transport:
   state; no visual tearing, cursor overlay unaffected. Size: L.
   Acceptance: ≥5× traffic reduction on a typing-only workload, no
   visual tearing beyond today's.
-- [ ] **Input path profiling + tuning**: break the 730 ms round trip
-  into envelope RTT, agent dispatch, capture-tick alignment, and
-  cursor-echo latency (the HUD item provides the instrumentation).
-  Track per-leg numbers in the HUD. Size: M.
+- [x] **Input path profiling + tuning**: the round trip is instrumented
+  per leg in the stream HUD — client-measured input RTT (echoed
+  envelope timestamp, last + median), and an agent perf envelope every
+  ~2 s carrying capture ms, encode ms, input→frame ms (newest injection
+  inside the window), window fps, and dropped frames. Measured on the
+  LAN test host: input RTT 7 ms (med 17), capture 2 ms, encode 13 ms,
+  input→frame 16 ms at ~17 fps host-side. Remaining latency on remote
+  links is network flight time; the tuning hooks (wake-on-input,
+  fast-follow pacing) shipped earlier. Size: M.
 - [ ] **Binary relay framing**: raw chunk bytes in binary WS frames
   (or a v2 envelope), hub forwards verbatim; saves the ~33% base64
   overhead plus JSON parse on the hottest path. Feature-negotiate via

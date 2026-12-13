@@ -542,6 +542,14 @@ export function App() {
                     ? `${hud.rtt} ms${hud.rttMed != null ? ` (med ${hud.rttMed})` : ""}`
                     : "— (awaiting input echo)"}
                 </div>
+                {hud.perf && (
+                  <div>
+                    agent: capture {hud.perf.cap} ms · encode {hud.perf.enc} ms
+                    {hud.perf.i2f > 0 ? ` · input→frame ${hud.perf.i2f} ms` : ""}
+                    {` · ${hud.perf.fps} fps host`}
+                    {hud.perf.drop > 0 ? ` · ${hud.perf.drop} dropped` : ""}
+                  </div>
+                )}
                 <div>
                   {hud.frames} frames · {(hud.bytes / 1048576).toFixed(1)} MB
                 </div>
@@ -740,6 +748,9 @@ class ActiveSession {
   private baseValid = false;
   /** Recent input round trips (ms) for the HUD, newest last. */
   private rttHist: number[] = [];
+  /** Last agent perf envelope: per-leg pipeline latencies (ms) plus
+   * the agent-side window fps and dropped-frame count. */
+  perf: { cap: number; enc: number; i2f: number; fps: number; drop: number } | null = null;
   /** Poll anchors for the HUD's rolling fps/bandwidth. */
   private pollFrames = 0;
   private pollBytes = 0;
@@ -836,6 +847,7 @@ class ActiveSession {
     rtt: number | null;
     rttMed: number | null;
     transport: string;
+    perf: { cap: number; enc: number; i2f: number; fps: number; drop: number } | null;
   } {
     const now = performance.now();
     if (this.pollAt > 0) {
@@ -864,6 +876,7 @@ class ActiveSession {
       rtt,
       rttMed: med,
       transport: this.transport,
+      perf: this.perf,
     };
   }
 
@@ -995,6 +1008,11 @@ class ActiveSession {
           emb?: number;
           text?: string;
           error?: string;
+          cap?: number;
+          enc?: number;
+          i2f?: number;
+          fps?: number;
+          drop?: number;
         };
         if (m.type === "cursor" && typeof m.x === "number" && typeof m.y === "number") {
           this.onCursor?.(m.x, m.y, m.emb === 1);
@@ -1006,6 +1024,14 @@ class ActiveSession {
               if (this.rttHist.length > 10) this.rttHist.shift();
             }
           }
+        } else if (m.type === "perf") {
+          this.perf = {
+            cap: m.cap ?? 0,
+            enc: m.enc ?? 0,
+            i2f: m.i2f ?? 0,
+            fps: m.fps ?? 0,
+            drop: m.drop ?? 0,
+          };
         } else if (m.type === "clipboard" && typeof m.text === "string") {
           this.onClipboard?.(m.text);
         } else if (m.type === "clipboard-error") {
