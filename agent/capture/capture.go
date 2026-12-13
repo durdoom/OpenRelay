@@ -83,6 +83,11 @@ type Encoder struct {
 	// tiles ship, keyframes stay plain JPEGs. Safe to flip anytime —
 	// the first Tiles encode without a baseline ships a full frame.
 	Tiles bool
+	// Congested, when set, is polled by Loop after a visible change:
+	// true means the outbound queue is backing up, and pacing steps
+	// fps down (a wide frame interval) before quality would. The
+	// session wires it to the frame sink's BufferedAmount.
+	Congested func() bool
 
 	buf          bytes.Buffer
 	lastHash     uint64
@@ -266,18 +271,14 @@ func Loop(ctx context.Context, src Source, fps int, enc *Encoder, wake <-chan st
 		fps = 1
 	}
 	period := time.Second / time.Duration(fps)
-	burst := period
-	if burst > burstDelay {
-		burst = burstDelay
-	}
 	consecutiveErr := 0
 	var lastWarn time.Time
 	delaying := false // failure backoff owns the next delay when true
 
 	// capture runs one source→encode→deliver cycle; it reports whether
-	// the screen visibly changed (a frame went out) so the caller can
-	// pick burst vs idle pacing.
-	capture := func() bool {
+	// the screen visibly changed (a frame went out) and how big the
+	// payload was, so the caller can pick the pacing.
+	capture := func() (bool, int) {
 		img, err := src.Frame()
 		if err != nil {
 			consecutiveErr++
@@ -299,23 +300,23 @@ func Loop(ctx context.Context, src Source, fps int, enc *Encoder, wake <-chan st
 				}
 				delaying = true
 			}
-			return false
+			return false, 0
 		}
 		consecutiveErr = 0
 		j, err := enc.Encode(img)
 		if err != nil {
-			return false
+			return false, 0
 		}
 		if j == nil {
 			// Static screen: no frame to ship, but the callback still
 			// runs so cursor/control updates keep flowing.
 			onFrame(nil)
-			return false
+			return false, 0
 		}
 		out := make([]byte, len(j))
 		copy(out, j)
 		onFrame(out)
-		return true
+		return true, len(j)
 	}
 
 	capture() // primer: a fresh controller wants the first frame now
@@ -330,21 +331,15 @@ func Loop(ctx context.Context, src Source, fps int, enc *Encoder, wake <-chan st
 			// Input arrived on the host: show it now, not on the next
 			// idle tick. Coalesced (capacity-1 channel), so a burst of
 			// events costs one capture.
-			if capture() {
-				delay = burst
-			} else {
-				delay = period
-			}
+			changed, size := capture()
+			delay = nextDelay(enc, changed, size, period)
 		case <-timer.C:
-			changed := capture()
-			switch {
-			case delaying:
+			changed, size := capture()
+			if delaying {
 				delay = time.Second // failure backoff already slept
 				delaying = false
-			case changed:
-				delay = burst // animation frame: keep following
-			default:
-				delay = period
+			} else {
+				delay = nextDelay(enc, changed, size, period)
 			}
 		}
 		if !timer.Stop() {
@@ -357,7 +352,46 @@ func Loop(ctx context.Context, src Source, fps int, enc *Encoder, wake <-chan st
 	}
 }
 
-// burstDelay is the reactive pacing cadence after a visible change:
-// fast enough to follow menu animations on a slow-capture host, slow
-// enough not to turn one keystroke into a capture storm.
-const burstDelay = 150 * time.Millisecond
+// Pacing after one capture tick. A visible change used to mean one
+// fixed burst cadence; now the payload size decides: tile deltas are
+// so cheap that motion can be followed at ~14 fps, while full frames
+// keep the bandwidth-guard cadence. Congestion overrides both — fps
+// steps down before quality does (the mirror of the quality ladder).
+const (
+	// fastFollowDelay follows cheap (tile-delta) motion at ~14 fps.
+	fastFollowDelay = 70 * time.Millisecond
+	// burstDelay is the reactive cadence after a heavy (full-frame)
+	// change: fast enough to follow menu animations on a slow-capture
+	// host, slow enough not to turn one keystroke into a capture storm.
+	burstDelay = 150 * time.Millisecond
+	// congestedDelay steps fps down while the outbound queue is backed
+	// up (≈4 fps until it drains).
+	congestedDelay = 250 * time.Millisecond
+	// smallFrameBytes marks a payload cheap enough to fast-follow: a
+	// handful of tile JPEGs, versus a full-frame keyframe JPEG which is
+	// typically 100+ KB.
+	smallFrameBytes = 24 * 1024
+)
+
+// nextDelay picks the interval until the next capture tick: the idle
+// period when nothing changed; otherwise min(period, ladder) — a fast
+// configured fps keeps following at its own cadence, a slow one gets
+// the ladder as a motion boost. Congestion lifts the pace up to the
+// step-down cadence: fps yields before quality does.
+func nextDelay(enc *Encoder, changed bool, size int, period time.Duration) time.Duration {
+	if !changed {
+		return period
+	}
+	ladder := burstDelay
+	if size <= smallFrameBytes {
+		ladder = fastFollowDelay
+	}
+	delay := ladder
+	if delay > period {
+		delay = period
+	}
+	if enc != nil && enc.Congested != nil && enc.Congested() && delay < congestedDelay {
+		delay = congestedDelay
+	}
+	return delay
+}

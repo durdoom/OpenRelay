@@ -120,10 +120,13 @@ the motivating ADR-010 case), relay transport:
   (or a v2 envelope), hub forwards verbatim; saves the ~33% base64
   overhead plus JSON parse on the hottest path. Feature-negotiate via
   the hello `proto` field so old peers keep working. Size: M.
-- [ ] **Adaptive fps ladder**: under congestion, step fps down before
-  quality (12→8→5 fps), using the p2p `bufferedAmount` / relay
-  send-queue depth as the signal — mirrors the existing quality
-  ladder. Size: M.
+- [x] **Adaptive fps ladder**: the capture loop paces motion by
+  payload: tile deltas fast-follow, full frames keep the 150 ms
+  bandwidth-guard cadence, and a congestion probe (the sink's
+  `bufferedAmount` vs half the limit) lifts the interval to 250 ms —
+  fps steps down before quality does, and slow-fps configs get a
+  motion boost instead of being pinned to their idle cadence.
+  Configured fps stays the ceiling for cheap frames. Size: M.
 - [ ] **Keyframe rate on loss**: reassembler resync count reported
   upstream; the agent temporarily shortens the keyframe interval.
   Size: S.

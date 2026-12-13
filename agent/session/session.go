@@ -496,6 +496,12 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 	enc := capture.NewEncoder(m.cfg.Quality)
 	enc.MaxWidth = m.cfg.MaxWidth
 	enc.KeyframeInterval = 2 * m.cfg.FPS
+	// Congestion probe for the fps ladder: pacing steps fps down while
+	// the outbound queue is backing up, before quality steps down.
+	enc.Congested = func() bool {
+		out, limit := act.frameSink(defaultSink, m.cfg.BufferedAmountLimit)
+		return out.BufferedAmount() > limit/2
+	}
 	act.enc.Store(enc) // keyframe requests target this stream's encoder
 	var seq uint32
 	var dropped uint64
