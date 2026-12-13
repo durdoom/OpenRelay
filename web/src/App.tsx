@@ -917,13 +917,15 @@ class ActiveSession {
    * Keyframe on demand: after a stream resync the next forced keyframe
    * is up to the 2 s static-skip interval away — ask the host to ship
    * one now instead of staring at a torn frame. Throttled so congestion
-   * loss cannot turn this into a keyframe storm.
+   * loss cannot turn this into a keyframe storm. resyncs rides along so
+   * the host can tell loss bursts apart from join/desync requests and
+   * temporarily shorten its keyframe interval (keyframe rate on loss).
    */
   private requestKeyframe() {
     const now = Date.now();
     if (now - this.lastKeyframeReq < 1500) return;
     this.lastKeyframeReq = now;
-    this.sendText(JSON.stringify({ kind: "keyframe" }));
+    this.sendText(JSON.stringify({ kind: "keyframe", resyncs: this.reasm.resyncs }));
   }
 
   /**

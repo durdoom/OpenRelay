@@ -132,9 +132,13 @@ the motivating ADR-010 case), relay transport:
   fps steps down before quality does, and slow-fps configs get a
   motion boost instead of being pinned to their idle cadence.
   Configured fps stays the ceiling for cheap frames. Size: M.
-- [ ] **Keyframe rate on loss**: reassembler resync count reported
-  upstream; the agent temporarily shortens the keyframe interval.
-  Size: S.
+- [x] **Keyframe rate on loss**: keyframe requests piling up (two in
+  ten seconds) mean the link drops frames — the agent flags a loss
+  burst and the encoder's wall-clock keyframe floor drops from 2 s to
+  500 ms for ten seconds, so a static desktop re-keys through loss
+  instead of recovering per-frame by request round-trip. The client
+  sends its reassembler resync count in the request
+  (`{"kind":"keyframe","resyncs":N}`) for observability. Size: S.
 
 ## Platform and parity
 

@@ -1223,6 +1223,68 @@ func TestRelayKeyframeRequestShipsStaticFrame(t *testing.T) {
 	}
 }
 
+// TestRelayKeyframeBurstBoostsEncoder: a single keyframe request is
+// ordinary loss recovery, but requests piling up mean the link keeps
+// dropping frames — the encoder then runs a shortened keyframe floor
+// (500 ms) so a static desktop re-keys on the very next tick instead of
+// waiting out the 2 s configured floor. Observed behaviorally at FPS 1:
+// the frame following the burst must arrive within one tick, not two.
+// (Roadmap: keyframe rate on loss.)
+func TestRelayKeyframeBurstBoostsEncoder(t *testing.T) {
+	rec := newRecorder(t)
+	hash, err := passcred.Hash("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := session.NewManager(session.Config{
+		PasswordHash: hash,
+		Source:       staticSource{},
+		FPS:          1,
+		Mode:         signaling.ModeManaged,
+	})
+	go mgr.HandleOffer("ctrl-kf", signaling.OfferPayload{
+		Password:  "pw",
+		Transport: signaling.TransportRelay,
+	}, rec.reply)
+	select {
+	case <-rec.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay answer")
+	}
+
+	readDataChunk := func() {
+		for {
+			select {
+			case rp := <-rec.relay:
+				if rp.Data != "" {
+					return
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("no relay data chunk")
+			}
+		}
+	}
+	// Primer frame establishes the hash baseline.
+	readDataChunk()
+
+	// Two requests inside the burst window: each forces a frame at once
+	// (keyframe on demand), and the second arms the loss window.
+	mgr.HandleRelay("ctrl-kf", signaling.RelayPayload{Text: `{"kind":"keyframe","resyncs":1}`})
+	readDataChunk()
+	mgr.HandleRelay("ctrl-kf", signaling.RelayPayload{Text: `{"kind":"keyframe","resyncs":2}`})
+	readDataChunk()
+
+	// The next tick (1 s at FPS 1) must ship the static frame — the
+	// shortened floor makes time-since-last-sent (1 s) exceed 500 ms.
+	// Without the burst the 2 s configured floor would hold it back and
+	// the next frame would only go out on the tick after that.
+	start := time.Now()
+	readDataChunk()
+	if elapsed := time.Since(start); elapsed > 1800*time.Millisecond {
+		t.Fatalf("post-burst static frame took %s; the loss-window floor did not apply", elapsed)
+	}
+}
+
 // TestRelayInputWakesCapture: after an injected input event the capture
 // loop ships a reaction frame immediately instead of waiting out the
 // idle period — the dominant perceived-latency share on slow-capture

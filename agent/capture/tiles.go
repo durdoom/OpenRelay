@@ -121,7 +121,7 @@ func (e *Encoder) encodeTiles(src *image.RGBA) ([]byte, error) {
 	e.sinceSent++
 	if e.hasTiles && e.hasHash && fh == e.lastHash {
 		static := e.KeyframeInterval <= 0 || since < e.KeyframeInterval
-		if e.KeyframeIntervalTime > 0 && time.Since(e.lastSent) >= e.KeyframeIntervalTime {
+		if floor := e.keyframeFloorNow(); floor > 0 && time.Since(e.lastSent) >= floor {
 			static = false
 		}
 		if static {

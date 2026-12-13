@@ -109,10 +109,42 @@ type Encoder struct {
 	// frame (ADR-010 loss recovery). Consumed at Encode entry — the
 	// static-skip decision below would otherwise be a tick late.
 	keyReq atomic.Bool
+	// boostUntil is a wall-clock deadline (unix nano) during which the
+	// effective keyframe floor drops to keyframeLossInterval: repeated
+	// keyframe requests mean the link drops frames, and recovering each
+	// loss through a request round-trip turns one drop into a visible
+	// stall — keyframes every 500 ms ride it out instead.
+	boostUntil atomic.Int64
 }
 
 // keyframeFloor is the wall-clock resend floor used by NewEncoder.
 const keyframeFloor = 2 * time.Second
+
+// keyframeLossInterval replaces keyframeFloor inside a loss window.
+const keyframeLossInterval = 500 * time.Millisecond
+
+// LossBurst flags a lossy window for the next d: the wall-clock keyframe
+// floor shortens to keyframeLossInterval, so a lost keyframe is followed
+// by another one within half a second instead of waiting out the regular
+// floor plus a request round-trip. Session calls this when keyframe
+// requests pile up (two in ten seconds).
+func (e *Encoder) LossBurst(d time.Duration) {
+	e.boostUntil.Store(time.Now().Add(d).UnixNano())
+}
+
+// LossActive reports whether a loss window is in effect.
+func (e *Encoder) LossActive() bool {
+	return time.Now().Before(time.Unix(0, e.boostUntil.Load()))
+}
+
+// keyframeFloorNow is the effective wall-clock keyframe floor: the
+// configured one, or the loss-window interval while a burst is active.
+func (e *Encoder) keyframeFloorNow() time.Duration {
+	if e.LossActive() {
+		return keyframeLossInterval
+	}
+	return e.KeyframeIntervalTime
+}
 
 // NewEncoder returns an encoder; quality is clamped to 1..100.
 func NewEncoder(quality int) *Encoder {
@@ -171,7 +203,7 @@ func (e *Encoder) Encode(img image.Image) ([]byte, error) {
 	e.sinceSent++
 	if e.hasHash && h == e.lastHash {
 		static := e.KeyframeInterval <= 0 || since < e.KeyframeInterval
-		if e.KeyframeIntervalTime > 0 && time.Since(e.lastSent) >= e.KeyframeIntervalTime {
+		if floor := e.keyframeFloorNow(); floor > 0 && time.Since(e.lastSent) >= floor {
 			static = false // wall-clock floor: slow ticks must not stretch recovery
 		}
 		if static {

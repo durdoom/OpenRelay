@@ -164,6 +164,12 @@ type activeSession struct {
 	// show the reaction immediately instead of waiting for the next
 	// idle tick (capacity 1, non-blocking send — coalesced).
 	wake chan struct{}
+	// kfMu guards kfTimes: recent keyframe-request stamps. Requests
+	// piling up inside lossWindow mean the link drops frames, so the
+	// encoder's keyframe floor is shortened for lossBoostFor — recovery
+	// stops depending on a request round-trip per lost frame.
+	kfMu    sync.Mutex
+	kfTimes []time.Time
 }
 
 // wakeInput nudges the capture loop after host-side activity (an
@@ -673,6 +679,7 @@ func (m *Manager) handleInput(act *activeSession, data []byte) {
 	if kind, ok := peekKind(data); ok && kind == "keyframe" {
 		if e := act.enc.Load(); e != nil {
 			e.RequestKeyframe()
+			act.noteKeyframeReq(e)
 		}
 		return
 	}
@@ -719,6 +726,40 @@ func (m *Manager) handleInput(act *activeSession, data []byte) {
 	// the controller sees the reaction instead of waiting out the idle
 	// tick (the dominant latency share on slow-capture hosts).
 	act.wakeInput()
+}
+
+// Keyframe-burst detection windows: two or more requests inside
+// lossWindow mean the controller keeps losing frames, so the encoder's
+// wall-clock keyframe floor drops to capture's keyframeLossInterval for
+// lossBoostFor — the next lost keyframe is followed by another one
+// quickly instead of waiting out the regular 2 s floor per recovery.
+const (
+	lossWindow     = 10 * time.Second
+	lossBurstAfter = 2
+	lossBoostFor   = 10 * time.Second
+)
+
+// noteKeyframeReq records one controller keyframe request and flags a
+// loss burst on the encoder when they pile up (roadmap: keyframe rate
+// on loss). The request itself already shipped one keyframe; this makes
+// the FOLLOWING losses recover without another round-trip.
+func (act *activeSession) noteKeyframeReq(e *capture.Encoder) {
+	now := time.Now()
+	cutoff := now.Add(-lossWindow)
+	act.kfMu.Lock()
+	kept := act.kfTimes[:0]
+	for _, t := range act.kfTimes {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	kept = append(kept, now)
+	act.kfTimes = kept
+	burst := len(kept) >= lossBurstAfter
+	act.kfMu.Unlock()
+	if burst {
+		e.LossBurst(lossBoostFor)
+	}
 }
 
 // handleAction routes one §5 action envelope to the device executor and
