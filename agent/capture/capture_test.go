@@ -52,7 +52,7 @@ func TestLoopProducesJPEGFrames(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- Loop(ctx, src, 30, enc, func(j []byte) { got <- j }) }()
+	go func() { done <- Loop(ctx, src, 30, enc, nil, func(j []byte) { got <- j }) }()
 
 	select {
 	case j := <-got:
@@ -81,7 +81,7 @@ func TestLoopSurvivesConsecutiveErrorsAndRecovers(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- Loop(ctx, src, 50, NewEncoder(50), func(j []byte) { got <- j }) }()
+	go func() { done <- Loop(ctx, src, 50, NewEncoder(50), nil, func(j []byte) { got <- j }) }()
 
 	select {
 	case j := <-got:

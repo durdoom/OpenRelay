@@ -912,6 +912,24 @@ func (staticSource) Frame() (image.Image, error) {
 	return img, nil
 }
 
+// wakerSource holds one static frame until change is set, then serves a
+// distinct pixel on the next read (the screen changed under input).
+type wakerSource struct {
+	change atomic.Int32
+	n      atomic.Int64
+}
+
+func (w *wakerSource) Frame() (image.Image, error) {
+	n := w.n.Add(1)
+	img := image.NewRGBA(image.Rect(0, 0, 320, 180))
+	v := uint8(66)
+	if w.change.Load() > 0 {
+		v = uint8(n) * 11
+	}
+	img.Set(9, 9, color.RGBA{R: v, G: v, B: v, A: 255})
+	return img, nil
+}
+
 // cursorSource wraps a source with a host cursor position that changes
 // every read so the session streams cursor envelopes (needed to test the
 // HUD timestamp echo — envelopes ship only when the cursor moved).
@@ -1125,7 +1143,63 @@ func TestRelayKeyframeRequestShipsStaticFrame(t *testing.T) {
 	}
 }
 
-// TestRelayDeniedWithoutActiveSession: relay envelopes from a peer that
+// TestRelayInputWakesCapture: after an injected input event the capture
+// loop ships a reaction frame immediately instead of waiting out the
+// idle period — the dominant perceived-latency share on slow-capture
+// hosts (Lenovo GDI ticks ~700 ms).
+func TestRelayInputWakesCapture(t *testing.T) {
+	rec := newRecorder(t)
+	hash, err := passcred.Hash("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waker := &wakerSource{}
+	mgr := session.NewManager(session.Config{
+		PasswordHash: hash,
+		Source:       waker,
+		FPS:          1, // idle period 1 s: wake must beat it decisively
+		Mode:         signaling.ModeManaged,
+		Injector:     input.InjectorFunc(func(input.Event) error { return nil }),
+	})
+
+	go mgr.HandleOffer("ctrl-wake", signaling.OfferPayload{
+		Password:  "pw",
+		Transport: signaling.TransportRelay,
+	}, rec.reply)
+	select {
+	case <-rec.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay answer")
+	}
+
+	readDataChunk := func() {
+		for {
+			select {
+			case rp := <-rec.relay:
+				if rp.Data != "" {
+					return
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("no relay data chunk")
+			}
+		}
+	}
+	// Primer frame establishes the hash baseline.
+	readDataChunk()
+
+	// The screen changes only now; nothing else would trigger a frame
+	// until the next idle tick (~1 s) — the injected mousemove must
+	// wake the loop and ship the change at once.
+	waker.change.Store(1)
+	start := time.Now()
+	mgr.HandleRelay("ctrl-wake", signaling.RelayPayload{Text: `{"kind":"mousemove","x":0.5,"y":0.5}`})
+	readDataChunk()
+	if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+		t.Fatalf("input wake frame took %s; the idle tick fired instead", elapsed)
+	}
+}
+
+// TestRelayIgnoredWithoutActiveSession: relay envelopes from a peer that
 // does not own the active relay session are ignored.
 func TestRelayIgnoredWithoutActiveSession(t *testing.T) {
 	mgr := session.NewManager(session.Config{Source: &stubSource{}})

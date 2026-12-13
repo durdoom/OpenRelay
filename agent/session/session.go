@@ -145,6 +145,23 @@ type activeSession struct {
 	audios    atomic.Int64 // audio capture sessions (ADR-009 M4c)
 	// lastTS is the newest echoed input timestamp (HUD round trip).
 	lastTS atomic.Int64
+	// wake pokes the capture loop: input just landed on the host, so
+	// show the reaction immediately instead of waiting for the next
+	// idle tick (capacity 1, non-blocking send — coalesced).
+	wake chan struct{}
+}
+
+// wakeInput nudges the capture loop after host-side activity (an
+// injected input event, a pasted clipboard). Non-blocking: when the
+// loop is already capturing, one pending poke is enough.
+func (act *activeSession) wakeInput() {
+	if act.wake == nil {
+		return // tests may construct sessions without a loop
+	}
+	select {
+	case act.wake <- struct{}{}:
+	default:
+	}
 }
 
 // NewManager builds a Manager with defaults for zero fields.
@@ -236,7 +253,7 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 	// connection, so the capture loop streams through it; a dead socket
 	// fails the writes and ends the session.
 	if op.Transport == signaling.TransportRelay {
-		act := &activeSession{peerID: from, done: make(chan struct{}), relay: reply}
+		act := &activeSession{peerID: from, done: make(chan struct{}), relay: reply, wake: make(chan struct{}, 1)}
 		act.inputOK = m.inputAllowed()
 		m.active = act
 		m.mu.Unlock()
@@ -268,7 +285,7 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 		return
 	}
 
-	act := &activeSession{peerID: from, pc: pc, done: make(chan struct{})}
+	act := &activeSession{peerID: from, pc: pc, done: make(chan struct{}), wake: make(chan struct{}, 1)}
 	act.inputOK = m.inputAllowed()
 	m.active = act
 
@@ -501,7 +518,7 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 
 	go func() {
 		defer close(act.done)
-		_ = capture.Loop(ctx, m.src, m.cfg.FPS, enc, func(jpeg []byte) {
+		_ = capture.Loop(ctx, m.src, m.cfg.FPS, enc, act.wake, func(jpeg []byte) {
 			out, limit := act.frameSink(defaultSink, m.cfg.BufferedAmountLimit)
 			if out.BufferedAmount() > limit {
 				dropped++
@@ -613,7 +630,12 @@ func (m *Manager) handleInput(act *activeSession, data []byte) {
 	if err := m.cfg.Injector.Inject(ev); err != nil {
 		act.bad.Add(1)
 		m.log.Debug("inject failed", "from", act.peerID, "kind", ev.Kind, "err", err)
+		return
 	}
+	// The host just changed under the injected input — capture now so
+	// the controller sees the reaction instead of waiting out the idle
+	// tick (the dominant latency share on slow-capture hosts).
+	act.wakeInput()
 }
 
 // handleAction routes one §5 action envelope to the device executor and
@@ -673,6 +695,7 @@ func (m *Manager) handleClipboard(act *activeSession, data []byte) {
 			return
 		}
 		m.log.Info("clipboard set from controller", "from", act.peerID, "bytes", len(*req.Text))
+		act.wakeInput() // pasted text often triggers host UI changes
 		return
 	}
 	// Fetch: send the host text back.

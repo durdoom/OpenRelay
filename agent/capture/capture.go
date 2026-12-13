@@ -215,56 +215,111 @@ func pixHash(img image.Image) uint64 {
 // still open. Instead the loop keeps retrying — at capture rate for the
 // first few failures, then throttled to one try per second until the
 // source recovers (frames resume automatically).
-func Loop(ctx context.Context, src Source, fps int, enc *Encoder, onFrame func(jpeg []byte)) error {
+//
+// Pacing is reactive: the first frame goes out immediately, a send on
+// wake (input arrived on the host) triggers an immediate capture instead
+// of waiting up to a whole period, and after any visible change the loop
+// keeps polling at burst cadence (150 ms, but never slower than the
+// configured period) while the screen keeps changing — menus animate at
+// ~7 fps instead of one frame per idle period — then settles back to the
+// idle period on the first static frame.
+func Loop(ctx context.Context, src Source, fps int, enc *Encoder, wake <-chan struct{}, onFrame func(jpeg []byte)) error {
 	if fps < 1 {
 		fps = 1
 	}
+	period := time.Second / time.Duration(fps)
+	burst := period
+	if burst > burstDelay {
+		burst = burstDelay
+	}
 	consecutiveErr := 0
 	var lastWarn time.Time
-	tick := newTicker(fps)
-	defer tick.Stop()
+	delaying := false // failure backoff owns the next delay when true
+
+	// capture runs one source→encode→deliver cycle; it reports whether
+	// the screen visibly changed (a frame went out) so the caller can
+	// pick burst vs idle pacing.
+	capture := func() bool {
+		img, err := src.Frame()
+		if err != nil {
+			consecutiveErr++
+			// A locked workstation (secure desktop) fails BitBlt for
+			// as long as it lasts — silent retries there cost hours
+			// of "why is the stream empty" debugging, so surface the
+			// condition, throttled.
+			if consecutiveErr >= 3 && time.Since(lastWarn) >= 10*time.Second {
+				lastWarn = time.Now()
+				slog.Warn("screen capture failing; retrying",
+					"consecutive", consecutiveErr, "err", err)
+			}
+			// Back off to 1 Hz while the source is failing so a
+			// minutes-long lock screen costs almost no CPU.
+			if consecutiveErr > 3 {
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Second):
+				}
+				delaying = true
+			}
+			return false
+		}
+		consecutiveErr = 0
+		j, err := enc.Encode(img)
+		if err != nil {
+			return false
+		}
+		if j == nil {
+			// Static screen: no frame to ship, but the callback still
+			// runs so cursor/control updates keep flowing.
+			onFrame(nil)
+			return false
+		}
+		out := make([]byte, len(j))
+		copy(out, j)
+		onFrame(out)
+		return true
+	}
+
+	capture() // primer: a fresh controller wants the first frame now
+	delay := period
+	timer := time.NewTimer(period)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-tick.C():
-			img, err := src.Frame()
-			if err != nil {
-				consecutiveErr++
-				// A locked workstation (secure desktop) fails BitBlt for
-				// as long as it lasts — silent retries there cost hours
-				// of "why is the stream empty" debugging, so surface the
-				// condition, throttled.
-				if consecutiveErr >= 3 && time.Since(lastWarn) >= 10*time.Second {
-					lastWarn = time.Now()
-					slog.Warn("screen capture failing; retrying",
-						"consecutive", consecutiveErr, "err", err)
-				}
-				// Back off to 1 Hz while the source is failing so a
-				// minutes-long lock screen costs almost no CPU.
-				if consecutiveErr > 3 {
-					select {
-					case <-ctx.Done():
-						return ctx.Err()
-					case <-time.After(time.Second):
-					}
-				}
-				continue
+		case <-wake:
+			// Input arrived on the host: show it now, not on the next
+			// idle tick. Coalesced (capacity-1 channel), so a burst of
+			// events costs one capture.
+			if capture() {
+				delay = burst
+			} else {
+				delay = period
 			}
-			consecutiveErr = 0
-			j, err := enc.Encode(img)
-			if err != nil {
-				continue
+		case <-timer.C:
+			changed := capture()
+			switch {
+			case delaying:
+				delay = time.Second // failure backoff already slept
+				delaying = false
+			case changed:
+				delay = burst // animation frame: keep following
+			default:
+				delay = period
 			}
-			if j == nil {
-				// Static screen: no frame to ship, but the callback still
-				// runs so cursor/control updates keep flowing.
-				onFrame(nil)
-				continue
-			}
-			out := make([]byte, len(j))
-			copy(out, j)
-			onFrame(out)
 		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(delay)
 	}
 }
+
+// burstDelay is the reactive pacing cadence after a visible change:
+// fast enough to follow menu animations on a slow-capture host, slow
+// enough not to turn one keystroke into a capture storm.
+const burstDelay = 150 * time.Millisecond
