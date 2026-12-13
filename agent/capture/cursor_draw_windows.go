@@ -70,20 +70,21 @@ type bitmapObj struct {
 }
 
 // drawCursor composites the current cursor onto rgba (screen-sized,
-// top-down BGRA as produced by the GDI capture). Best-effort: any
-// failure leaves the frame untouched.
-func drawCursor(rgba *image.RGBA) {
+// top-down BGRA as produced by the GDI capture) and returns the drawn
+// rectangle (clipped to the frame) so callers can undo it later.
+// Best-effort: any failure leaves the frame untouched.
+func drawCursor(rgba *image.RGBA) image.Rectangle {
 	var ci cursorInfo
 	ci.cbSize = uint32(unsafe.Sizeof(ci))
 	if r, _, _ := syscall.SyscallN(procGetCursorInfo.Addr(), uintptr(unsafe.Pointer(&ci))); r == 0 {
-		return
+		return image.Rectangle{}
 	}
 	if ci.flags&cursorShowing == 0 || ci.hCursor == 0 {
-		return
+		return image.Rectangle{}
 	}
 	var ii iconInfo
 	if r, _, _ := syscall.SyscallN(procGetIconInfo.Addr(), ci.hCursor, uintptr(unsafe.Pointer(&ii))); r == 0 {
-		return
+		return image.Rectangle{}
 	}
 	defer func() {
 		if ii.hbmMask != 0 {
@@ -96,16 +97,15 @@ func drawCursor(rgba *image.RGBA) {
 
 	dc, _, _ := procGetDC.Call(0)
 	if dc == 0 {
-		return
+		return image.Rectangle{}
 	}
 	defer func() { _, _, _ = procReleaseDC.Call(0, dc) }()
 
 	pt := scaleCursorPoint(ci.ptScreen, rgba.Rect.Dx(), rgba.Rect.Dy())
 	if ii.hbmColor != 0 {
-		drawColorCursor(rgba, dc, &ii, pt)
-		return
+		return drawColorCursor(rgba, dc, &ii, pt)
 	}
-	drawMonoCursor(rgba, dc, &ii, pt)
+	return drawMonoCursor(rgba, dc, &ii, pt)
 }
 
 // scaleCursorPoint maps the pointer position from the coordinate space
@@ -133,37 +133,34 @@ func mapPoint(pt cursorPoint, frameW, frameH, screenW, screenH int) cursorPoint 
 }
 
 // drawAt clips the cursor rectangle against the frame and reports the
-// top-left origin; ok=false when the cursor is entirely outside.
-func drawAt(rgba *image.RGBA, ii *iconInfo, w, h int, pt cursorPoint) (x0, y0 int, ok bool) {
-	x0 = int(pt.X) - int(ii.xHotspot)
-	y0 = int(pt.Y) - int(ii.yHotspot)
-	if x0 >= rgba.Rect.Dx() || y0 >= rgba.Rect.Dy() || x0+w <= 0 || y0+h <= 0 {
-		return 0, 0, false
-	}
-	return x0, y0, true
+// clipped rectangle (empty when the cursor is entirely outside).
+func drawAt(rgba *image.RGBA, ii *iconInfo, w, h int, pt cursorPoint) image.Rectangle {
+	r := image.Rect(int(pt.X)-int(ii.xHotspot), int(pt.Y)-int(ii.yHotspot),
+		int(pt.X)-int(ii.xHotspot)+w, int(pt.Y)-int(ii.yHotspot)+h)
+	return r.Intersect(rgba.Rect)
 }
 
-func drawColorCursor(rgba *image.RGBA, dc uintptr, ii *iconInfo, pt cursorPoint) {
+func drawColorCursor(rgba *image.RGBA, dc uintptr, ii *iconInfo, pt cursorPoint) image.Rectangle {
 	w, h, ok := bitmapSize(ii.hbmColor)
 	if !ok {
-		return
+		return image.Rectangle{}
 	}
 	pix, ok := dibBits(dc, ii.hbmColor, w, h, 32)
 	if !ok {
-		return
+		return image.Rectangle{}
 	}
-	x0, y0, ok := drawAt(rgba, ii, w, h, pt)
-	if !ok {
-		return
+	clip := drawAt(rgba, ii, w, h, pt)
+	if clip.Empty() {
+		return image.Rectangle{}
 	}
 	for y := 0; y < h; y++ {
-		dy := y0 + y
-		if dy < 0 || dy >= rgba.Rect.Dy() {
+		dy := int(pt.Y) - int(ii.yHotspot) + y
+		if dy < clip.Min.Y || dy >= clip.Max.Y {
 			continue
 		}
 		for x := 0; x < w; x++ {
-			dx := x0 + x
-			if dx < 0 || dx >= rgba.Rect.Dx() {
+			dx := int(pt.X) - int(ii.xHotspot) + x
+			if dx < clip.Min.X || dx >= clip.Max.X {
 				continue
 			}
 			si := (y*w + x) * 4
@@ -185,31 +182,32 @@ func drawColorCursor(rgba *image.RGBA, dc uintptr, ii *iconInfo, pt cursorPoint)
 			rgba.Pix[di+3] = uint8(a + int(rgba.Pix[di+3])*inv/255)
 		}
 	}
+	return clip
 }
 
-func drawMonoCursor(rgba *image.RGBA, dc uintptr, ii *iconInfo, pt cursorPoint) {
+func drawMonoCursor(rgba *image.RGBA, dc uintptr, ii *iconInfo, pt cursorPoint) image.Rectangle {
 	w, h, ok := bitmapSize(ii.hbmMask)
 	if !ok { // mono masks stack the XOR half over the AND half
-		return
+		return image.Rectangle{}
 	}
 	h /= 2
 	pix, ok := dibBits(dc, ii.hbmMask, w, 2*h, 1)
 	if !ok {
-		return
+		return image.Rectangle{}
 	}
-	x0, y0, ok := drawAt(rgba, ii, w, h, pt)
-	if !ok {
-		return
+	clip := drawAt(rgba, ii, w, h, pt)
+	if clip.Empty() {
+		return image.Rectangle{}
 	}
 	rowBytes := (w + 31) / 32 * 4
 	for y := 0; y < h; y++ {
-		dy := y0 + y
-		if dy < 0 || dy >= rgba.Rect.Dy() {
+		dy := int(pt.Y) - int(ii.yHotspot) + y
+		if dy < clip.Min.Y || dy >= clip.Max.Y {
 			continue
 		}
 		for x := 0; x < w; x++ {
-			dx := x0 + x
-			if dx < 0 || dx >= rgba.Rect.Dx() {
+			dx := int(pt.X) - int(ii.xHotspot) + x
+			if dx < clip.Min.X || dx >= clip.Max.X {
 				continue
 			}
 			// Doubled-height mono mask: upper half = AND, lower = XOR.
@@ -228,6 +226,7 @@ func drawMonoCursor(rgba *image.RGBA, dc uintptr, ii *iconInfo, pt cursorPoint) 
 			} // and==1 && xor==0: transparent
 		}
 	}
+	return clip
 }
 
 // bit reads bit x of the 1bpp row starting at pix[base].

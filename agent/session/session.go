@@ -179,7 +179,7 @@ func NewManager(cfg Config) *Manager {
 		cfg.BufferedAmountLimit = 2 * 1024 * 1024
 	}
 	if cfg.Source == nil {
-		cfg.Source = capture.ScreenSource{}
+		cfg.Source = capture.NewSource()
 	}
 	if cfg.Peer == nil {
 		cfg.Peer = newPeer
