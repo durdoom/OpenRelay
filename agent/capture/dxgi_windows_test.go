@@ -73,6 +73,12 @@ func TestCopyRect(t *testing.T) {
 // back a working DXGI source; Frame must return a screen-sized frame.
 // In session 0 / RDP this skips (GDI fallback is the answer there).
 func TestNewSourceSmoke(t *testing.T) {
+	if raceEnabled {
+		// checkptr rejects kbinani/screenshot's monitor callback (used
+		// by the GDI rebase path) — a third-party checkptr limitation,
+		// not a race in this code.
+		t.Skip("screenshot library trips checkptr under -race")
+	}
 	src := NewSource()
 	dx, ok := src.(*dxgiSource)
 	if !ok {
@@ -89,7 +95,11 @@ func TestNewSourceSmoke(t *testing.T) {
 	if _, err := src.Frame(); err != nil {
 		t.Fatalf("second frame: %v", err)
 	}
-	if dx.out == nil || dx.clean == nil {
-		t.Fatal("buffers not populated")
+	if dx.clean == nil {
+		t.Fatal("buffer not populated")
+	}
+	// Cursor-free frames: the desktop must be fully opaque for JPEG.
+	if !dx.clean.Opaque() {
+		t.Fatal("frame alpha not opaque")
 	}
 }

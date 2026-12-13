@@ -195,9 +195,10 @@ type d3d11Mapped struct {
 // full-texture copy: the base image comes from one GDI capture and the
 // desktop is maintained by applying AcquireNextFrame's dirty rects on
 // top. Persistent DXGI failure falls back to the GDI source for a
-// cooldown, then retries.
+// cooldown, then retries. Frames are cursor-free: the pointer position
+// rides along as session cursor messages.
 type dxgiSource struct {
-	ScreenSource // CursorPos / CursorEmbedded inherited; rawFrame = GDI
+	ScreenSource // CursorPos inherited; rawFrame = GDI base capture
 
 	device  unsafe.Pointer // ID3D11Device
 	context unsafe.Pointer // ID3D11DeviceContext
@@ -205,9 +206,7 @@ type dxgiSource struct {
 	dupl    unsafe.Pointer // IDXGIOutputDuplication
 	staging unsafe.Pointer // ID3D11Texture2D (CPU-readable)
 
-	clean      *image.RGBA // desktop (base + deltas), no pointer
-	out        *image.RGBA // clean + pointer, what Frame returns
-	prevCursor image.Rectangle
+	clean      *image.RGBA // desktop (base + deltas), what Frame returns
 	firstFrame bool
 	needBase   bool
 	failures   int
@@ -301,11 +300,11 @@ func (s *dxgiSource) dropDupl() {
 	s.needBase = true
 }
 
-// Frame returns the current desktop with the pointer composited. When
-// the desktop is static (acquire timeout) the cached image is reused;
-// the pointer is redrawn at its current spot so cursor movement stays
-// smooth between desktop updates. After 5 consecutive DXGI errors the
-// source serves plain GDI frames for a minute before retrying DXGI.
+// Frame returns the current desktop. When the desktop is static
+// (acquire timeout) the cached image is reused — pointer movement needs
+// no new frame anyway, it travels as cursor messages. After 5
+// consecutive DXGI errors the source serves plain GDI frames for a
+// minute before retrying DXGI.
 func (s *dxgiSource) Frame() (image.Image, error) {
 	if time.Now().Before(s.gdiUntil) {
 		return s.ScreenSource.Frame()
@@ -325,7 +324,7 @@ func (s *dxgiSource) Frame() (image.Image, error) {
 		return nil, err
 	}
 	s.failures = 0
-	return s.out, nil
+	return s.clean, nil
 }
 
 func (s *dxgiSource) failAfterError() {
@@ -340,21 +339,18 @@ func (s *dxgiSource) failAfterError() {
 // DXGI errors (secure desktop stuck, HDR switch, driver reset).
 const gdiFailoverCooldown = time.Minute
 
-// rebase reseeds clean/out from a GDI capture (full correct desktop;
-// the pointer is not in raw frames, so the result stays pointer-free).
+// rebase reseeds clean from a GDI capture (a full correct desktop).
 func (s *dxgiSource) rebase() {
 	img, err := s.rawFrame()
 	if err != nil || img.Rect.Dx() != s.clean.Rect.Dx() || img.Rect.Dy() != s.clean.Rect.Dy() {
 		return // keep previous content; sizes reconciled on next makeStaging
 	}
 	copy(s.clean.Pix, img.Pix)
-	copy(s.out.Pix, img.Pix)
-	s.prevCursor = image.Rectangle{}
 	s.needBase = false
 }
 
 // acquire pulls one desktop frame's dirty rects into the maintained
-// image and composites the pointer into s.out.
+// image.
 func (s *dxgiSource) acquire() error {
 	timeout := uint32(dxgiAcquireTimeoutMS)
 	if s.firstFrame {
@@ -367,10 +363,10 @@ func (s *dxgiSource) acquire() error {
 	hr := comCall(s.dupl, duplAcquireNextFrame,
 		uintptr(timeout), uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&res)))
 	if hr == dxgiErrorWaitTimeout {
-		if s.out == nil {
+		if s.clean == nil {
 			return fmt.Errorf("desktop duplication: no frame yet")
 		}
-		return s.redrawPointer()
+		return nil // static desktop: keep serving the cached image
 	}
 	if hr != 0 {
 		return fmt.Errorf("AcquireNextFrame: 0x%08x", hr)
@@ -407,11 +403,9 @@ func (s *dxgiSource) acquire() error {
 	if fullRefresh {
 		s.rebase()
 		s.firstFrame = false
-		return s.redrawPointer()
+		return nil
 	}
 
-	// The staging map is needed to read the rect contents even for a
-	// pointer-only frame; skip the copy work when there is nothing new.
 	if len(rects) > 0 {
 		comCall(s.context, d3d11CtxCopyResource, uintptr(unsafe.Pointer(s.staging)), uintptr(unsafe.Pointer(tex)))
 		var mapped d3d11Mapped
@@ -420,13 +414,12 @@ func (s *dxgiSource) acquire() error {
 		}
 		for _, r := range rects {
 			copyRect(mapped, r, s.clean)
-			copyRectRGBA(s.clean, s.out, r)
 		}
 		comCall(s.context, d3d11CtxUnmap, uintptr(unsafe.Pointer(s.staging)), 0)
 	}
 
 	s.firstFrame = false
-	return s.redrawPointer()
+	return nil
 }
 
 // dirtyRects fetches the frame's dirty rectangles (into a fixed-size
@@ -475,18 +468,6 @@ func (s *dxgiSource) makeStaging(w, h uint32) error {
 	}
 	s.staging = staging
 	s.clean = image.NewRGBA(image.Rect(0, 0, int(w), int(h)))
-	s.out = image.NewRGBA(image.Rect(0, 0, int(w), int(h)))
-	s.prevCursor = image.Rectangle{}
-	return nil
-}
-
-// redrawPointer restores the previously drawn pointer area from the
-// clean frame and composites the pointer at its current position.
-func (s *dxgiSource) redrawPointer() error {
-	if !s.prevCursor.Empty() && s.clean != nil {
-		restoreRect(s.out, s.clean, s.prevCursor)
-	}
-	s.prevCursor = drawCursor(s.out)
 	return nil
 }
 
@@ -518,33 +499,5 @@ func copyRect(m d3d11Mapped, r dxgiRect, dst *image.RGBA) {
 			dstRow[i], dstRow[i+1], dstRow[i+2] = srcRow[i+2], srcRow[i+1], srcRow[i]
 			dstRow[i+3] = 0xFF
 		}
-	}
-}
-
-// copyRectRGBA copies a rect region between same-size RGBA images.
-func copyRectRGBA(src, dst *image.RGBA, r dxgiRect) {
-	w, h := src.Rect.Dx(), src.Rect.Dy()
-	x0, y0 := max(int(r.left), 0), max(int(r.top), 0)
-	x1, y1 := min(int(r.right), w), min(int(r.bottom), h)
-	if x0 >= x1 || y0 >= y1 {
-		return
-	}
-	for y := y0; y < y1; y++ {
-		so := src.Stride*y + x0*4
-		do := dst.Stride*y + x0*4
-		copy(dst.Pix[do:do+(x1-x0)*4], src.Pix[so:so+(x1-x0)*4])
-	}
-}
-
-// restoreRect copies r from src into dst.
-func restoreRect(dst, src *image.RGBA, r image.Rectangle) {
-	r = r.Intersect(src.Rect).Intersect(dst.Rect)
-	if r.Empty() {
-		return
-	}
-	for y := r.Min.Y; y < r.Max.Y; y++ {
-		so := src.Stride*y + r.Min.X*4
-		do := dst.Stride*y + r.Min.X*4
-		copy(dst.Pix[do:do+r.Dx()*4], src.Pix[so:so+r.Dx()*4])
 	}
 }

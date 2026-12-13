@@ -509,17 +509,13 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 	var ticks int
 	// The overlay cursor: its normalized position rides along as a text
 	// message whenever it moves (best-effort; browsers without support
-	// ignore text frames). When the source already embeds the pointer
-	// into the frames, the envelope is tagged so the browser skips the
-	// duplicate overlay (it still echoes the HUD timestamp).
+	// ignore text frames). Frames are cursor-free, so the browser draws
+	// the pointer from these messages — and echoes it locally while
+	// controlling.
 	type cursorSource interface {
 		CursorPos() (float64, float64, bool)
 	}
 	cs, hasCursor := m.src.(cursorSource)
-	emb := ""
-	if ce, ok := m.src.(capture.CursorEmbedder); ok && ce.CursorEmbedded() {
-		emb = `,"emb":1`
-	}
 	var lastCX, lastCY float64 = -1, -1
 
 	go func() {
@@ -556,7 +552,7 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 					if ts := act.lastTS.Load(); ts > 0 {
 						cursor += `,"ts":` + strconv.FormatInt(ts, 10)
 					}
-					_ = defaultSink.SendText(cursor + emb + `}`)
+					_ = defaultSink.SendText(cursor + `}`)
 				}
 			}
 			if jpeg == nil {

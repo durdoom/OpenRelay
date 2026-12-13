@@ -49,6 +49,10 @@ export function App() {
   const [clipText, setClipText] = useState<string | null>(null);
   const [clipErr, setClipErr] = useState<string | null>(null);
   const [cursor, setCursor] = useState<{ x: number; y: number; emb: boolean } | null>(null);
+  /** Local-echo cursor while controlling: positioned imperatively (no
+   * re-render) at the local pointer, so the pointer feels instant even
+   * though host frames arrive one network round trip later. */
+  const echoRef = useRef<SVGSVGElement | null>(null);
   const [files, setFiles] = useState<FilesState>(initialFilesState());
   const [term, setTerm] = useState<TermState>(initialTermState());
   const [audio, setAudio] = useState<AudioState>(initialAudioState());
@@ -283,7 +287,18 @@ export function App() {
       }
     }, 40);
     const onMove = (e: PointerEvent) => {
-      pending = norm(e);
+      const p = norm(e);
+      pending = p;
+      // Local echo: move the overlay cursor the moment the mouse moves.
+      const echo = echoRef.current;
+      if (echo) {
+        echo.style.left = `${p.x * 100}%`;
+        echo.style.top = `${p.y * 100}%`;
+        echo.style.visibility = "visible";
+      }
+    };
+    const onLeave = () => {
+      if (echoRef.current) echoRef.current.style.visibility = "hidden";
     };
     const onDown = (e: PointerEvent) => {
       if (e.button < 0 || e.button > 2) return;
@@ -309,6 +324,7 @@ export function App() {
     const noMenu = (e: Event) => e.preventDefault();
 
     cv.addEventListener("pointermove", onMove);
+    cv.addEventListener("pointerleave", onLeave);
     cv.addEventListener("pointerdown", onDown);
     cv.addEventListener("pointerup", onUp);
     cv.addEventListener("wheel", onWheel, { passive: false });
@@ -319,6 +335,7 @@ export function App() {
     return () => {
       window.clearInterval(timer);
       cv.removeEventListener("pointermove", onMove);
+      cv.removeEventListener("pointerleave", onLeave);
       cv.removeEventListener("pointerdown", onDown);
       cv.removeEventListener("pointerup", onUp);
       cv.removeEventListener("wheel", onWheel);
@@ -454,11 +471,34 @@ export function App() {
             </span>
           </div>
           <div class="canvasbox" ref={boxRef}>
-            <canvas ref={canvasRef} width="1280" height="720" tabIndex={0} />
-            {cursor && !cursor.emb && (
+            <canvas
+              ref={canvasRef}
+              width="1280"
+              height="720"
+              tabIndex={0}
+              style={{ cursor: controlOn ? "none" : "default" }}
+            />
+            {cursor && !cursor.emb && !controlOn && (
               <svg
                 class="cursorov"
                 style={{ left: `${cursor.x * 100}%`, top: `${cursor.y * 100}%` }}
+                width="22"
+                height="22"
+                viewBox="0 0 22 22"
+              >
+                <path
+                  d="M4 2 L4 17 L8.2 13.4 L10.8 19.6 L13.6 18.4 L11 12.4 L16.6 12.4 Z"
+                  fill="#fff"
+                  stroke="#111"
+                  stroke-width="1.2"
+                />
+              </svg>
+            )}
+            {controlOn && (
+              <svg
+                ref={echoRef}
+                class="cursorov"
+                style={{ visibility: "hidden" }}
                 width="22"
                 height="22"
                 viewBox="0 0 22 22"

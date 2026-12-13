@@ -25,30 +25,13 @@ type Source interface {
 	Frame() (image.Image, error)
 }
 
-// CursorEmbedder is implemented by sources whose frames already include
-// the pointer.
-type CursorEmbedder interface {
-	CursorEmbedded() bool
-}
-
-// ScreenSource captures the primary display via the OS.
+// ScreenSource captures the primary display via the OS. Frames do not
+// contain the pointer: its position rides along as cursor messages and
+// the browser renders (and locally echoes) the pointer itself.
 type ScreenSource struct{}
 
-// Frame implements Source. On Windows the cursor is composited into the
-// frame (best-effort), so controllers see the host pointer in the
-// picture itself.
+// Frame implements Source: one cursor-free capture of the display.
 func (ScreenSource) Frame() (image.Image, error) {
-	img, err := ScreenSource{}.rawFrame()
-	if err != nil {
-		return nil, err
-	}
-	drawCursor(img)
-	return img, nil
-}
-
-// rawFrame captures the display WITHOUT the pointer — the base image
-// the DXGI source composites its dirty-rect deltas onto.
-func (ScreenSource) rawFrame() (*image.RGBA, error) {
 	n := screenshot.NumActiveDisplays()
 	if n <= 0 {
 		return nil, fmt.Errorf("no active display")
@@ -61,11 +44,20 @@ func (ScreenSource) rawFrame() (*image.RGBA, error) {
 	return img, nil
 }
 
-// CursorEmbedded reports that Frame already includes the pointer, so
-// the session can tag its cursor envelopes (the browser then skips the
-// duplicate overlay; the envelopes still carry position and the HUD
-// round-trip echo).
-func (ScreenSource) CursorEmbedded() bool { return true }
+// rawFrame is Frame with the concrete type, for sources (DXGI) that
+// composite their own buffers from captures.
+func (ScreenSource) rawFrame() (*image.RGBA, error) {
+	n := screenshot.NumActiveDisplays()
+	if n <= 0 {
+		return nil, fmt.Errorf("no active display")
+	}
+	b := screenshot.GetDisplayBounds(0)
+	img, err := screenshot.CaptureRect(b)
+	if err != nil {
+		return nil, fmt.Errorf("capture: %w", err)
+	}
+	return img, nil
+}
 
 // Encoder turns frames into JPEG bytes.
 type Encoder struct {
