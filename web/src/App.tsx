@@ -270,6 +270,14 @@ export function App() {
     const cv = canvasRef.current;
     const sess = sessionRef.current;
     if (!cv || !sess) return;
+    // Show the echo cursor right away at the last known host position,
+    // so the pointer never disappears between enabling control and the
+    // first local mouse move over the canvas.
+    if (echoRef.current && cursor && !cursor.emb) {
+      echoRef.current.style.left = `${cursor.x * 100}%`;
+      echoRef.current.style.top = `${cursor.y * 100}%`;
+      echoRef.current.style.visibility = "visible";
+    }
 
     const norm = (e: PointerEvent) => {
       const r = cv.getBoundingClientRect();

@@ -210,6 +210,17 @@ button.ctl.on:hover {
   pointer-events: none;
 }
 
+/* Remote pointer overlay (envelope-driven or local echo). Anchored at
+   the cursor tip: the arrow path starts at (4, 2), so the svg is
+   shifted by that much. */
+.cursorov {
+  position: absolute;
+  margin: 0;
+  transform: translate(-4px, -2px);
+  pointer-events: none;
+  z-index: 5;
+}
+
 .hud {
   position: absolute;
   top: 8px;

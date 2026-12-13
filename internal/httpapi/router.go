@@ -207,7 +207,9 @@ func handleDistroFile(root fs.FS) http.HandlerFunc {
 }
 
 // handleWebUI serves the embedded client, falling back to index.html for
-// client-side routes.
+// client-side routes. index.html is no-cache (it references hashed
+// assets, so a reload always picks up a new build after a server
+// upgrade); the hashed assets themselves cache forever.
 func handleWebUI() http.HandlerFunc {
 	files := http.FileServerFS(webui.FS())
 	root := webui.FS()
@@ -222,6 +224,11 @@ func handleWebUI() http.HandlerFunc {
 		}
 		if _, err := fs.Stat(root, p); err != nil {
 			r.URL.Path = "/" // SPA fallback
+			w.Header().Set("Cache-Control", "no-cache")
+		} else if strings.HasPrefix(p, "assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
 		}
 		files.ServeHTTP(w, r)
 	}
