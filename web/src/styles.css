@@ -167,6 +167,14 @@ button.ctl.on:hover {
   position: relative;
 }
 
+/* The wrap hugs the canvas so cursor overlays anchored in canvas
+   percentages stay on the video area - in the window the canvas is
+   100% wide, in fullscreen it letterboxes inside the box. */
+.canvaswrap {
+  position: relative;
+  width: 100%;
+}
+
 .canvasbox canvas:focus {
   outline: 2px solid #2b6cb0;
 }
@@ -310,6 +318,11 @@ canvas:fullscreen {
   width: 100vw;
   height: 100vh;
   background: #000;
+}
+
+.canvasbox:fullscreen .canvaswrap {
+  width: fit-content;
+  height: fit-content;
 }
 
 .canvasbox:fullscreen canvas {

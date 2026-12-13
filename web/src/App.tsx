@@ -479,46 +479,48 @@ export function App() {
             </span>
           </div>
           <div class="canvasbox" ref={boxRef}>
-            <canvas
-              ref={canvasRef}
-              width="1280"
-              height="720"
-              tabIndex={0}
-              style={{ cursor: controlOn ? "none" : "default" }}
-            />
-            {cursor && !cursor.emb && !controlOn && (
-              <svg
-                class="cursorov"
-                style={{ left: `${cursor.x * 100}%`, top: `${cursor.y * 100}%` }}
-                width="22"
-                height="22"
-                viewBox="0 0 22 22"
-              >
-                <path
-                  d="M4 2 L4 17 L8.2 13.4 L10.8 19.6 L13.6 18.4 L11 12.4 L16.6 12.4 Z"
-                  fill="#fff"
-                  stroke="#111"
-                  stroke-width="1.2"
-                />
-              </svg>
-            )}
-            {controlOn && (
-              <svg
-                ref={echoRef}
-                class="cursorov"
-                style={{ visibility: "hidden" }}
-                width="22"
-                height="22"
-                viewBox="0 0 22 22"
-              >
-                <path
-                  d="M4 2 L4 17 L8.2 13.4 L10.8 19.6 L13.6 18.4 L11 12.4 L16.6 12.4 Z"
-                  fill="#fff"
-                  stroke="#111"
-                  stroke-width="1.2"
-                />
-              </svg>
-            )}
+            <div class="canvaswrap">
+              <canvas
+                ref={canvasRef}
+                width="1280"
+                height="720"
+                tabIndex={0}
+                style={{ cursor: controlOn ? "none" : "default" }}
+              />
+              {cursor && !cursor.emb && !controlOn && (
+                <svg
+                  class="cursorov"
+                  style={{ left: `${cursor.x * 100}%`, top: `${cursor.y * 100}%` }}
+                  width="22"
+                  height="22"
+                  viewBox="0 0 22 22"
+                >
+                  <path
+                    d="M4 2 L4 17 L8.2 13.4 L10.8 19.6 L13.6 18.4 L11 12.4 L16.6 12.4 Z"
+                    fill="#fff"
+                    stroke="#111"
+                    stroke-width="1.2"
+                  />
+                </svg>
+              )}
+              {controlOn && (
+                <svg
+                  ref={echoRef}
+                  class="cursorov"
+                  style={{ visibility: "hidden" }}
+                  width="22"
+                  height="22"
+                  viewBox="0 0 22 22"
+                >
+                  <path
+                    d="M4 2 L4 17 L8.2 13.4 L10.8 19.6 L13.6 18.4 L11 12.4 L16.6 12.4 Z"
+                    fill="#fff"
+                    stroke="#111"
+                    stroke-width="1.2"
+                  />
+                </svg>
+              )}
+            </div>
             {controlOn && (
               <div class="ctlbadge">CONTROL — clicks and keys go to the host</div>
             )}
