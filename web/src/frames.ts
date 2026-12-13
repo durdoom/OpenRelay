@@ -7,6 +7,12 @@ export const FLAG_FIRST = 1;
 export const FLAG_LAST = 2;
 export const MAX_FRAME = 8 * 1024 * 1024;
 
+// ORT1 tile-delta frames (agent/capture tiles.go): magic(4)+imgW(2)+
+// imgH(2)+tile(1)+count(2), then count entries of tx(2)+ty(2)+len(2)
+// and the concatenated per-tile JPEGs. A keyframe is a plain JPEG the
+// receiver sniffs by its FFD8 marker.
+export const ortHeaderLen = 11;
+
 export class FrameReassembler {
   private buf: Uint8Array[] = [];
   private bufLen = 0;

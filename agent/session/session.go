@@ -145,6 +145,11 @@ type activeSession struct {
 	audios    atomic.Int64 // audio capture sessions (ADR-009 M4c)
 	// lastTS is the newest echoed input timestamp (HUD round trip).
 	lastTS atomic.Int64
+	// tilesOK: the controller announced tile-delta support
+	// ({"kind":"proto","tiles":1}) — the stream encoder may ship ORT1
+	// tile frames. Session-scoped, so a stale client keeps getting
+	// full JPEGs even against this agent.
+	tilesOK atomic.Bool
 	// wake pokes the capture loop: input just landed on the host, so
 	// show the reaction immediately instead of waiting for the next
 	// idle tick (capacity 1, non-blocking send — coalesced).
@@ -521,6 +526,10 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 	go func() {
 		defer close(act.done)
 		_ = capture.Loop(ctx, m.src, m.cfg.FPS, enc, act.wake, func(jpeg []byte) {
+			// Tile deltas activate once the controller announces
+			// support (races are fine: the first Tiles encode without
+			// a baseline ships a full frame, so the stream stays valid).
+			enc.Tiles = act.tilesOK.Load()
 			out, limit := act.frameSink(defaultSink, m.cfg.BufferedAmountLimit)
 			if out.BufferedAmount() > limit {
 				dropped++
@@ -605,6 +614,18 @@ func (m *Manager) handleInput(act *activeSession, data []byte) {
 	if kind, ok := peekKind(data); ok && kind == "keyframe" {
 		if e := act.enc.Load(); e != nil {
 			e.RequestKeyframe()
+		}
+		return
+	}
+	// Capability announcement (tile deltas): like keyframe requests,
+	// this is stream metadata, not input — accepted without consent
+	// gating so a view-only controller can enable delta frames.
+	if kind, ok := peekKind(data); ok && kind == "proto" {
+		var req struct {
+			Tiles int `json:"tiles"`
+		}
+		if err := json.Unmarshal(data, &req); err == nil && req.Tiles >= 1 {
+			act.tilesOK.Store(true)
 		}
 		return
 	}

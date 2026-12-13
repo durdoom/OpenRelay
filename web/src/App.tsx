@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { listDevices, Signal, type Device, type Envelope } from "./signal";
-import { FrameReassembler } from "./frames";
+import { FrameReassembler, ortHeaderLen } from "./frames";
 import { FileTransfer, fmtBytes, initialFilesState, type FilesState } from "./files";
 import { TermSession, initialTermState, type TermState } from "./term";
 import { AudioSession, initialAudioState, type AudioState } from "./audio";
@@ -581,7 +581,11 @@ export function App() {
           <p class="note">
             {streamNote ?? ""}
             {streamStats.frames > 0 &&
-              ` · ${streamStats.frames} frames · ${(streamStats.bytes / 1048576).toFixed(1)} MB`}
+              ` · ${streamStats.frames} frames · ${
+                streamStats.bytes < 1048576
+                  ? `${(streamStats.bytes / 1024).toFixed(0)} KB`
+                  : `${(streamStats.bytes / 1048576).toFixed(1)} MB`
+              }`}
           </p>
           <div class="files">
             <div class="fhead">
@@ -711,6 +715,11 @@ class ActiveSession {
   private seenResyncs = 0;
   /** Throttle for keyframe-on-demand requests. */
   private lastKeyframeReq = 0;
+  /** Persistent tile baseline (ORT1 frames composite onto it). */
+  private baseCanvas = document.createElement("canvas");
+  private baseCtx: CanvasRenderingContext2D | null = this.baseCanvas.getContext("2d");
+  /** Monotonic frame counter; guards stale tile draws/blits. */
+  private frameNo = 0;
   /** Recent input round trips (ms) for the HUD, newest last. */
   private rttHist: number[] = [];
   /** Poll anchors for the HUD's rolling fps/bandwidth. */
@@ -771,6 +780,10 @@ class ActiveSession {
       this.opened = true;
       this.note("streaming…");
       this.onOpen?.();
+      // Announce tile-delta support: the agent may ship ORT1 tile
+      // frames (keyframes stay plain JPEGs). Best effort — an older
+      // agent drops the unknown kind and keeps sending full frames.
+      this.sendText(JSON.stringify({ kind: "proto", tiles: 1 }));
       // A fresh controller joins mid-stream: the next static-skip
       // keyframe is up to 2 s away — ask for one now.
       window.setTimeout(() => {
@@ -889,6 +902,8 @@ class ActiveSession {
           this.opened = true;
           this.note("streaming via hub relay…");
           this.onOpen?.();
+          // Announce tile-delta support (matches the p2p onopen path).
+          this.sendText(JSON.stringify({ kind: "proto", tiles: 1 }));
           // Same join-mid-stream nudge as the p2p open path.
           window.setTimeout(() => {
             if (!this.stopped && this.frames === 0) this.requestKeyframe();
@@ -1002,6 +1017,18 @@ class ActiveSession {
     this.frames++;
     this.bytes += frame.byteLength;
     this.onStat?.(this.frames, this.bytes);
+    if (frame.length > ortHeaderLen && frame[0] === 0x4f && frame[1] === 0x52) {
+      // ORT1: tile-delta frame — composite changed tiles onto the
+      // persistent baseline canvas, then blit it to the visible one.
+      this.applyTileFrame(frame);
+      return;
+    }
+    if (frame[0] !== 0xff || frame[1] !== 0xd8) {
+      // Neither JPEG nor ORT1: protocol desync — ask for a full frame.
+      this.requestKeyframe();
+      return;
+    }
+    this.frameNo++;
     const blob = new Blob([frame.slice().buffer as ArrayBuffer], { type: "image/jpeg" });
     createImageBitmap(blob)
       .then((bmp) => {
@@ -1014,9 +1041,73 @@ class ActiveSession {
         }
         const ctx = cv.getContext("2d");
         ctx?.drawImage(bmp, 0, 0);
+        // Stamp the tile baseline so later ORT1 frames composite from
+        // exactly this content.
+        const base = this.baseCanvas;
+        const bctx = this.baseCtx;
+        if (base.width !== bmp.width || base.height !== bmp.height) {
+          base.width = bmp.width;
+          base.height = bmp.height;
+        }
+        bctx?.drawImage(bmp, 0, 0);
         bmp.close();
       })
       .catch((err) => this.note(`frame decode failed: ${String(err)}`));
+  }
+
+  /** Apply one ORT1 tile-delta frame (agent/capture tiles.go): the
+   * header carries the frame dims and the changed 32px tile list, the
+   * rest is concatenated per-tile JPEGs. Tiles draw into the baseline
+   * canvas; when every tile of this frame landed, the baseline blits
+   * to the visible canvas. If no baseline exists yet (joined mid-delta
+   * stream), a keyframe request fixes the stream. */
+  private applyTileFrame(frame: Uint8Array) {
+    const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+    const w = view.getUint16(4, true);
+    const h = view.getUint16(6, true);
+    const n = view.getUint16(9, true);
+    const base = this.baseCanvas;
+    if (base.width !== w || base.height !== h || !this.baseCtx) {
+      this.requestKeyframe(); // no baseline to composite onto
+      return;
+    }
+    this.frameNo++;
+    const no = this.frameNo;
+    const ctx = this.baseCtx;
+    const start = ortHeaderLen + n * 6;
+    const jobs: Promise<void>[] = [];
+    let off = start;
+    for (let i = 0; i < n; i++) {
+      const ent = 11 + i * 6;
+      const tx = view.getUint16(ent, true);
+      const ty = view.getUint16(ent + 2, true);
+      const len = view.getUint16(ent + 4, true);
+      const tile = frame.subarray(off, off + len);
+      off += len;
+      // The Blob part needs a plain ArrayBuffer view (TS lib types).
+      const part = tile.slice().buffer as ArrayBuffer;
+      jobs.push(
+        createImageBitmap(new Blob([part], { type: "image/jpeg" }))
+          .then((bmp) => {
+            // A full frame that arrived meanwhile re-baselines the
+            // canvas: stale tile draws and blits must not pollute it.
+            if (no === this.frameNo) ctx.drawImage(bmp, tx * 32, ty * 32);
+            bmp.close();
+          }),
+      );
+    }
+    Promise.all(jobs)
+      .then(() => {
+        if (no !== this.frameNo || this.stopped) return;
+        const cv = this.getCanvas();
+        if (!cv) return;
+        if (cv.width !== w || cv.height !== h) {
+          cv.width = w;
+          cv.height = h;
+        }
+        cv.getContext("2d")?.drawImage(base, 0, 0);
+      })
+      .catch(() => this.requestKeyframe()); // a tile failed to decode
   }
 
   stop() {

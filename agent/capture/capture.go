@@ -79,12 +79,19 @@ type Encoder struct {
 	// have passed since the last sent frame, one ships regardless.
 	// <=0 disables the time floor (unit tests use tick semantics).
 	KeyframeIntervalTime time.Duration
+	// Tiles enables tile-delta encoding (tiles.go): only changed 32px
+	// tiles ship, keyframes stay plain JPEGs. Safe to flip anytime —
+	// the first Tiles encode without a baseline ships a full frame.
+	Tiles bool
 
-	buf       bytes.Buffer
-	lastHash  uint64
-	hasHash   bool
-	sinceSent int
-	lastSent  time.Time
+	buf          bytes.Buffer
+	lastHash     uint64
+	hasHash      bool
+	sinceSent    int
+	lastSent     time.Time
+	hasTiles     bool
+	tileW, tileH int
+	tileHashes   []uint64
 	// keyReq is the cross-goroutine keyframe-on-demand flag: a
 	// controller that lost sync asks for the next Encode to ship a full
 	// frame (ADR-010 loss recovery). Consumed at Encode entry — the
@@ -113,6 +120,7 @@ func NewEncoder(quality int) *Encoder {
 // form; cross-goroutine callers use RequestKeyframe.
 func (e *Encoder) Invalidate() {
 	e.hasHash = false
+	e.hasTiles = false
 }
 
 // RequestKeyframe flags the encoder from any goroutine: the next Encode
@@ -133,8 +141,17 @@ func (e *Encoder) RequestKeyframe() {
 func (e *Encoder) Encode(img image.Image) ([]byte, error) {
 	if e.keyReq.CompareAndSwap(true, false) {
 		e.hasHash = false
+		e.hasTiles = false // keyframe request: rebuild the tile baseline
 	}
 	src := decimated(img, e.MaxWidth)
+	if e.Tiles {
+		if rgba, ok := src.(*image.RGBA); ok {
+			return e.encodeTiles(rgba)
+		}
+		// Non-RGBA frames cannot take the tile path (pixHash and the
+		// tile reads need Pix); ship a full frame instead.
+		e.hasTiles = false
+	}
 	h := pixHash(src)
 	since := e.sinceSent
 	e.sinceSent++

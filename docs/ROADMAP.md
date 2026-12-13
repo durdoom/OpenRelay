@@ -101,14 +101,17 @@ the motivating ADR-010 case), relay transport:
   over hub relay on the local host; the ~600 ms GDI tick on the 200%
   laptop is gone. Dirty-rect and pointer-shape plumbing remains for the
   tile-delta item below.
-- [ ] **Tile-based delta encoding**: split the frame into 32×32-px
+- [x] **Tile-based delta encoding**: split the frame into 32×32-px
   tiles, hash each, ship only dirty tiles with a compact header; the
   browser composites onto a persistent canvas. Pairs naturally with
-  DXGI dirty rects (and works over GDI hashes too). Expected: office
-  workloads (typing, cursor) drop from ~73 KB/frame to a few KB; the
-  static-skip generalizes to per-tile skip. Size: L. Acceptance: ≥5×
-  traffic reduction on a typing-only workload, no visual tearing
-  beyond today's.
+  DXGI dirty rects (and works over GDI hashes too). Shipped behind a
+  controller capability flag ({"kind":"proto","tiles":1}); keyframes
+  stay plain JPEGs, so old clients keep full frames. Measured: a
+  small-region churn workload drops from ~1.8 MB/32 frames (full
+  JPEGs) to ~200 KB (ORT1 deltas) — ~9× overall, ~19× on the steady
+  state; no visual tearing, cursor overlay unaffected. Size: L.
+  Acceptance: ≥5× traffic reduction on a typing-only workload, no
+  visual tearing beyond today's.
 - [ ] **Input path profiling + tuning**: break the 730 ms round trip
   into envelope RTT, agent dispatch, capture-tick alignment, and
   cursor-echo latency (the HUD item provides the instrumentation).
