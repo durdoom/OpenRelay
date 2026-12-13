@@ -4,6 +4,7 @@ package capture
 
 import (
 	"image"
+	"image/color"
 	"testing"
 	"unsafe"
 )
@@ -30,13 +31,13 @@ func TestGuidFromString(t *testing.T) {
 	}
 }
 
-// TestReadIntoRGBA: desktop frames arrive BGRA with an undefined alpha
+// TestCopyRect: dirty-rect regions arrive BGRA with an undefined alpha
 // (AMD iGPU drivers leave 0), which would render black in the JPEG
-// encoder's premultiplied path. The copy must swap R/B and force the
-// alpha opaque, honoring the padded row pitch.
-func TestReadIntoRGBA(t *testing.T) {
-	w, h := 5, 2 // odd width -> rowBytes 20 -> 8-byte loop + scalar tail
-	pitch := 32  // padded
+// encoder's premultiplied path. The copy must swap R/B, force the
+// alpha opaque, honor the padded row pitch and clip to the frame.
+func TestCopyRect(t *testing.T) {
+	w, h := 10, 4 // even width -> rect fully covered by the 8-byte loop
+	pitch := 64   // padded
 	buf := make([]byte, pitch*h)
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
@@ -45,7 +46,9 @@ func TestReadIntoRGBA(t *testing.T) {
 		}
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	readIntoRGBA(d3d11Mapped{data: unsafe.Pointer(&buf[0]), rowPitch: uint32(pitch)}, dst)
+	// Rect partially out of bounds on every side except top-left.
+	copyRect(d3d11Mapped{data: unsafe.Pointer(&buf[0]), rowPitch: uint32(pitch)},
+		dxgiRect{left: -2, top: -1, right: int32(w + 3), bottom: int32(h + 2)}, dst)
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			c := dst.RGBAAt(x, y)
@@ -56,6 +59,13 @@ func TestReadIntoRGBA(t *testing.T) {
 				t.Fatalf("alpha not opaque at (%d,%d): %v", x, y, c)
 			}
 		}
+	}
+	// A fully outside rect must be a no-op.
+	dst2 := image.NewRGBA(image.Rect(0, 0, w, h))
+	copyRect(d3d11Mapped{data: unsafe.Pointer(&buf[0]), rowPitch: uint32(pitch)},
+		dxgiRect{left: 100, top: 100, right: 110, bottom: 110}, dst2)
+	if !dst2.Opaque() && dst2.At(0, 0).(color.RGBA).R != 0 {
+		t.Fatal("outside rect changed pixels")
 	}
 }
 

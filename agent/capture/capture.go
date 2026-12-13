@@ -38,6 +38,17 @@ type ScreenSource struct{}
 // frame (best-effort), so controllers see the host pointer in the
 // picture itself.
 func (ScreenSource) Frame() (image.Image, error) {
+	img, err := ScreenSource{}.rawFrame()
+	if err != nil {
+		return nil, err
+	}
+	drawCursor(img)
+	return img, nil
+}
+
+// rawFrame captures the display WITHOUT the pointer — the base image
+// the DXGI source composites its dirty-rect deltas onto.
+func (ScreenSource) rawFrame() (*image.RGBA, error) {
 	n := screenshot.NumActiveDisplays()
 	if n <= 0 {
 		return nil, fmt.Errorf("no active display")
@@ -47,7 +58,6 @@ func (ScreenSource) Frame() (image.Image, error) {
 	if err != nil {
 		return nil, fmt.Errorf("capture: %w", err)
 	}
-	drawCursor(img)
 	return img, nil
 }
 

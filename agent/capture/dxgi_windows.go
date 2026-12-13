@@ -6,7 +6,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
+	"log/slog"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -34,6 +36,7 @@ const (
 	iidID3D11Texture2 = "6f15aaf2-d208-4e89-9ab4-489535d34f9c"
 
 	dxgiErrorWaitTimeout    = 0x887A0027
+	dxgiErrorMoreData       = 0x887A0003
 	dxgiFormatB8G8R8A8      = 87
 	d3dDriverTypeHardware   = 1
 	d3d11SDKVersion         = 7
@@ -42,6 +45,7 @@ const (
 	d3d11MapRead            = 1
 	dxgiAcquireTimeoutMS    = 15
 	dxgiAcquireTimeoutMaxMS = 120
+	dxgiMaxDirtyRects       = 4096
 
 	// Vtable slots (see header comment).
 	slotQueryInterface   = 0
@@ -50,6 +54,7 @@ const (
 	dxgiAdapterEnumOut   = 7  // Object 3-6
 	dxgiOut1Duplicate    = 22 // Output 7-18, Output1: +3 (modes1, find1, surfdata1)
 	duplAcquireNextFrame = 8  // Object 3-6, GetDesc 7
+	duplGetDirtyRects    = 9
 	duplReleaseFrame     = 14
 	d3d11CreateTexture2D = 5
 	d3d11CtxCopyResource = 47
@@ -142,6 +147,11 @@ func guidFromString(s string) (guid, error) {
 	return g, nil
 }
 
+// dxgiRect mirrors DXGI_RECT.
+type dxgiRect struct {
+	left, top, right, bottom int32
+}
+
 // dxgiFrameInfo mirrors DXGI_OUTDUPL_FRAME_INFO (40 bytes on x64).
 type dxgiFrameInfo struct {
 	lastPresentTime     int64
@@ -179,11 +189,15 @@ type d3d11Mapped struct {
 }
 
 // dxgiSource captures the console desktop through Desktop Duplication.
-// Frame falls back to an error (and the session's existing backoff)
-// whenever duplication is unavailable; NewSource only picks this source
-// when it comes up cleanly.
+// Some drivers (MPO/panel-self-refresh on AMD iGPUs) do not keep the
+// full duplicated texture valid — only the dirty-rect regions carry
+// fresh content and the rest reads black. So the source never trusts a
+// full-texture copy: the base image comes from one GDI capture and the
+// desktop is maintained by applying AcquireNextFrame's dirty rects on
+// top. Persistent DXGI failure falls back to the GDI source for a
+// cooldown, then retries.
 type dxgiSource struct {
-	ScreenSource // CursorPos / CursorEmbedded inherited
+	ScreenSource // CursorPos / CursorEmbedded inherited; rawFrame = GDI
 
 	device  unsafe.Pointer // ID3D11Device
 	context unsafe.Pointer // ID3D11DeviceContext
@@ -191,17 +205,20 @@ type dxgiSource struct {
 	dupl    unsafe.Pointer // IDXGIOutputDuplication
 	staging unsafe.Pointer // ID3D11Texture2D (CPU-readable)
 
-	clean      *image.RGBA // last desktop frame, no pointer
+	clean      *image.RGBA // desktop (base + deltas), no pointer
 	out        *image.RGBA // clean + pointer, what Frame returns
 	prevCursor image.Rectangle
 	firstFrame bool
+	needBase   bool
+	failures   int
+	gdiUntil   time.Time // failover window after persistent DXGI errors
 }
 
 // newDXGISource builds a duplication capture for the primary output or
 // reports why it is unavailable (no console session, RDP, headless,
 // old Windows).
 func newDXGISource() (*dxgiSource, error) {
-	s := &dxgiSource{firstFrame: true}
+	s := &dxgiSource{firstFrame: true, needBase: true}
 	if err := s.ensureDupl(); err != nil {
 		s.destroy()
 		return nil, err
@@ -275,29 +292,69 @@ func (s *dxgiSource) destroy() {
 }
 
 // dropDupl releases just the duplication (access lost, mode change);
-// the next Frame recreates it.
+// the next Frame recreates it. The desktop must be reseeded from GDI:
+// a recreated duplication's first texture is not an accumulation of
+// everything missed.
 func (s *dxgiSource) dropDupl() {
 	comRelease(s.dupl)
 	s.dupl = nil
+	s.needBase = true
 }
 
 // Frame returns the current desktop with the pointer composited. When
 // the desktop is static (acquire timeout) the cached image is reused;
 // the pointer is redrawn at its current spot so cursor movement stays
-// smooth between desktop updates.
+// smooth between desktop updates. After 5 consecutive DXGI errors the
+// source serves plain GDI frames for a minute before retrying DXGI.
 func (s *dxgiSource) Frame() (image.Image, error) {
+	if time.Now().Before(s.gdiUntil) {
+		return s.ScreenSource.Frame()
+	}
 	if err := s.ensureDupl(); err != nil {
+		s.failAfterError()
 		return nil, err
 	}
 	if err := s.acquire(); err != nil {
 		s.dropDupl()
+		s.failures++
+		if s.failures >= 5 {
+			s.gdiUntil = time.Now().Add(gdiFailoverCooldown)
+			s.failures = 0
+			slog.Warn("desktop duplication keeps failing; GDI capture for a while", "err", err)
+		}
 		return nil, err
 	}
+	s.failures = 0
 	return s.out, nil
 }
 
-// acquire pulls one desktop frame into s.clean and composites the
-// pointer into s.out.
+func (s *dxgiSource) failAfterError() {
+	s.failures++
+	if s.failures >= 5 {
+		s.gdiUntil = time.Now().Add(gdiFailoverCooldown)
+		s.failures = 0
+	}
+}
+
+// gdiFailoverCooldown is how long Frame serves GDI after persistent
+// DXGI errors (secure desktop stuck, HDR switch, driver reset).
+const gdiFailoverCooldown = time.Minute
+
+// rebase reseeds clean/out from a GDI capture (full correct desktop;
+// the pointer is not in raw frames, so the result stays pointer-free).
+func (s *dxgiSource) rebase() {
+	img, err := s.rawFrame()
+	if err != nil || img.Rect.Dx() != s.clean.Rect.Dx() || img.Rect.Dy() != s.clean.Rect.Dy() {
+		return // keep previous content; sizes reconciled on next makeStaging
+	}
+	copy(s.clean.Pix, img.Pix)
+	copy(s.out.Pix, img.Pix)
+	s.prevCursor = image.Rectangle{}
+	s.needBase = false
+}
+
+// acquire pulls one desktop frame's dirty rects into the maintained
+// image and composites the pointer into s.out.
 func (s *dxgiSource) acquire() error {
 	timeout := uint32(dxgiAcquireTimeoutMS)
 	if s.firstFrame {
@@ -339,17 +396,61 @@ func (s *dxgiSource) acquire() error {
 			return err
 		}
 	}
-
-	comCall(s.context, d3d11CtxCopyResource, uintptr(unsafe.Pointer(s.staging)), uintptr(unsafe.Pointer(tex)))
-	var mapped d3d11Mapped
-	if hr := comCall(s.context, d3d11CtxMap, uintptr(unsafe.Pointer(s.staging)), 0, d3d11MapRead, 0, uintptr(unsafe.Pointer(&mapped))); hr != 0 {
-		return fmt.Errorf("map staging: 0x%08x", hr)
+	if s.needBase {
+		s.rebase() // fresh duplication or fresh size: full GDI base first
 	}
-	readIntoRGBA(mapped, s.clean)
-	comCall(s.context, d3d11CtxUnmap, uintptr(unsafe.Pointer(s.staging)), 0)
+
+	rects, fullRefresh, err := s.dirtyRects(info)
+	if err != nil {
+		return err
+	}
+	if fullRefresh {
+		s.rebase()
+		s.firstFrame = false
+		return s.redrawPointer()
+	}
+
+	// The staging map is needed to read the rect contents even for a
+	// pointer-only frame; skip the copy work when there is nothing new.
+	if len(rects) > 0 {
+		comCall(s.context, d3d11CtxCopyResource, uintptr(unsafe.Pointer(s.staging)), uintptr(unsafe.Pointer(tex)))
+		var mapped d3d11Mapped
+		if hr := comCall(s.context, d3d11CtxMap, uintptr(unsafe.Pointer(s.staging)), 0, d3d11MapRead, 0, uintptr(unsafe.Pointer(&mapped))); hr != 0 {
+			return fmt.Errorf("map staging: 0x%08x", hr)
+		}
+		for _, r := range rects {
+			copyRect(mapped, r, s.clean)
+			copyRectRGBA(s.clean, s.out, r)
+		}
+		comCall(s.context, d3d11CtxUnmap, uintptr(unsafe.Pointer(s.staging)), 0)
+	}
 
 	s.firstFrame = false
 	return s.redrawPointer()
+}
+
+// dirtyRects fetches the frame's dirty rectangles (into a fixed-size
+// buffer; more than that means a full-screen refresh — reseed instead).
+// A zero-rect frame with accumulated content (mode change) also reports
+// fullRefresh so the caller reseeds from GDI.
+func (s *dxgiSource) dirtyRects(info dxgiFrameInfo) ([]dxgiRect, bool, error) {
+	buf := make([]dxgiRect, 512)
+	var required uint32
+	hr := comCall(s.dupl, duplGetDirtyRects,
+		uintptr(len(buf)), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&required)))
+	if hr == dxgiErrorMoreData {
+		return nil, true, nil // more than 512 rects: reseed from GDI
+	}
+	if hr != 0 {
+		return nil, false, fmt.Errorf("dirty rects: 0x%08x", hr)
+	}
+	if required == 0 {
+		if info.accumulatedFrames > 0 && !s.firstFrame {
+			return nil, true, nil
+		}
+		return nil, false, nil // pointer-only or no desktop change
+	}
+	return buf[:required], false, nil
 }
 
 // makeStaging (re)creates the CPU-readable staging texture and the
@@ -389,33 +490,49 @@ func (s *dxgiSource) redrawPointer() error {
 	return nil
 }
 
-// readIntoRGBA copies the mapped staging rows (BGRA, padded row pitch)
-// into an RGBA image, swapping R and B. The desktop alpha is undefined
-// (some drivers — e.g. AMD iGPU — leave 0), and a non-opaque frame
-// turns black in the JPEG encoder's premultiplied path, so alpha is
-// forced opaque here.
-func readIntoRGBA(m d3d11Mapped, dst *image.RGBA) {
-	h := dst.Rect.Dy()
-	rowBytes := dst.Rect.Dx() * 4
+// copyRect converts one dirty rect from the mapped staging (BGRA,
+// padded row pitch, undefined alpha) into the RGBA image, pinning the
+// alpha opaque. Rect coordinates are clipped to the frame.
+func copyRect(m d3d11Mapped, r dxgiRect, dst *image.RGBA) {
+	w, h := dst.Rect.Dx(), dst.Rect.Dy()
+	x0, y0 := max(int(r.left), 0), max(int(r.top), 0)
+	x1, y1 := min(int(r.right), w), min(int(r.bottom), h)
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
 	src := unsafe.Slice((*byte)(m.data), int(m.rowPitch)*h)
-	for y := 0; y < h; y++ {
-		srcRow := src[int(m.rowPitch)*y : int(m.rowPitch)*y+rowBytes]
-		dstRow := dst.Pix[dst.Stride*y : dst.Stride*y+rowBytes]
-		i := 0
-		for ; i+8 <= rowBytes; i += 8 {
+	for y := y0; y < y1; y++ {
+		srcRow := src[int(m.rowPitch)*y : int(m.rowPitch)*y+x1*4]
+		dstRow := dst.Pix[dst.Stride*y : dst.Stride*y+x1*4]
+		i := x0 * 4
+		for ; i+8 <= x1*4; i += 8 {
 			ab := binary.LittleEndian.Uint64(srcRow[i:])
-			// BGRA -> RGBA: swap the R and B bytes of each pixel pair,
-			// then pin both alpha bytes (3 and 7) to 0xFF.
+			// BGRA -> RGBA: swap R and B, pin both alpha bytes to 0xFF.
 			b := (ab & 0x00FF000000FF0000) >> 16
-			r := (ab & 0x000000FF000000FF) << 16
-			sw := (ab &^ 0x000000FF000000FF &^ 0x00FF000000FF0000) | b | r |
+			rr := (ab & 0x000000FF000000FF) << 16
+			sw := (ab &^ 0x000000FF000000FF &^ 0x00FF000000FF0000) | b | rr |
 				0xFF000000FF000000
 			binary.LittleEndian.PutUint64(dstRow[i:], sw)
 		}
-		for ; i < rowBytes; i += 4 {
+		for ; i < x1*4; i += 4 {
 			dstRow[i], dstRow[i+1], dstRow[i+2] = srcRow[i+2], srcRow[i+1], srcRow[i]
 			dstRow[i+3] = 0xFF
 		}
+	}
+}
+
+// copyRectRGBA copies a rect region between same-size RGBA images.
+func copyRectRGBA(src, dst *image.RGBA, r dxgiRect) {
+	w, h := src.Rect.Dx(), src.Rect.Dy()
+	x0, y0 := max(int(r.left), 0), max(int(r.top), 0)
+	x1, y1 := min(int(r.right), w), min(int(r.bottom), h)
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	for y := y0; y < y1; y++ {
+		so := src.Stride*y + x0*4
+		do := dst.Stride*y + x0*4
+		copy(dst.Pix[do:do+(x1-x0)*4], src.Pix[so:so+(x1-x0)*4])
 	}
 }
 
