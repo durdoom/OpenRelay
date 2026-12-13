@@ -159,6 +159,7 @@ func run() error {
 		MaxWidth:     *maxWidth,
 		Log:          log,
 		Injector:     injector,
+		Integrity:    integrityLevel(),
 		Files:        filesStore,
 		TermShell:    *termShell,
 		Mode:         *mode,

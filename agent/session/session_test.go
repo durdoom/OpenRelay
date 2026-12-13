@@ -1004,6 +1004,7 @@ func TestRelayPerfEnvelope(t *testing.T) {
 		FPS:          30, // plenty of ticks inside the 2 s perf window
 		Mode:         signaling.ModeManaged,
 		Injector:     input.InjectorFunc(func(input.Event) error { return nil }),
+		Integrity:    12288, // high: the envelope must carry it for the HUD
 	})
 
 	go mgr.HandleOffer("ctrl-perf", signaling.OfferPayload{
@@ -1042,17 +1043,21 @@ func TestRelayPerfEnvelope(t *testing.T) {
 				continue
 			}
 			var perf struct {
-				Cap  int `json:"cap"`
-				Enc  int `json:"enc"`
-				I2F  int `json:"i2f"`
-				FPS  int `json:"fps"`
-				Drop int `json:"drop"`
+				Cap  int    `json:"cap"`
+				Enc  int    `json:"enc"`
+				I2F  int    `json:"i2f"`
+				FPS  int    `json:"fps"`
+				Drop int    `json:"drop"`
+				IL   string `json:"il"`
 			}
 			if err := json.Unmarshal([]byte(rp.Text), &perf); err != nil {
 				t.Fatalf("bad perf envelope %s: %v", rp.Text, err)
 			}
 			if perf.Cap < 0 || perf.Enc < 0 || perf.FPS <= 0 || perf.Drop < 0 {
 				t.Fatalf("nonsense perf numbers: %+v", perf)
+			}
+			if perf.IL != "high" {
+				t.Fatalf("integrity not reported: %+v", perf)
 			}
 			if perf.I2F <= 0 {
 				t.Fatalf("input was injected but i2f never reported: %+v", perf)

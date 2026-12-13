@@ -550,6 +550,12 @@ export function App() {
                     {hud.perf.drop > 0 ? ` · ${hud.perf.drop} dropped` : ""}
                   </div>
                 )}
+                {hud.perf?.il && hud.perf.il !== "high" && hud.perf.il !== "system" && (
+                  <div class="clipbad">
+                    integrity: {hud.perf.il} — elevated windows won't receive input
+                    (run the agent as a service to fix)
+                  </div>
+                )}
                 <div>
                   {hud.frames} frames · {(hud.bytes / 1048576).toFixed(1)} MB
                 </div>
@@ -749,8 +755,17 @@ class ActiveSession {
   /** Recent input round trips (ms) for the HUD, newest last. */
   private rttHist: number[] = [];
   /** Last agent perf envelope: per-leg pipeline latencies (ms) plus
-   * the agent-side window fps and dropped-frame count. */
-  perf: { cap: number; enc: number; i2f: number; fps: number; drop: number } | null = null;
+   * the agent-side window fps and dropped-frame count. il is the
+   * agent's integrity level — medium means UIPI blocks input into
+   * elevated windows (warn in the HUD). */
+  perf: {
+    cap: number;
+    enc: number;
+    i2f: number;
+    fps: number;
+    drop: number;
+    il?: string;
+  } | null = null;
   /** Poll anchors for the HUD's rolling fps/bandwidth. */
   private pollFrames = 0;
   private pollBytes = 0;
@@ -847,7 +862,14 @@ class ActiveSession {
     rtt: number | null;
     rttMed: number | null;
     transport: string;
-    perf: { cap: number; enc: number; i2f: number; fps: number; drop: number } | null;
+    perf: {
+      cap: number;
+      enc: number;
+      i2f: number;
+      fps: number;
+      drop: number;
+      il?: string;
+    } | null;
   } {
     const now = performance.now();
     if (this.pollAt > 0) {
@@ -1013,6 +1035,7 @@ class ActiveSession {
           i2f?: number;
           fps?: number;
           drop?: number;
+          il?: string;
         };
         if (m.type === "cursor" && typeof m.x === "number" && typeof m.y === "number") {
           this.onCursor?.(m.x, m.y, m.emb === 1);
@@ -1031,6 +1054,7 @@ class ActiveSession {
             i2f: m.i2f ?? 0,
             fps: m.fps ?? 0,
             drop: m.drop ?? 0,
+            il: m.il,
           };
         } else if (m.type === "clipboard" && typeof m.text === "string") {
           this.onClipboard?.(m.text);

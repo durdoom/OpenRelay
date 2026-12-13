@@ -57,6 +57,11 @@ type Config struct {
 	// Injector applies controller input events (M2, ADR-004). nil = no
 	// input control on this host.
 	Injector input.Injector
+	// Integrity is the process mandatory-label RID (8192 medium, 12288
+	// high, 16384 system; 0 unknown). UIPI silently drops SendInput into
+	// elevated targets from a medium-IL process, so the controller's
+	// HUD warns when input into elevated windows is unavailable.
+	Integrity uint32
 	// DeviceActions, when set, receives {"kind":"action"} DataChannel
 	// envelopes (ADR-006 §5) and returns the action-result JSON. Actions
 	// are gated by the session password; they do not require input
@@ -596,7 +601,8 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 					`,"enc":` + strconv.Itoa(enc.LastEncMs) +
 					`,"i2f":` + strconv.Itoa(i2f) +
 					`,"fps":` + strconv.Itoa(winFrames*1000/int(elapsed.Milliseconds()+1)) +
-					`,"drop":` + strconv.FormatUint(dropped-winDrop, 10) + `}`)
+					`,"drop":` + strconv.FormatUint(dropped-winDrop, 10) +
+					`,"il":"` + ilName(m.cfg.Integrity) + `"}`)
 				winStart, winFrames, winDrop = time.Now(), 0, dropped
 			}
 			if jpeg == nil {
@@ -616,6 +622,23 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 		})
 		m.log.Info("capture loop stopped", "from", act.peerID, "frames", seq, "dropped", dropped, "quality", q)
 	}()
+}
+
+// ilName renders a mandatory-label RID for the perf envelope: the
+// controller warns when UIPI blocks input into elevated windows.
+func ilName(rid uint32) string {
+	switch {
+	case rid >= 16384:
+		return "system"
+	case rid >= 12288:
+		return "high"
+	case rid >= 8192:
+		return "medium"
+	case rid > 0:
+		return "low"
+	default:
+		return "unknown"
+	}
 }
 
 // HandleRelay delivers one relay-transport envelope from the controller
