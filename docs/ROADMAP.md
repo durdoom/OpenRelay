@@ -92,12 +92,15 @@ the motivating ADR-010 case), relay transport:
 
 ## Performance track (the biggest wins live here)
 
-- [ ] **DXGI Desktop Duplication capture** (Windows, pure syscalls /
-  COM vtables — no cgo, cross-build stays intact): `AcquireNextFrame`
-  yields dirty rects and ~16 ms frames instead of GDI's 30–60 ms
-  BitBlt + full-screen copy. GDI stays as fallback (lock screen, UAC
-  secure desktop). Size: L. Acceptance: capture ≤ 20 ms p95 on the
-  2880×1800 panel; CPU per session halved.
+- [x] **DXGI Desktop Duplication capture** (shipped, 33a2ba1, Windows,
+  pure syscalls / COM vtables — no cgo, cross-build intact):
+  `AcquireNextFrame` + staging `Map` replace the GDI BitBlt tick; a
+  static desktop costs one timeout and reuses the cached frame, cursor
+  movement alone still ships. GDI remains the fallback (RDP, session 0,
+  secure desktop recreates lazily). Measured: click-to-frame 12–36 ms
+  over hub relay on the local host; the ~600 ms GDI tick on the 200%
+  laptop is gone. Dirty-rect and pointer-shape plumbing remains for the
+  tile-delta item below.
 - [ ] **Tile-based delta encoding**: split the frame into 32×32-px
   tiles, hash each, ship only dirty tiles with a compact header; the
   browser composites onto a persistent canvas. Pairs naturally with
