@@ -48,7 +48,7 @@ export function App() {
   /** Clipboard sync: banner text shown for host-side clipboard fetches. */
   const [clipText, setClipText] = useState<string | null>(null);
   const [clipErr, setClipErr] = useState<string | null>(null);
-  const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null);
+  const [cursor, setCursor] = useState<{ x: number; y: number; emb: boolean } | null>(null);
   const [files, setFiles] = useState<FilesState>(initialFilesState());
   const [term, setTerm] = useState<TermState>(initialTermState());
   const [audio, setAudio] = useState<AudioState>(initialAudioState());
@@ -129,7 +129,7 @@ export function App() {
       session.onIce = (c) => sig.ice(device.id, c);
       session.onOpen = () => setPhase({ kind: "streaming", device });
       session.onStat = (frames, bytes) => setStreamStats({ frames, bytes });
-      session.onCursor = (x, y) => setCursor({ x, y });
+      session.onCursor = (x, y, emb) => setCursor({ x, y, emb });
       session.onClipboard = async (text) => {
         setClipErr(null);
         try {
@@ -455,7 +455,7 @@ export function App() {
           </div>
           <div class="canvasbox" ref={boxRef}>
             <canvas ref={canvasRef} width="1280" height="720" tabIndex={0} />
-            {cursor && (
+            {cursor && !cursor.emb && (
               <svg
                 class="cursorov"
                 style={{ left: `${cursor.x * 100}%`, top: `${cursor.y * 100}%` }}
@@ -676,7 +676,7 @@ class ActiveSession {
   onIce: ((c: string) => void) | null = null;
   onOpen: (() => void) | null = null;
   onStat: ((frames: number, bytes: number) => void) | null = null;
-  onCursor: ((x: number, y: number) => void) | null = null;
+  onCursor: ((x: number, y: number, emb: boolean) => void) | null = null;
   onClipboard: ((text: string) => void) | null = null;
   onClipboardError: ((error: string) => void) | null = null;
 
@@ -909,11 +909,12 @@ class ActiveSession {
           x?: number;
           y?: number;
           ts?: number;
+          emb?: number;
           text?: string;
           error?: string;
         };
         if (m.type === "cursor" && typeof m.x === "number" && typeof m.y === "number") {
-          this.onCursor?.(m.x, m.y);
+          this.onCursor?.(m.x, m.y, m.emb === 1);
           // The host echoed our newest input timestamp: honest round trip.
           if (typeof m.ts === "number") {
             const rtt = performance.now() - m.ts;

@@ -507,13 +507,19 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 	q := m.cfg.Quality
 	var lastDropped uint64
 	var ticks int
-	// The overlay cursor: GDI capture never includes the pointer, so its
-	// normalized position rides along as a text message whenever it moves
-	// (best-effort; browsers without support ignore text frames).
+	// The overlay cursor: its normalized position rides along as a text
+	// message whenever it moves (best-effort; browsers without support
+	// ignore text frames). When the source already embeds the pointer
+	// into the frames, the envelope is tagged so the browser skips the
+	// duplicate overlay (it still echoes the HUD timestamp).
 	type cursorSource interface {
 		CursorPos() (float64, float64, bool)
 	}
 	cs, hasCursor := m.src.(cursorSource)
+	emb := ""
+	if ce, ok := m.src.(capture.CursorEmbedder); ok && ce.CursorEmbedded() {
+		emb = `,"emb":1`
+	}
 	var lastCX, lastCY float64 = -1, -1
 
 	go func() {
@@ -550,7 +556,7 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 					if ts := act.lastTS.Load(); ts > 0 {
 						cursor += `,"ts":` + strconv.FormatInt(ts, 10)
 					}
-					_ = defaultSink.SendText(cursor + `}`)
+					_ = defaultSink.SendText(cursor + emb + `}`)
 				}
 			}
 			if jpeg == nil {

@@ -25,10 +25,18 @@ type Source interface {
 	Frame() (image.Image, error)
 }
 
+// CursorEmbedder is implemented by sources whose frames already include
+// the pointer.
+type CursorEmbedder interface {
+	CursorEmbedded() bool
+}
+
 // ScreenSource captures the primary display via the OS.
 type ScreenSource struct{}
 
-// Frame implements Source.
+// Frame implements Source. On Windows the cursor is composited into the
+// frame (best-effort), so controllers see the host pointer in the
+// picture itself.
 func (ScreenSource) Frame() (image.Image, error) {
 	n := screenshot.NumActiveDisplays()
 	if n <= 0 {
@@ -39,8 +47,15 @@ func (ScreenSource) Frame() (image.Image, error) {
 	if err != nil {
 		return nil, fmt.Errorf("capture: %w", err)
 	}
+	drawCursor(img)
 	return img, nil
 }
+
+// CursorEmbedded reports that Frame already includes the pointer, so
+// the session can tag its cursor envelopes (the browser then skips the
+// duplicate overlay; the envelopes still carry position and the HUD
+// round-trip echo).
+func (ScreenSource) CursorEmbedded() bool { return true }
 
 // Encoder turns frames into JPEG bytes.
 type Encoder struct {
