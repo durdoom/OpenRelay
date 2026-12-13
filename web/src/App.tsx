@@ -309,6 +309,10 @@ export function App() {
       if (echoRef.current) echoRef.current.style.visibility = "hidden";
     };
     const onDown = (e: PointerEvent) => {
+      // preventDefault below suppresses focus-on-click, so focus the
+      // canvas explicitly - otherwise keys keep going to whatever had
+      // focus (the fullscreen button, say) and the keyboard seems dead.
+      cv.focus();
       if (e.button < 0 || e.button > 2) return;
       sess.sendInput({ kind: "mousemove", ...norm(e) });
       sess.sendInput({ kind: "mousedown", button: e.button });
@@ -570,8 +574,19 @@ export function App() {
               onClick={() => {
                 const box = boxRef.current;
                 if (!box) return;
-                if (document.fullscreenElement) void document.exitFullscreen();
-                else void box.requestFullscreen().catch(() => {});
+                if (document.fullscreenElement) {
+                  void document.exitFullscreen();
+                } else {
+                  // Clicking the button moved focus here; hand it back
+                  // to the canvas once fullscreen is live, or the
+                  // keyboard (whose listeners live on the canvas) dies.
+                  void box
+                    .requestFullscreen()
+                    .then(() => {
+                      if (controlOn) canvasRef.current?.focus();
+                    })
+                    .catch(() => {});
+                }
               }}
               title="Fullscreen view (Esc to exit)"
             >
