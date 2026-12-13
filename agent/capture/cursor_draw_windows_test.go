@@ -121,6 +121,26 @@ func TestScreenSourceEmbedsCursor(t *testing.T) {
 	}
 }
 
+// TestScaleCursorPoint: GetCursorInfo reports DPI-virtualized coords,
+// the captured frame is physical pixels. A 200% display (virtualized
+// 1440x900, frame 2880x1800) must map a cursor at the virtual center
+// to the physical center; matching spaces stay untouched; a metrics
+// failure (0) must not divide by zero.
+func TestScaleCursorPoint(t *testing.T) {
+	pt := mapPoint(cursorPoint{X: 720, Y: 450}, 2880, 1800, 1440, 900)
+	if pt.X != 1440 || pt.Y != 900 {
+		t.Fatalf("200%% scale: got %v, want {1440 900}", pt)
+	}
+	pt = mapPoint(cursorPoint{X: 720, Y: 450}, 1440, 900, 1440, 900)
+	if pt.X != 720 || pt.Y != 450 {
+		t.Fatalf("100%% scale: got %v, want unchanged", pt)
+	}
+	pt = mapPoint(cursorPoint{X: 500, Y: 300}, 2560, 1440, 0, 0)
+	if pt.X != 500 || pt.Y != 300 {
+		t.Fatalf("zero metrics: got %v, want unchanged", pt)
+	}
+}
+
 // captureSource narrows capture.Source for the capability assertion
 // (the test only needs the method set).
 type captureSource interface {

@@ -100,11 +100,36 @@ func drawCursor(rgba *image.RGBA) {
 	}
 	defer func() { _, _, _ = procReleaseDC.Call(0, dc) }()
 
+	pt := scaleCursorPoint(ci.ptScreen, rgba.Rect.Dx(), rgba.Rect.Dy())
 	if ii.hbmColor != 0 {
-		drawColorCursor(rgba, dc, &ii, ci.ptScreen)
+		drawColorCursor(rgba, dc, &ii, pt)
 		return
 	}
-	drawMonoCursor(rgba, dc, &ii, ci.ptScreen)
+	drawMonoCursor(rgba, dc, &ii, pt)
+}
+
+// scaleCursorPoint maps the pointer position from the coordinate space
+// GetCursorInfo reports (DPI-virtualized for a DPI-unaware process) into
+// the captured frame's pixel space (physical — the GDI BitBlt ignores
+// virtualization, so a 200% display arrives 2x the logical size).
+// Without this the drawn cursor lands at 1/scale of the real position
+// on any display scaling above 100%.
+func scaleCursorPoint(pt cursorPoint, frameW, frameH int) cursorPoint {
+	w, _, _ := procGetSysMetrix.Call(0) // SM_CXSCREEN
+	h, _, _ := procGetSysMetrix.Call(1) // SM_CYSCREEN
+	return mapPoint(pt, frameW, frameH, int(w), int(h))
+}
+
+// mapPoint rescales pt from the reported (virtualized) screen space to
+// the frame's pixel space; identity when they already agree.
+func mapPoint(pt cursorPoint, frameW, frameH, screenW, screenH int) cursorPoint {
+	if screenW <= 0 || screenH <= 0 || screenW == frameW {
+		return pt
+	}
+	return cursorPoint{
+		X: int32(float64(pt.X) * float64(frameW) / float64(screenW)),
+		Y: int32(float64(pt.Y) * float64(frameH) / float64(screenH)),
+	}
 }
 
 // drawAt clips the cursor rectangle against the frame and reports the
