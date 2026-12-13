@@ -223,6 +223,59 @@ button.ctl.on:hover {
   white-space: nowrap;
 }
 
+.clipbanner {
+  position: absolute;
+  top: 8px;
+  right: 44px;
+  width: min(480px, 60%);
+  background: rgba(12, 16, 22, 0.92);
+  border: 1px solid #3b485a;
+  border-radius: 8px;
+  padding: 0.5rem;
+  z-index: 5;
+}
+
+.cliphead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  color: #d7e3f4;
+  font-size: 0.75rem;
+  margin-bottom: 0.35rem;
+}
+
+.clipx {
+  background: none;
+  border: none;
+  color: #8fa3bd;
+  cursor: pointer;
+  font-size: 0.8rem;
+}
+
+.cliptext {
+  width: 100%;
+  height: 120px;
+  background: #10161e;
+  color: #e6eef7;
+  border: 1px solid #3b485a;
+  border-radius: 4px;
+  font: 0.75rem/1.4 ui-monospace, Consolas, monospace;
+  resize: vertical;
+}
+
+.clipbad {
+  position: absolute;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(197, 48, 48, 0.92);
+  color: #fff;
+  font-size: 0.75rem;
+  padding: 0.25rem 0.8rem;
+  border-radius: 999px;
+  pointer-events: none;
+}
+
 canvas {
   width: 100%;
   background: #000;

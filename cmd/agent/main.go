@@ -14,6 +14,7 @@ import (
 	"runtime"
 
 	"openrelay/agent/client"
+	"openrelay/agent/clipboard"
 	"openrelay/agent/files"
 	"openrelay/agent/identity"
 	"openrelay/agent/input"
@@ -163,6 +164,7 @@ func run() error {
 		Mode:         *mode,
 		AllowInput:   *allowInput,
 		Audio:        audioProvider(*audioOn),
+		Clipboard:    clipboard.New(),
 	})
 
 	log.Info("agent starting",

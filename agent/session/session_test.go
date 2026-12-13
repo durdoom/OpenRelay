@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -965,6 +968,108 @@ func TestRelayInputTimestampEcho(t *testing.T) {
 		case <-deadline:
 			t.Fatal("no cursor envelope echoed the input timestamp")
 		}
+	}
+}
+
+// fakeClipboard records WriteText and answers ReadText — no system state.
+type fakeClipboard struct {
+	mu   sync.Mutex
+	text string
+	read int
+}
+
+func (f *fakeClipboard) ReadText() (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.read++
+	if f.text == "" {
+		return "", errors.New("clipboard empty")
+	}
+	return f.text, nil
+}
+
+func (f *fakeClipboard) WriteText(text string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.text = text
+	return nil
+}
+
+// TestRelayClipboardSetAndFetch: a controller pastes text into the host
+// and fetches the host text back; replies ride the relay text path.
+func TestRelayClipboardSetAndFetch(t *testing.T) {
+	rec := newRecorder(t)
+	hash, err := passcred.Hash("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clip := &fakeClipboard{text: "host-side-text"}
+	mgr := session.NewManager(session.Config{
+		PasswordHash: hash,
+		Source:       staticSource{},
+		FPS:          4,
+		Mode:         signaling.ModeManaged,
+		Injector:     input.InjectorFunc(func(input.Event) error { return nil }),
+		Clipboard:    clip,
+	})
+
+	go mgr.HandleOffer("ctrl-cb", signaling.OfferPayload{
+		Password:  "pw",
+		Transport: signaling.TransportRelay,
+	}, rec.reply)
+	select {
+	case <-rec.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay answer")
+	}
+
+	waitReply := func(substr string) string {
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case rp := <-rec.relay:
+				if rp.Text != "" && strings.Contains(rp.Text, substr) {
+					return rp.Text
+				}
+			case <-deadline:
+				t.Fatalf("no clipboard reply containing %q", substr)
+			}
+		}
+	}
+
+	// Set: controller text lands on the host clipboard.
+	mgr.HandleRelay("ctrl-cb", signaling.RelayPayload{
+		Text: `{"kind":"clipboard","text":"controller-paste-42"}`,
+	})
+	clip.mu.Lock()
+	got := clip.text
+	clip.mu.Unlock()
+	if got != "controller-paste-42" {
+		t.Fatalf("host clipboard = %q, want controller-paste-42", got)
+	}
+
+	// Fetch: host text comes back as a clipboard reply (the fake holds
+	// one slot, so stage the expected host text first).
+	clip.mu.Lock()
+	clip.text = "host-side-text"
+	clip.mu.Unlock()
+	mgr.HandleRelay("ctrl-cb", signaling.RelayPayload{Text: `{"kind":"clipboard-fetch"}`})
+	reply := waitReply(`"type":"clipboard"`)
+	if !strings.Contains(reply, "host-side-text") {
+		t.Fatalf("fetch reply missing host text: %s", reply)
+	}
+
+	// Oversized paste is rejected without touching the clipboard
+	// (which now holds the staged "host-side-text").
+	big := strings.Repeat("x", 600*1024)
+	bigBytes, _ := json.Marshal(&map[string]string{"kind": "clipboard", "text": big})
+	mgr.HandleRelay("ctrl-cb", signaling.RelayPayload{Text: string(bigBytes)})
+	waitReply("text-too-large")
+	clip.mu.Lock()
+	got = clip.text
+	clip.mu.Unlock()
+	if got != "host-side-text" {
+		t.Fatalf("oversized paste must not touch the clipboard, got %.40q", got)
 	}
 }
 

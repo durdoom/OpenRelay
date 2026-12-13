@@ -45,6 +45,9 @@ export function App() {
   const [controlOn, setControlOn] = useState(false);
   const [hudOn, setHudOn] = useState(false);
   const [hud, setHud] = useState<ReturnType<ActiveSession["stats"]> | null>(null);
+  /** Clipboard sync: banner text shown for host-side clipboard fetches. */
+  const [clipText, setClipText] = useState<string | null>(null);
+  const [clipErr, setClipErr] = useState<string | null>(null);
   const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null);
   const [files, setFiles] = useState<FilesState>(initialFilesState());
   const [term, setTerm] = useState<TermState>(initialTermState());
@@ -127,6 +130,21 @@ export function App() {
       session.onOpen = () => setPhase({ kind: "streaming", device });
       session.onStat = (frames, bytes) => setStreamStats({ frames, bytes });
       session.onCursor = (x, y) => setCursor({ x, y });
+      session.onClipboard = async (text) => {
+        setClipErr(null);
+        try {
+          await navigator.clipboard.writeText(text);
+          setClipText(null);
+        } catch {
+          // Insecure context (plain http on a LAN IP) or denied
+          // permission: show the text so the user can copy manually.
+          setClipText(text);
+        }
+      };
+      session.onClipboardError = (error) => {
+        setClipErr(error);
+        setTimeout(() => setClipErr(null), 5000);
+      };
       const dc = pc.createDataChannel("or1", { ordered: true });
       session.attachDataChannel(dc);
 
@@ -403,6 +421,35 @@ export function App() {
               >
                 HUD
               </button>
+              <button
+                class="ctl"
+                onClick={async () => {
+                  const s = sessionRef.current;
+                  if (!s || !controlOn) return;
+                  try {
+                    const text = await navigator.clipboard.readText();
+                    s.sendClipboard(text);
+                  } catch {
+                    // Insecure context: ask for the text directly.
+                    const pasted = window.prompt("Text to place on the host clipboard:");
+                    if (pasted) s.sendClipboard(pasted);
+                  }
+                }}
+                title="Paste your clipboard text into the host (needs Control)"
+              >
+                ⇥ Paste
+              </button>
+              <button
+                class="ctl"
+                onClick={() => {
+                  const s = sessionRef.current;
+                  if (!s || !controlOn) return;
+                  s.fetchClipboard();
+                }}
+                title="Fetch the host clipboard text (needs Control)"
+              >
+                ⇤ Copy
+              </button>
               <button onClick={stopSession}>Disconnect</button>
             </span>
           </div>
@@ -447,6 +494,27 @@ export function App() {
               </div>
             )}
             {rec.rec && <div class="recbadge">● REC</div>}
+            {clipErr && <div class="clipbad">clipboard: {clipErr}</div>}
+            {clipText != null && (
+              <div class="clipbanner">
+                <div class="cliphead">
+                  host clipboard — press Ctrl+C / copy below
+                  <button
+                    class="clipx"
+                    onClick={() => setClipText(null)}
+                    title="Dismiss"
+                  >
+                    ✕
+                  </button>
+                </div>
+                <textarea
+                  class="cliptext"
+                  value={clipText}
+                  readOnly
+                  onFocus={(e) => e.currentTarget.select()}
+                />
+              </div>
+            )}
             <button
               class="fsbtn"
               onClick={() => {
@@ -609,6 +677,18 @@ class ActiveSession {
   onOpen: (() => void) | null = null;
   onStat: ((frames: number, bytes: number) => void) | null = null;
   onCursor: ((x: number, y: number) => void) | null = null;
+  onClipboard: ((text: string) => void) | null = null;
+  onClipboardError: ((error: string) => void) | null = null;
+
+  /** Paste controller text into the host clipboard (control-grade). */
+  sendClipboard(text: string): boolean {
+    return this.sendText(JSON.stringify({ kind: "clipboard", text }));
+  }
+
+  /** Fetch the host clipboard text (control-grade). */
+  fetchClipboard(): boolean {
+    return this.sendText(JSON.stringify({ kind: "clipboard-fetch" }));
+  }
 
   constructor(
     sig: Signal,
@@ -821,10 +901,17 @@ class ActiveSession {
   }
 
   private onMediaChunk(data: unknown) {
-    // Cursor overlay updates ride along as JSON text messages.
+    // Cursor overlay and clipboard replies ride along as JSON text messages.
     if (typeof data === "string") {
       try {
-        const m = JSON.parse(data) as { type?: string; x?: number; y?: number; ts?: number };
+        const m = JSON.parse(data) as {
+          type?: string;
+          x?: number;
+          y?: number;
+          ts?: number;
+          text?: string;
+          error?: string;
+        };
         if (m.type === "cursor" && typeof m.x === "number" && typeof m.y === "number") {
           this.onCursor?.(m.x, m.y);
           // The host echoed our newest input timestamp: honest round trip.
@@ -835,6 +922,10 @@ class ActiveSession {
               if (this.rttHist.length > 10) this.rttHist.shift();
             }
           }
+        } else if (m.type === "clipboard" && typeof m.text === "string") {
+          this.onClipboard?.(m.text);
+        } else if (m.type === "clipboard-error") {
+          this.onClipboardError?.(m.error ?? "unknown error");
         }
       } catch {
         // ignore malformed cursor messages

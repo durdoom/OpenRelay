@@ -63,6 +63,11 @@ type Config struct {
 	// dialogs). nil disables actions; attempts still get an explicit
 	// error envelope.
 	DeviceActions DeviceActions
+	// Clipboard, when set, serves {"kind":"clipboard"} envelopes: the
+	// controller pastes text into the host and fetches the host text
+	// back (text only, size-capped). Control-grade — requires the same
+	// consent as input injection. nil answers clipboard-unsupported.
+	Clipboard Clipboard
 	// Files, when set, serves the or-files transfer channel (ADR-009
 	// M4a): uploads land in the store's directory, downloads come from
 	// it. Control-grade — requires the same consent as input injection.
@@ -96,6 +101,15 @@ type DeviceActions interface {
 // (device-info, open-intent, show-notification, install manifests) are
 // far smaller; the cap only stops junk before parsing.
 const maxActionBytes = 64 * 1024
+
+// Clipboard is the host text clipboard for {"kind":"clipboard"}
+// envelopes: SetText pastes controller text into the host, ReadText
+// fetches the host text for the controller (stream clipboard sync).
+// Implemented by the platform package (agent/clipboard); fake in tests.
+type Clipboard interface {
+	ReadText() (string, error)
+	WriteText(text string) error
+}
 
 // Manager serializes session offers and owns the active media session.
 type Manager struct {
@@ -575,6 +589,12 @@ func (m *Manager) handleInput(act *activeSession, data []byte) {
 		}
 		return
 	}
+	// Clipboard sync (set/fetch): control-grade, like input injection —
+	// pasting into the host mutates it, reading it exfiltrates it.
+	if kind, ok := peekKind(data); ok && (kind == "clipboard" || kind == "clipboard-fetch") {
+		m.handleClipboard(act, data)
+		return
+	}
 	ev, err := input.ParseEvent(data)
 	if err != nil {
 		act.bad.Add(1)
@@ -615,6 +635,74 @@ func (m *Manager) handleAction(act *activeSession, data []byte) {
 	}
 	m.replyAction(act, m.cfg.DeviceActions.DispatchAction(data))
 }
+
+// handleClipboard serves one {"kind":"clipboard"} envelope: text set
+// (controller paste) and fetch (host text back). Both directions are
+// control-grade; replies ride the action-reply path (or1 text / relay
+// text envelope). Audit: counted in actions, denials in bad.
+func (m *Manager) handleClipboard(act *activeSession, data []byte) {
+	act.actions.Add(1)
+	if !act.inputOK {
+		act.bad.Add(1)
+		m.log.Warn("clipboard denied (input control disabled)", "from", act.peerID)
+		m.replyAction(act, []byte(`{"v":1,"type":"clipboard-error","error":"input-control-disabled"}`))
+		return
+	}
+	var req struct {
+		Text *string `json:"text"`
+	}
+	if err := json.Unmarshal(data, &req); err != nil {
+		act.bad.Add(1)
+		m.replyAction(act, []byte(`{"v":1,"type":"clipboard-error","error":"bad-envelope"}`))
+		return
+	}
+	// Set form carries a text field; the fetch form does not.
+	if req.Text != nil {
+		if len(*req.Text) > maxClipboardBytes {
+			act.bad.Add(1)
+			m.replyAction(act, []byte(`{"v":1,"type":"clipboard-error","error":"text-too-large"}`))
+			return
+		}
+		if m.cfg.Clipboard == nil {
+			m.replyAction(act, []byte(`{"v":1,"type":"clipboard-error","error":"clipboard-unsupported"}`))
+			return
+		}
+		if err := m.cfg.Clipboard.WriteText(*req.Text); err != nil {
+			m.log.Warn("clipboard write failed", "from", act.peerID, "err", err)
+			m.replyAction(act, []byte(`{"v":1,"type":"clipboard-error","error":"`+err.Error()+`"}`))
+			return
+		}
+		m.log.Info("clipboard set from controller", "from", act.peerID, "bytes", len(*req.Text))
+		return
+	}
+	// Fetch: send the host text back.
+	if m.cfg.Clipboard == nil {
+		m.replyAction(act, []byte(`{"v":1,"type":"clipboard-error","error":"clipboard-unsupported"}`))
+		return
+	}
+	text, err := m.cfg.Clipboard.ReadText()
+	if err != nil {
+		m.log.Warn("clipboard read failed", "from", act.peerID, "err", err)
+		m.replyAction(act, []byte(`{"v":1,"type":"clipboard-error","error":"`+err.Error()+`"}`))
+		return
+	}
+	if len(text) > maxClipboardBytes {
+		text = text[:maxClipboardBytes] // single-envelope cap; truncated
+	}
+	payload, err := json.Marshal(&struct {
+		V    int    `json:"v"`
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}{1, "clipboard", text})
+	if err != nil {
+		return
+	}
+	m.replyAction(act, payload)
+}
+
+// maxClipboardBytes bounds clipboard text in one envelope (the hub caps
+// envelopes at 1 MiB; stay clear of it).
+const maxClipboardBytes = 512 * 1024
 
 // replyAction writes one action-result text frame back to the controller:
 // or1 on the p2p path, a relay envelope on the relay path (ADR-010).
