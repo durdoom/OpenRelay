@@ -32,6 +32,12 @@ the motivating ADR-010 case), relay transport:
   also stretched the tick-counted keyframe interval from 2 s to ~21 s
   — fixed by a wall-clock keyframe floor (2 s). The DXGI item below is
   the real cure for the tick rate.
+- [x] **Reactive pacing** (shipped, 81debbb): the capture loop wakes on
+  injected input (immediate reaction frame), keeps 150 ms burst
+  cadence while the screen visibly changes (menu animations follow),
+  then settles back to idle pacing. Local click→frame E2E: 18–81 ms.
+  On a slow-capture host the remaining reaction cost is one GDI
+  capture itself — DXGI is still the structural fix.
 
 ## Now: verification and hygiene
 
