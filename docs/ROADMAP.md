@@ -148,11 +148,15 @@ the motivating ADR-010 case), relay transport:
 - [ ] **Keyboard quality pass**: RU layout / IME / dead keys matrix;
   prefer `code`-based mapping with layout-aware fallback; document
   known gaps. Size: M.
-- [ ] **Agent auto-update**: `/dl` serves build metadata; the agent
-  compares versions, self-replaces with a service restart, verifies
-  the hash. Removes the manual 4-command upgrade (today's Lenovo
-  dance). Needs stable versioning (drop the `"dist"` placeholder).
-  Size: M/L. Small ADR for the upgrade protocol.
+- [x] **Agent auto-update** (ADR-011): gen-dist stamps the git hash as
+  the version and writes `manifest.json` (per-file sha256); the hub
+  serves it at `/dl/manifest.json`; the agent polls (first check 2-5
+  min, then hourly), downloads and digest-verifies its platform
+  artifact, and self-replaces. Windows service: the child stages
+  `agent.exe.new` and exits, the supervisor swaps the sidecar and
+  respawns; unix: atomic rename + service-manager restart. Unmanaged
+  Windows runs only report the available update. Removes the manual
+  4-command upgrade (the Lenovo dance).
 - [ ] **Wake-on-LAN** from the device list (store the host MAC at
   registration). Size: S/M.
 - [ ] **Android client**: evaluate the existing `mobile/` package —

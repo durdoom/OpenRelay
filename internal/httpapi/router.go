@@ -55,6 +55,7 @@ func NewRouter(d Deps) http.Handler {
 	r.Get("/stats", handleStats(d.Metrics))
 	r.Get("/api/devices", handleDevices(d.Registry, d.Hub))
 	r.Get("/dl", handleDistroIndex(d.Dist))
+	r.Get("/dl/manifest.json", handleDistroManifest(d.Dist))
 	r.Get("/dl/{name}", handleDistroFile(d.Dist))
 	r.With(wsRateLimit(d.WSLimit)).Get("/ws", handleWS(d.Hub))
 	r.NotFound(handleWebUI())
@@ -173,6 +174,29 @@ func handleDistroIndex(root fs.FS) http.HandlerFunc {
 		}
 		sort.Strings(names)
 		writeJSON(w, http.StatusOK, map[string][]string{"agents": names})
+	}
+}
+
+// handleDistroManifest serves the gen-dist manifest (stamped version +
+// per-file sha256) the agents poll for auto-update (ADR-011). no-cache:
+// a rebuild must always be visible to the next poll.
+func handleDistroManifest(root fs.FS) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if root == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no agents embedded in this server build"})
+			return
+		}
+		f, err := root.Open("manifest.json")
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{
+				"error": "no manifest in this build; run go run ./cmd/gen-dist before building the server",
+			})
+			return
+		}
+		defer func() { _ = f.Close() }()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = io.Copy(w, f)
 	}
 }
 

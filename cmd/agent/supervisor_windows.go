@@ -39,10 +39,21 @@ func supervise(ctx context.Context, logFile string) error {
 	if err != nil {
 		return fmt.Errorf("resolve executable: %w", err)
 	}
+	// The child runs from a sidecar copy, not from this binary: SCM
+	// keeps handles on the service image, so the auto-update's swap
+	// (ADR-011) could never rename it in place. The supervisor swaps
+	// the sidecar instead - staged by the child as agent.exe.new -
+	// while nothing maps it, then spawns the new build.
+	childExe := filepath.Join(filepath.Dir(exe), "agent.exe")
 
 	childArgs := append([]string{}, os.Args[1:]...)
 	if logFile != "" && !hasFlag(childArgs, "-log-file") {
 		childArgs = append(childArgs, "-log-file", logFile)
+	}
+	// The child is allowed to self-update (ADR-011): swap the binary
+	// and exit, and this loop respawns it onto the new build.
+	if !hasFlag(childArgs, "-supervised") {
+		childArgs = append(childArgs, "-supervised")
 	}
 	cmdline := quoteForCreateProcess(childArgs)
 
@@ -74,6 +85,12 @@ func supervise(ctx context.Context, logFile string) error {
 	}()
 
 	for {
+		// Reap a self-exited child (update exit, crash): pollExited is
+		// cheap (single non-blocking wait) and the loop is the only
+		// place that notices — nothing else watches the child handle.
+		if child != nil && !child.exited {
+			child.pollExited()
+		}
 		// Desired placement: user session when one is logged on.
 		userSession := consoleUserSession()
 		wantUser := userSession != nil
@@ -94,7 +111,11 @@ func supervise(ctx context.Context, logFile string) error {
 				case <-time.After(backoff):
 				}
 			}
-			c, err := spawnChild(exe, cmdline, userSession, job)
+			// A dead child may have staged an update (ADR-011); the
+			// image is unmapped now, so the swap is plain renames.
+			stagedSwap(childExe)
+			ensureChildExe(exe, childExe)
+			c, err := spawnChild(childExe, cmdline, userSession, job)
 			if err != nil {
 				if wantUser {
 					userSession.close()
@@ -185,6 +206,52 @@ type consoleSessionToken struct {
 }
 
 func (s *consoleSessionToken) close() { _ = s.tok.Close() }
+
+// ensureChildExe materialises the sidecar copy the child runs from.
+// Only first-run (or corrupted) copies are rewritten from this binary:
+// an existing sidecar may be NEWER than the supervisor (the child's
+// self-update swapped it in), and clobbering it would destroy the
+// update the supervisor itself cannot yet see.
+func ensureChildExe(self, childExe string) {
+	if okChildExe(childExe) {
+		return
+	}
+	data, err := os.ReadFile(self)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(childExe, data, 0o755)
+}
+
+// okChildExe reports whether the sidecar looks like a runnable binary.
+func okChildExe(path string) bool {
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) < 2 {
+		return false
+	}
+	// PE header check: a truncated copy must not keep the job alive.
+	return b[0] == 'M' && b[1] == 'Z'
+}
+
+// stagedSwap applies a child-staged update: agent.exe.new -> agent.exe,
+// with the old build kept briefly as .old so a failed second rename
+// rolls back. Best-effort: on any error the next spawn just runs the
+// old build and the child will stage the update again.
+func stagedSwap(childExe string) {
+	staged := childExe + ".new"
+	if _, err := os.Stat(staged); err != nil {
+		return
+	}
+	old := childExe + ".old"
+	_ = os.Remove(old)
+	if err := os.Rename(childExe, old); err == nil {
+		if err := os.Rename(staged, childExe); err != nil {
+			_ = os.Rename(old, childExe) // roll back; run the old build
+		}
+	}
+	_ = os.Remove(staged)
+	_ = os.Remove(old)
+}
 
 // childProc is one supervised agent process.
 type childProc struct {

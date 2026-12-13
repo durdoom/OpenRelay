@@ -47,23 +47,25 @@ func effectiveLogFile(flagValue, stateDir string) string {
 
 func run() error {
 	var (
-		server     = flag.String("server", "", "signaling URL, e.g. ws://host:8080/ws (env OR_AGENT_SERVER)")
-		stateDir   = flag.String("state", "", "agent state directory (default ./agent-state; env OR_AGENT_STATE)")
-		name       = flag.String("name", "", "device name (default hostname; env OR_AGENT_NAME)")
-		logLevel   = flag.String("log-level", "info", "debug|info|warn|error")
-		logFile    = flag.String("log-file", "", "log file (default <state>/agent.log when running as a Windows service)")
-		password   = flag.String("password", "", "device password for view sessions (default: generated once, stored in <state>/password.json)")
-		pin        = flag.String("pin", "", "deprecated alias for -password")
-		fps        = flag.Int("fps", 15, "screen capture frame rate")
-		quality    = flag.Int("jpeg-quality", 70, "JPEG quality 1..100 (floors adaptively under congestion)")
-		maxWidth   = flag.Int("max-width", 1920, "downscale frames wider than this before encoding (0 = native resolution)")
-		mode       = flag.String("mode", signaling.ModeAssisted, "device mode: managed or assisted (ADR-004)")
-		allowInput = flag.Bool("allow-input", false, "enable input control on an ASSISTED host (managed hosts always have it)")
-		filesOn    = flag.Bool("files", true, "serve the file-transfer channel (uploads/downloads in <state>/Transfers, ADR-009)")
-		maxTransMB = flag.Int("max-transfer-mb", 2048, "per-file transfer size cap in MiB")
-		termShell  = flag.String("term", "powershell.exe -NoProfile", "shell command line for the terminal channel, \"\" disables it (ADR-009)")
-		audioOn    = flag.Bool("audio", true, "serve the audio channel (loopback of the host's playback, ADR-009)")
-		showVer    = flag.Bool("version", false, "print version and exit")
+		server      = flag.String("server", "", "signaling URL, e.g. ws://host:8080/ws (env OR_AGENT_SERVER)")
+		stateDir    = flag.String("state", "", "agent state directory (default ./agent-state; env OR_AGENT_STATE)")
+		name        = flag.String("name", "", "device name (default hostname; env OR_AGENT_NAME)")
+		logLevel    = flag.String("log-level", "info", "debug|info|warn|error")
+		logFile     = flag.String("log-file", "", "log file (default <state>/agent.log when running as a Windows service)")
+		password    = flag.String("password", "", "device password for view sessions (default: generated once, stored in <state>/password.json)")
+		pin         = flag.String("pin", "", "deprecated alias for -password")
+		fps         = flag.Int("fps", 15, "screen capture frame rate")
+		quality     = flag.Int("jpeg-quality", 70, "JPEG quality 1..100 (floors adaptively under congestion)")
+		maxWidth    = flag.Int("max-width", 1920, "downscale frames wider than this before encoding (0 = native resolution)")
+		mode        = flag.String("mode", signaling.ModeAssisted, "device mode: managed or assisted (ADR-004)")
+		allowInput  = flag.Bool("allow-input", false, "enable input control on an ASSISTED host (managed hosts always have it)")
+		filesOn     = flag.Bool("files", true, "serve the file-transfer channel (uploads/downloads in <state>/Transfers, ADR-009)")
+		maxTransMB  = flag.Int("max-transfer-mb", 2048, "per-file transfer size cap in MiB")
+		termShell   = flag.String("term", "powershell.exe -NoProfile", "shell command line for the terminal channel, \"\" disables it (ADR-009)")
+		audioOn     = flag.Bool("audio", true, "serve the audio channel (loopback of the host's playback, ADR-009)")
+		showVer     = flag.Bool("version", false, "print version and exit")
+		supervised  = flag.Bool("supervised", false, "set by the service supervisor: a binary self-update may swap and exit, knowing we will be restarted")
+		updateDelay = flag.Duration("update-delay", 0, "override the auto-update initial delay (tests; default 2-5 min, then hourly)")
 	)
 	flag.Parse()
 	if *showVer {
@@ -193,5 +195,26 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	// Auto-update poll (ADR-011) rides the same lifetime as the client:
+	// unsupervised Windows runs only report available updates, supervised
+	// ones (service child, systemd/launchd) swap the binary and exit.
+	sup := *supervised || runtime.GOOS != "windows"
+	if *updateDelay > 0 {
+		updateInitialDelay, updateInitialSpread = *updateDelay, 0
+	}
+	startUpdater(ctx, *server, filepath.Dir(exePath()), sup, log)
 	return run(ctx)
+}
+
+// exePath resolves this binary's directory: update downloads land there
+// so the final swap stays a same-volume rename.
+func exePath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "."
+	}
+	if r, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = r
+	}
+	return exe
 }

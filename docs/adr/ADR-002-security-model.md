@@ -48,9 +48,10 @@ a design constraint, not a feature checklist.
 5. **Audit trail** (server-side) always records session start/stop with actor
    and duration; managed hosts additionally audit remote shells per command
    (M4).
-6. **No host auto-updater.** Agents are updated by the owner applying new
-   installers or container tags; agents never phone home beyond their
-   configured server.
+6. **Host auto-update is hub-only** (ADR-011): agents poll their
+   configured server's manifest and self-replace only from artifacts
+   that server embeds, digest-verified; there is no third-party update
+   channel and no telemetry beyond the agent's normal connection.
 
 ### Crypto choices
 
