@@ -390,7 +390,10 @@ func (s *dxgiSource) redrawPointer() error {
 }
 
 // readIntoRGBA copies the mapped staging rows (BGRA, padded row pitch)
-// into an RGBA image, swapping R and B.
+// into an RGBA image, swapping R and B. The desktop alpha is undefined
+// (some drivers — e.g. AMD iGPU — leave 0), and a non-opaque frame
+// turns black in the JPEG encoder's premultiplied path, so alpha is
+// forced opaque here.
 func readIntoRGBA(m d3d11Mapped, dst *image.RGBA) {
 	h := dst.Rect.Dy()
 	rowBytes := dst.Rect.Dx() * 4
@@ -401,15 +404,17 @@ func readIntoRGBA(m d3d11Mapped, dst *image.RGBA) {
 		i := 0
 		for ; i+8 <= rowBytes; i += 8 {
 			ab := binary.LittleEndian.Uint64(srcRow[i:])
-			// BGRA -> RGBA: swap the R and B bytes of each pixel.
+			// BGRA -> RGBA: swap the R and B bytes of each pixel pair,
+			// then pin both alpha bytes (3 and 7) to 0xFF.
 			b := (ab & 0x00FF000000FF0000) >> 16
 			r := (ab & 0x000000FF000000FF) << 16
-			sw := (ab &^ 0x000000FF000000FF &^ 0x00FF000000FF0000) | b | r
+			sw := (ab &^ 0x000000FF000000FF &^ 0x00FF000000FF0000) | b | r |
+				0xFF000000FF000000
 			binary.LittleEndian.PutUint64(dstRow[i:], sw)
 		}
 		for ; i < rowBytes; i += 4 {
-			dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] =
-				srcRow[i+2], srcRow[i+1], srcRow[i], srcRow[i+3]
+			dstRow[i], dstRow[i+1], dstRow[i+2] = srcRow[i+2], srcRow[i+1], srcRow[i]
+			dstRow[i+3] = 0xFF
 		}
 	}
 }

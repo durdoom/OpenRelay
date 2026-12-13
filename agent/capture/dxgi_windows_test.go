@@ -2,7 +2,11 @@
 
 package capture
 
-import "testing"
+import (
+	"image"
+	"testing"
+	"unsafe"
+)
 
 func TestGuidFromString(t *testing.T) {
 	g, err := guidFromString("54ec77fa-1377-44e6-8c32-88fd5f44c84c")
@@ -23,6 +27,35 @@ func TestGuidFromString(t *testing.T) {
 	}
 	if _, err := guidFromString("zzzzzzzz-1377-44e6-8c32-88fd5f44c84c"); err == nil {
 		t.Fatal("bad hex accepted")
+	}
+}
+
+// TestReadIntoRGBA: desktop frames arrive BGRA with an undefined alpha
+// (AMD iGPU drivers leave 0), which would render black in the JPEG
+// encoder's premultiplied path. The copy must swap R/B and force the
+// alpha opaque, honoring the padded row pitch.
+func TestReadIntoRGBA(t *testing.T) {
+	w, h := 5, 2 // odd width -> rowBytes 20 -> 8-byte loop + scalar tail
+	pitch := 32  // padded
+	buf := make([]byte, pitch*h)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			o := y*pitch + x*4
+			buf[o], buf[o+1], buf[o+2], buf[o+3] = byte(x), byte(2*x), byte(3*x), 0 // A=0!
+		}
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	readIntoRGBA(d3d11Mapped{data: unsafe.Pointer(&buf[0]), rowPitch: uint32(pitch)}, dst)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			c := dst.RGBAAt(x, y)
+			if c.R != uint8(3*x) || c.G != uint8(2*x) || c.B != uint8(x) {
+				t.Fatalf("swap wrong at (%d,%d): got %v", x, y, c)
+			}
+			if c.A != 255 {
+				t.Fatalf("alpha not opaque at (%d,%d): %v", x, y, c)
+			}
+		}
 	}
 }
 
