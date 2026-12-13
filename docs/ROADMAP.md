@@ -60,9 +60,14 @@ the motivating ADR-010 case), relay transport:
   host echoes the newest one in the next cursor envelope — an honest
   round trip with no extra traffic. Old peers degrade gracefully
   (no echo → "awaiting input echo").
-- [ ] **Clipboard sync** on demand (button or Ctrl+V in session):
-  text clipboard over an or1 text message (p2p) / relay text envelope
-  (relay). Windows clipboard via syscalls, no cgo. Size: M.
+- [x] **Clipboard sync** (shipped): Paste and Copy buttons, control-
+  grade. Browser→host and host→browser text over the existing reply
+  path (or1 / relay envelope); new `agent/clipboard` package talks to
+  Win32 via syscalls with no CGO and no unsafe result conversions
+  (text moves inside Win32: lstrlenW/lstrcpyW for reads, GlobalAlloc +
+  GlobalLock for writes). 512 KiB cap, clipboard-error replies,
+  browser-side fallbacks for insecure contexts (prompt / copyable
+  banner).
 - [ ] **Admin: active sessions panel** — current session per device
   (p2p/relay, bytes, fps), a kick button (hub forwards `bye` / agent
   `CloseAll`). Pairs with the new `Manager.ActivePeer()`. Size: M.
