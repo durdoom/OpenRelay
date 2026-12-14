@@ -125,6 +125,12 @@ const uiHTML = `<!doctype html>
   .optrow label{display:flex;gap:7px;align-items:center;color:var(--mut);font-size:12.5px;white-space:nowrap}
   .optrow input,.optrow select{background:#0f2836;border:1px solid var(--line);border-radius:8px;padding:7px 10px;color:var(--text);font-size:13px}
   .optrow input{width:180px}
+  /* remote deploy: three fields plus the button must stay inside the
+     640px dialog — label above input, columns give up width gracefully */
+  #remote-row{display:grid;grid-template-columns:minmax(170px,1.2fr) minmax(150px,1fr) minmax(130px,1fr) auto;gap:10px;align-items:end;margin-top:14px;border-top:1px solid var(--line);padding-top:12px;margin-bottom:0}
+  #remote-row label{display:flex;flex-direction:column;gap:5px;align-items:stretch}
+  #remote-row input{width:100%}
+  #remote-row .btn{padding:8px 18px}
   .cmd{background:#0a1c29;border:1px solid var(--line);border-radius:10px;padding:13px 14px;font-family:Consolas,monospace;font-size:12.5px;color:#9fd8d0;white-space:pre-wrap;word-break:break-all;max-height:260px;overflow:auto}
   .dlg .row{display:flex;gap:10px;margin-top:16px;align-items:center}
   .dlg .note{color:#5f7c96;font-size:12px;margin-left:auto;text-align:right;line-height:1.45}
@@ -257,7 +263,7 @@ const uiHTML = `<!doctype html>
       credentials (ADR-014). Credentials are used for this deploy only —
       nothing is stored.</span>
     </div>
-    <div class="optrow" id="remote-row" style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px">
+    <div class="optrow" id="remote-row">
       <label>remote deploy (WinRM)
         <input id="rd-host" placeholder="host or ip" autocomplete="off" spellcheck="false">
       </label>
