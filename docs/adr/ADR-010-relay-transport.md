@@ -99,3 +99,44 @@ Protocol 2 replaces them for media with raw binary WS frames:
   frames at an agent are dropped, never fatal.
 - The 1 MiB read cap (ADR-001) applies to binary frames too.
 
+## Amendment (2026-12-14): side-channel tunnel — files over relay
+
+The M4a file transfer (ADR-009) stayed p2p-only in the base decision;
+a relay (VPN) session had no files panel. The tunnel generalizes: the
+side-channel protocols ride the same signaling path as the relay
+media, multiplexed, with the hub staying a dumb pipe.
+
+- Control JSON (file list / offer / accept / progress / complete) goes
+  in a relay envelope whose payload carries a channel tag:
+  `RelayPayload{Ch: "f", Text: <protocol JSON>}`. The agent's
+  `HandleRelay` routes `Ch != ""` to the channel handler instead of the
+  input path.
+- Bulk bytes (16 KiB chunks) go as binary relay frames with
+  **flags = 1** (media keeps flags = 0) and payload `[u8 tag][bytes]`.
+  `EncodeChanRelay` builds them; the hub forwards the payload verbatim
+  and rewrites only the header — the flags byte must ride along
+  unchanged (it is what receivers demultiplex on; a regression here
+  makes tunnel frames indistinguishable from media). A v1 receiver
+  gets the classic base64 bridge, which preserves `[tag][bytes]`
+  inside `Data`.
+- The agent parses inbound binary frames instead of dropping them:
+  flags = 1 routes the payload to `HandleRelayBinary` (media itself is
+  still agent → controller only; flags = 0 inbound stays dropped).
+- The controller binds the side panels to VirtualChan objects
+  (`chan.ts`) that mimic the RTCDataChannel surface — send/onmessage/
+  readyState/bufferedAmount (the socket queue is the honest
+  backpressure) — so `files.ts`, `term.ts`, `audio.ts` are
+  transport-agnostic. A relay answer rebinds the panels onto the
+  tunnel; the p2p DataChannels never open there anyway.
+- Terminal (`t`) and audio (`a`) use the same shapes; their dispatch
+  stubs exist on the agent and their panel factories are wired on the
+  controller, but the handlers themselves follow in later stages.
+- Liveness/teardown: the tunnel lives and dies with the relay session
+  (Drop tears the files handler down); there is no per-channel close
+  frame. A mixed-version peer never sends tunnel requests, so old
+  bundles see no tunnel traffic at all.
+- Verified end to end on the forced-relay rig: stream + list +
+  download (digest checked by the panel) + upload (byte-identical on
+  disk), plus `TestRelayFilesTunnelUploadAndDownload` at the manager
+  level and `TestHubChanRelayFlagsSurvive` at the hub.
+

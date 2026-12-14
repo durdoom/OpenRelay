@@ -1,6 +1,6 @@
 # OpenRelay Development Roadmap
 
-Last updated: 2026-12-14 (deploy verifies device online; docs/HUB.md: ports, TLS/NPM, flags, troubleshooting).
+Last updated: 2026-12-14 (files over relay tunnel, ADR-010 amendment 3; deploy verifies device online; docs/HUB.md: ports, TLS/NPM, flags, troubleshooting).
 
 This file is the working backlog. Items move to ADRs when a design
 decision is made, and to commits when shipped. Sizes: S (< day), M
@@ -193,10 +193,16 @@ the motivating ADR-010 case), relay transport:
 - [ ] **Multi-monitor**: display selector (agent captures display N or
   a union; browser gets the aspect and a switcher; relay carries a
   display tag in the chunk header). Size: M/L.
-- [ ] **Files, terminal, audio over relay** (deferred by ADR-010):
-  envelope-framed or-files/or-term/or-audio so a VPN session reaches
-  feature parity. Order: clipboard (see quick wins) → files →
-  terminal → audio. Size: L total.
+- [ ] **Files, terminal, audio over relay** (deferred by ADR-010,
+  amendment 3): side-channel tunnel over the signaling path so a VPN
+  session reaches feature parity. **Files: done** — control JSON rides
+  chan-tagged relay envelopes, bulk chunks chan-flagged binary frames
+  (flags=1, payload `[tag][bytes]`); the controller binds the panels to
+  VirtualChan objects that mimic the DataChannel surface, so files.ts /
+  term.ts / audio.ts stay transport-agnostic. Live E2E on the forced
+  relay rig: list, download (digest verified), upload (byte-identical).
+  Terminal and audio wire into the same tunnel next (agent dispatch
+  stubs already route `t`/`a`). Size: L total.
 - [x] **Keyboard quality pass**: printable keydowns travel as the
   resolved character (`text`, the ADR-006 §1 field) and the Windows
   injector types them via KEYEVENTF_UNICODE — the host types what the
