@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"openrelay/agent/files"
+	"openrelay/internal/signaling"
 )
 
 // filesState is the per-session or-files channel handler (ADR-009 M4a).
@@ -21,16 +23,66 @@ import (
 // active transfer is unambiguous. State is touched from the channel's
 // OnMessage goroutine (pion delivers ordered) and from OnClose; the
 // download loop communicates via its done channel and stopped flag.
+// Outbound traffic goes through a chanSink: the DataChannel on p2p, the
+// relay tunnel on relay sessions (ADR-010 amendment 3).
 type filesState struct {
 	act   *activeSession
 	store *files.Store
-	dc    *webrtc.DataChannel
+	sink  chanSink
 
 	mu  sync.Mutex
 	up  *files.Upload // controller→host transfer in flight (nil = none)
 	dl  *download     // host→controller transfer in flight (nil = none)
 	bad atomic.Int64
 }
+
+// chanSink is the outbound path of one side channel: a DataChannel (p2p)
+// or the relay tunnel (relay). BufferedAmount backs the download pump;
+// 0 is honest for the relay (WS writes block on TCP backpressure).
+type chanSink interface {
+	SendText(s string) error
+	Send(b []byte) error
+	BufferedAmount() uint64
+	Close() error
+}
+
+// dcSinkChan adapts a DataChannel to chanSink.
+type dcSinkChan struct{ dc *webrtc.DataChannel }
+
+func (s dcSinkChan) SendText(t string) error { return s.dc.SendText(t) }
+func (s dcSinkChan) Send(b []byte) error     { return s.dc.Send(b) }
+func (s dcSinkChan) BufferedAmount() uint64  { return s.dc.BufferedAmount() }
+func (s dcSinkChan) Close() error            { return s.dc.Close() }
+
+// relaySinkChan adapts the session Sender to chanSink: control JSON
+// travels as a chan-tagged relay envelope, bulk bytes as a chan-tagged
+// binary relay frame (the hub bridges protocol versions transparently).
+type relaySinkChan struct {
+	snd   Sender
+	bytes *atomic.Int64
+}
+
+func (s relaySinkChan) SendText(t string) error {
+	return s.snd.Reply(signaling.TypeRelay, signaling.RelayPayload{Ch: signaling.ChanFiles, Text: t})
+}
+
+func (s relaySinkChan) Send(b []byte) error {
+	if s.bytes != nil {
+		s.bytes.Add(int64(len(b)))
+	}
+	if s.snd.ReplyChan != nil {
+		// Chan-flagged frame (flags=1, payload [tag][bytes]): receivers
+		// tell tunnel data from media by the flag, never by guessing.
+		return s.snd.ReplyChan(signaling.ChanFiles, b)
+	}
+	return s.snd.Reply(signaling.TypeRelay, signaling.RelayPayload{
+		Ch:   signaling.ChanFiles,
+		Data: base64.StdEncoding.EncodeToString(b),
+	})
+}
+
+func (s relaySinkChan) BufferedAmount() uint64 { return 0 }
+func (s relaySinkChan) Close() error           { return nil } // tunnel closes with the session
 
 // download describes one host→controller transfer.
 type download struct {
@@ -43,17 +95,38 @@ type download struct {
 // running reports whether a download is active.
 func (d *download) running() bool { return d != nil }
 
-// serveFiles wires the or-files channel handlers.
+// serveFiles wires the or-files channel handlers. dc is nil on a relay
+// session: the sink is the tunnel instead.
 func (m *Manager) serveFiles(act *activeSession, dc *webrtc.DataChannel) {
-	st := &filesState{act: act, store: m.cfg.Files, dc: dc}
-	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-		if msg.IsString {
-			st.onControl(msg.Data)
-			return
-		}
-		st.onChunk(msg.Data)
-	})
-	dc.OnClose(func() { st.cleanup() })
+	var sink chanSink
+	if dc != nil {
+		sink = dcSinkChan{dc}
+	} else {
+		sink = relaySinkChan{snd: act.relay, bytes: &act.relayBytes}
+	}
+	st := &filesState{act: act, store: m.cfg.Files, sink: sink}
+	act.files.Store(st)
+	if dc != nil {
+		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+			if msg.IsString {
+				st.onControl(msg.Data)
+				return
+			}
+			st.onChunk(msg.Data)
+		})
+		dc.OnClose(func() { st.cleanup() })
+	}
+}
+
+// tunnel feeds one relay-tunnel message into the same handlers the p2p
+// channel uses: a chan binary frame carries bare upload chunks, the
+// chan-tagged envelope carries the control JSON.
+func (st *filesState) tunnel(data []byte) {
+	if len(data) > 0 && data[0] == '{' {
+		st.onControl(data)
+		return
+	}
+	st.onChunk(data)
 }
 
 // send marshals and delivers one control envelope.
@@ -62,7 +135,7 @@ func (st *filesState) send(c *files.Control) {
 	if err != nil {
 		return
 	}
-	if err := st.dc.SendText(string(b)); err != nil {
+	if err := st.sink.SendText(string(b)); err != nil {
 		st.bad.Add(1)
 	}
 }
@@ -174,7 +247,7 @@ func (st *filesState) pumpDownload(ctx context.Context, dl *download, f *os.File
 			return
 		}
 		// Backpressure: wait while the channel is congested.
-		for st.dc.BufferedAmount() > 4*1024*1024 {
+		for st.sink.BufferedAmount() > 4*1024*1024 {
 			if stop() {
 				return
 			}
@@ -182,7 +255,7 @@ func (st *filesState) pumpDownload(ctx context.Context, dl *download, f *os.File
 		}
 		n, err := f.Read(buf)
 		if n > 0 {
-			if st.dc.Send(buf[:n]) != nil {
+			if st.sink.Send(buf[:n]) != nil {
 				return
 			}
 			_, _ = hash.Write(buf[:n])

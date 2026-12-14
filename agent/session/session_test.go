@@ -51,6 +51,7 @@ type recorder struct {
 	ctrl    chan signaling.CtrlPayload
 	relay   chan signaling.RelayPayload
 	binary  chan []byte
+	chanFr  chan []byte // chan-flagged tunnel frames (ReplyChan)
 }
 
 func newRecorder(t *testing.T) *recorder {
@@ -61,6 +62,7 @@ func newRecorder(t *testing.T) *recorder {
 		ctrl:    make(chan signaling.CtrlPayload, 16),
 		relay:   make(chan signaling.RelayPayload, 4096),
 		binary:  make(chan []byte, 4096),
+		chanFr:  make(chan []byte, 4096),
 	}
 }
 
@@ -85,6 +87,15 @@ func (r *recorder) replyBinary(data []byte) error {
 	cp := make([]byte, len(data))
 	copy(cp, data)
 	r.binary <- cp
+	return nil
+}
+
+// replyChan records chan-flagged tunnel frames (amendment 3 sender path).
+func (r *recorder) replyChan(ch string, data []byte) error {
+	fr := make([]byte, 1+len(data))
+	fr[0] = ch[0]
+	copy(fr[1:], data)
+	r.chanFr <- fr
 	return nil
 }
 
@@ -1449,4 +1460,157 @@ func TestSessionNoLimitsByDefault(t *testing.T) {
 	default:
 	}
 	mgr.Drop("ctrl-free")
+}
+
+// TestRelayFilesTunnelUploadAndDownload proves the ADR-010 amendment 3
+// side-channel tunnel end to end: a relay-transport session serves the
+// or-files protocol through chan-tagged relay envelopes (control JSON)
+// and chan-flagged binary relay frames (bare chunks) — no WebRTC at all.
+func TestRelayFilesTunnelUploadAndDownload(t *testing.T) {
+	dir := t.TempDir()
+	// Download payload sits in the store directory beforehand.
+	down := make([]byte, files.ChunkSize*2+999)
+	for i := range down {
+		down[i] = byte(i * 13)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "relay-out.bin"), down, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Upload payload is announced by the fake controller.
+	up := make([]byte, files.ChunkSize*3+123)
+	for i := range up {
+		up[i] = byte(i * 7)
+	}
+	upSum := sha256.Sum256(up)
+
+	mgr := session.NewManager(session.Config{
+		Source:   &stubSource{},
+		FPS:      4,
+		Mode:     signaling.ModeManaged,
+		Injector: input.InjectorFunc(func(input.Event) error { return nil }),
+		Files:    files.NewStore(dir, 8*1024*1024),
+	})
+	rec := newRecorder(t)
+	go mgr.HandleOffer("ctrl-files", signaling.OfferPayload{
+		Transport: signaling.TransportRelay,
+	}, session.Sender{Reply: rec.reply, ReplyBinary: rec.replyBinary, ReplyChan: rec.replyChan})
+	select {
+	case a := <-rec.answers:
+		if a.Transport != signaling.TransportRelay {
+			t.Fatalf("transport %q, want relay", a.Transport)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay answer")
+	}
+
+	waitCtrl := func(substr string) string {
+		deadline := time.After(10 * time.Second)
+		for {
+			select {
+			case rp := <-rec.relay:
+				if rp.Ch == signaling.ChanFiles && rp.Text != "" && strings.Contains(rp.Text, substr) {
+					return rp.Text
+				}
+			case <-deadline:
+				t.Fatalf("no files reply containing %q", substr)
+			}
+		}
+	}
+
+	// List: control rides a chan-tagged envelope; the listing comes back
+	// tagged the same way.
+	mgr.HandleRelay("ctrl-files", signaling.RelayPayload{
+		Ch:   signaling.ChanFiles,
+		Text: `{"kind":"file-list"}`,
+	})
+	list := waitCtrl(`"file-list"`)
+	if !strings.Contains(list, "relay-out.bin") {
+		t.Fatalf("list %s", list)
+	}
+
+	// Download: fetch, then drain chan binary frames until complete.
+	mgr.HandleRelay("ctrl-files", signaling.RelayPayload{
+		Ch:   signaling.ChanFiles,
+		Text: `{"kind":"file-fetch","id":"d-1","name":"relay-out.bin"}`,
+	})
+	var got []byte
+	deadline := time.After(15 * time.Second)
+	for {
+		select {
+		case frame := <-rec.chanFr:
+			// replyChan carries [chan tag][chunk bytes].
+			if len(frame) < 1 || frame[0] != signaling.ChanFiles[0] {
+				t.Fatalf("untagged tunnel frame len=%d", len(frame))
+			}
+			got = append(got, frame[1:]...)
+			continue
+		case rp := <-rec.relay:
+			if rp.Ch == signaling.ChanFiles && strings.Contains(rp.Text, `"file-complete"`) {
+				for {
+					select {
+					case frame := <-rec.chanFr:
+						got = append(got, frame[1:]...)
+						continue
+					case <-time.After(200 * time.Millisecond):
+					}
+					break
+				}
+				want := sha256.Sum256(down)
+				if !strings.Contains(rp.Text, hex.EncodeToString(want[:])) {
+					t.Fatalf("digest mismatch in %s", rp.Text)
+				}
+				if !bytes.Equal(got, down) {
+					t.Fatalf("downloaded %d bytes, want %d identical", len(got), len(down))
+				}
+			} else {
+				continue
+			}
+		case <-deadline:
+			t.Fatal("tunnel download did not complete within 15s")
+		}
+		break
+	}
+
+	// Upload: offer → accept → bare chunks → complete; bytes land in the
+	// store directory.
+	mgr.HandleRelay("ctrl-files", signaling.RelayPayload{
+		Ch:   signaling.ChanFiles,
+		Text: fmt.Sprintf(`{"kind":"file-offer","id":"u-1","name":"relay-up.bin","size":%d,"sha256":"%s"}`, len(up), hex.EncodeToString(upSum[:])),
+	})
+	waitCtrl(`"file-accept"`)
+	for len(up) > 0 {
+		n := files.ChunkSize
+		if n > len(up) {
+			n = len(up)
+		}
+		mgr.HandleRelayBinary("ctrl-files", append([]byte{signaling.ChanFiles[0]}, up[:n]...))
+		up = up[n:]
+	}
+	complete := waitCtrl(`"file-complete"`)
+	if !strings.Contains(complete, `"id":"u-1"`) {
+		t.Fatalf("complete %s", complete)
+	}
+	gotUp, err := os.ReadFile(filepath.Join(dir, "relay-up.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(gotUp) != upSum {
+		t.Fatal("uploaded bytes differ")
+	}
+
+	// Teardown cleanup: dropping the session must abort the tunnel state
+	// (a second list gets no reply — the handler is gone).
+	mgr.Drop("ctrl-files")
+	time.Sleep(100 * time.Millisecond)
+	mgr.HandleRelay("ctrl-files", signaling.RelayPayload{
+		Ch:   signaling.ChanFiles,
+		Text: `{"kind":"file-list"}`,
+	})
+	select {
+	case rp := <-rec.relay:
+		if rp.Ch == signaling.ChanFiles {
+			t.Fatalf("files handler survived the session drop: %s", rp.Text)
+		}
+	case <-time.After(300 * time.Millisecond):
+	}
 }

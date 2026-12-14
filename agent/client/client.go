@@ -5,6 +5,7 @@ package client
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"math/rand"
@@ -138,6 +139,25 @@ func (s *lockedSender) replyBinary(to string) func([]byte) error {
 	}
 }
 
+// replyChan builds the side-channel sender bound to one peer (ADR-010
+// amendment 3): chan-flagged relay frames through the same binary path.
+// nil without protocol 2 — the session falls back to chan-tagged JSON
+// envelopes.
+func (s *lockedSender) replyChan(to string) func(ch string, data []byte) error {
+	if !s.relayBinary {
+		return nil
+	}
+	return func(ch string, data []byte) error {
+		frame, err := signaling.EncodeChanRelay(to, ch, data)
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.conn.WriteBinary(frame)
+	}
+}
+
 // Run keeps a session alive until ctx is cancelled, reconnecting with
 // exponential backoff and ±20% jitter. It returns nil on ctx cancellation.
 func (c *Client) Run(ctx context.Context) error {
@@ -193,7 +213,7 @@ func (c *Client) session(ctx context.Context) error {
 		return fmt.Errorf("send hello: %w", err)
 	}
 
-	envCh, errCh := startReader(conn)
+	envCh, binCh, errCh := startReader(conn)
 	sender := &lockedSender{conn: conn, relayBinary: c.relayBinary}
 
 	select {
@@ -256,6 +276,14 @@ func (c *Client) session(ctx context.Context) error {
 			return fmt.Errorf("read: %w", err)
 		case env := <-envCh:
 			c.handle(sender, env)
+		case frame := <-binCh:
+			// Chan-tunnel binary (ADR-010 amendment 3): rewrite the
+			// header into [sender id][chan tag][bytes] for the manager.
+			if c.opts.Manager != nil {
+				c.opts.Manager.HandleRelayBinary(
+					hex.EncodeToString(frame[2:signaling.BinaryRelayHeader]),
+					frame[signaling.BinaryRelayHeader:])
+			}
 		}
 	}
 }
@@ -301,6 +329,7 @@ func (c *Client) handle(sender *lockedSender, env *signaling.Envelope) {
 		c.opts.Manager.HandleOffer(env.From, op, session.Sender{
 			Reply:       sender.reply(env.From),
 			ReplyBinary: sender.replyBinary(env.From),
+			ReplyChan:   sender.replyChan(env.From),
 		})
 	case signaling.TypeICE:
 		if c.opts.Manager == nil {
@@ -349,8 +378,13 @@ func (c *Client) handle(sender *lockedSender, env *signaling.Envelope) {
 	}
 }
 
-func startReader(conn signaling.Conn) (<-chan *signaling.Envelope, <-chan error) {
+func startReader(conn signaling.Conn) (
+	<-chan *signaling.Envelope,
+	<-chan []byte, // binary frames: chan-tunnel candidates (flags=1)
+	<-chan error,
+) {
 	envCh := make(chan *signaling.Envelope, 32)
+	binCh := make(chan []byte, 32)
 	errCh := make(chan error, 1)
 	go func() {
 		for {
@@ -360,16 +394,23 @@ func startReader(conn signaling.Conn) (<-chan *signaling.Envelope, <-chan error)
 				return
 			}
 			if msg.Binary {
-				// Relay media flows agent → controller only (ADR-010);
-				// an inbound binary frame would be controller→agent
-				// media, which v1 reserved. Log and drop — never let a
-				// frame kill the connection.
+				// Inbound binary relay frame. Media itself is
+				// agent → controller only (ADR-010); what CAN arrive
+				// controller → agent is the side-channel tunnel
+				// (amendment 3): flags=1, payload [chan tag][bytes].
+				// Anything else (legacy flags=0 media from a confused
+				// peer) is dropped — never let a frame kill the
+				// connection.
+				if len(msg.Data) >= signaling.BinaryRelayHeader+1 &&
+					msg.Data[0] == signaling.BinaryRelayVersion && msg.Data[1] == signaling.ChanFlag {
+					binCh <- msg.Data
+				}
 				continue
 			}
 			envCh <- msg.Env
 		}
 	}()
-	return envCh, errCh
+	return envCh, binCh, errCh
 }
 
 // jitter returns d with ±20% random variation to avoid reconnect stampedes.

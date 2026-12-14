@@ -35,11 +35,14 @@ type Reply func(typ string, payload any) error
 // signaling envelopes; ReplyBinary, when non-nil, sends raw binary relay
 // frames (protocol 2, EncodeBinaryRelay) — the hub negotiated binary
 // framing for this connection. nil means the hub predates binary frames
-// and callers fall back to JSON envelopes. Both must be safe for
+// and callers fall back to JSON envelopes. ReplyChan, when non-nil,
+// sends chan-flagged binary relay frames (EncodeChanRelay, ADR-010
+// amendment 3) for the side-channel tunnel. All must be safe for
 // concurrent use.
 type Sender struct {
 	Reply       Reply
 	ReplyBinary func(data []byte) error
+	ReplyChan   func(ch string, data []byte) error
 }
 
 // PeerFactory builds a fresh peer connection; overridden in tests.
@@ -211,6 +214,10 @@ type activeSession struct {
 	// tile frames. Session-scoped, so a stale client keeps getting
 	// full JPEGs even against this agent.
 	tilesOK atomic.Bool
+	// files: the or-files channel handler — p2p DataChannel or relay
+	// tunnel (ADR-010 amendment 3). Set by serveFiles, cleared when the
+	// session tears down.
+	files atomic.Pointer[filesState]
 	// wake pokes the capture loop: input just landed on the host, so
 	// show the reaction immediately instead of waiting for the next
 	// idle tick (capacity 1, non-blocking send — coalesced).
@@ -340,6 +347,12 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 			m.log.Warn("relay answer failed", "from", from, "err", err)
 			m.Drop(from)
 			return
+		}
+		// Side channels over the tunnel (ADR-010 amendment 3): files
+		// ride the same relay path as the media; dc nil selects the
+		// tunnel sink.
+		if m.cfg.Files != nil {
+			m.serveFiles(act, nil)
 		}
 		m.stream(act, relaySink{snd, &act.relayBytes})
 		return
@@ -727,8 +740,48 @@ func (m *Manager) HandleRelay(from string, rp signaling.RelayPayload) {
 	if !match {
 		return
 	}
+	// Side-channel tunneling (ADR-010 amendment 3): Text carries the
+	// channel's own JSON protocol verbatim when Ch is set.
+	if rp.Ch != "" {
+		m.handleChan(act, rp.Ch, []byte(rp.Text))
+		return
+	}
+	if rp.Data != "" {
+		// A v1 hub bridges a controller's binary chan frame into a
+		// base64 envelope; the payload keeps its [chan tag][bytes] shape.
+		if b, err := base64.StdEncoding.DecodeString(rp.Data); err == nil && len(b) >= 2 {
+			m.handleChan(act, string(b[0:1]), b[1:])
+		}
+		return
+	}
 	if rp.Text != "" {
 		m.handleInput(act, []byte(rp.Text))
+	}
+}
+
+// HandleRelayBinary delivers one binary side-channel frame (protocol 2
+// path): payload is [chan tag][bytes] — file chunks, terminal bytes.
+func (m *Manager) HandleRelayBinary(from string, payload []byte) {
+	m.mu.Lock()
+	act := m.active
+	match := act != nil && act.peerID == from && act.relay.Reply != nil
+	m.mu.Unlock()
+	if !match || len(payload) < 1 {
+		return
+	}
+	m.handleChan(act, string(payload[0:1]), payload[1:])
+}
+
+// handleChan routes one side-channel message to its channel handler.
+// Only files is wired so far (stage 1); term/audio follow.
+func (m *Manager) handleChan(act *activeSession, ch string, data []byte) {
+	switch ch {
+	case signaling.ChanFiles:
+		if fs := act.files.Load(); fs != nil {
+			fs.tunnel(data)
+		}
+	case signaling.ChanTerm, signaling.ChanAudio:
+		// wired in the following stages
 	}
 }
 
@@ -1145,7 +1198,13 @@ func (m *Manager) closeLocked(reason string) {
 	// and a lost report (dead connection) only under-reports the audit.
 	m.reportSession(act)
 	// Relay sessions have no peer connection to close (ADR-010); the
-	// capture loop is already stopped above via cancel.
+	// capture loop is already stopped above via cancel. Their side
+	// channels (files tunnel) have no OnClose either — clean up here.
+	if act.files.Load() != nil && act.relay.Reply != nil {
+		if fs := act.files.Load(); fs != nil {
+			fs.cleanup()
+		}
+	}
 	if act.pc != nil {
 		go func(pc *webrtc.PeerConnection) {
 			_ = pc.Close()

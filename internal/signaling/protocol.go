@@ -57,6 +57,26 @@ func EncodeBinaryRelay(deviceID string, payload []byte) ([]byte, error) {
 	return frame, nil
 }
 
+// EncodeChanRelay builds one chan-flagged binary relay frame (ADR-010
+// amendment 3): the tunnel carries side-channel bytes — file chunks,
+// terminal output — with a leading channel tag in the payload.
+func EncodeChanRelay(deviceID, ch string, payload []byte) ([]byte, error) {
+	if len(ch) != 1 {
+		return nil, fmt.Errorf("chan tag must be one byte")
+	}
+	dst, err := decodeDeviceID(deviceID)
+	if err != nil {
+		return nil, err
+	}
+	frame := make([]byte, BinaryRelayHeader+1+len(payload))
+	frame[0] = BinaryRelayVersion
+	frame[1] = ChanFlag
+	copy(frame[2:], dst)
+	frame[BinaryRelayHeader] = ch[0]
+	copy(frame[BinaryRelayHeader+1:], payload)
+	return frame, nil
+}
+
 // DecodeBinaryRelay parses one binary relay frame into the peer device
 // id (hex) and the payload slice (aliased into frame — copy if it must
 // outlive it).
@@ -281,10 +301,27 @@ type AnswerPayload struct {
 // ADR-003) and Text carries cursor JSON; controller → agent: Text
 // carries input events and §5 action envelopes — byte-identical to the
 // or1 text frames of the p2p path.
+// Ch (ADR-010 amendment 3, channel tunneling) tags the payload with a
+// side-channel: Text then carries that channel's own JSON protocol
+// verbatim. Empty for plain relay media/input.
 type RelayPayload struct {
 	Text string `json:"text,omitempty"`
 	Data string `json:"data,omitempty"`
+	Ch   string `json:"ch,omitempty"`
 }
+
+// ChanFlags marks a binary relay frame as side-channel data: the payload
+// is [u8 chan tag][bytes] — files 'f', terminal 't', audio 'a'. Plain
+// media frames keep flags 0. The hub never inspects the byte; the flag
+// is what lets receivers tell tunnel data from media chunks.
+const ChanFlag = 1
+
+// Channel tags carried in ChanFlag frames and RelayPayload.Ch.
+const (
+	ChanFiles = "f"
+	ChanTerm  = "t"
+	ChanAudio = "a"
+)
 
 // ICESignalPayload carries one trickled ICE candidate as its SDP string.
 type ICESignalPayload struct {
