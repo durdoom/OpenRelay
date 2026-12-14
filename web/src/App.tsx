@@ -115,7 +115,9 @@ export function App() {
     }
     if (want) {
       const tryStart = async (tries: number) => {
-        const dev = (devices ?? []).find((d) => d.id === want);
+        // Read fresh state: this closure's `devices` stays null forever.
+        const list = await listDevices().catch(() => null);
+        const dev = (list ?? []).find((d) => d.id === want);
         if (dev) {
           void startSession(dev);
         } else if (tries > 0) {
@@ -124,8 +126,8 @@ export function App() {
           setError(`device from the link not found: ${want}`);
         }
       };
-      // Devices poll every 2 s; give the first tick a moment, then keep
-      // looking while the silent mint settles.
+      // Give the silent mint a moment, then keep looking while the
+      // device list resolves.
       setTimeout(() => void tryStart(20), 800);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
