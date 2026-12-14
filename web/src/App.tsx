@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { clearToken, controllerAuth, controllerAuthViaAdmin, authHeaders, listDevices, storedToken, Signal, type Device, type Envelope } from "./signal";
 import { FrameReassembler, ortHeaderLen } from "./frames";
+import { ChanHub, TAG_FILES, TAG_TERM, TAG_AUDIO } from "./chan";
 import { FileTransfer, fmtBytes, initialFilesState, type FilesState } from "./files";
 import { TermSession, initialTermState, type TermState } from "./term";
 import { AudioSession, initialAudioState, type AudioState } from "./audio";
@@ -72,6 +73,7 @@ export function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const sessionRef = useRef<ActiveSession | null>(null);
+  const chanHubRef = useRef<ChanHub | null>(null);
   const ftRef = useRef<FileTransfer | null>(null);
   const termRef = useRef<TermSession | null>(null);
   const termHostRef = useRef<HTMLDivElement>(null);
@@ -190,8 +192,29 @@ export function App() {
     );
     sessionRef.current = session;
 
-    sig.onEnvelope = (e) => session.onEnvelope(e);
+    // Side-channel tunnel (ADR-010 amendment 3): in relay mode files/
+    // term/audio ride the signaling WebSocket through virtual channels.
+    // Envelopes tagged with ch belong to the tunnel, everything else to
+    // the media session.
+    const chanHub = new ChanHub(
+      sig,
+      () => device.id,
+      () => session.relayReady,
+    );
+    chanHubRef.current = chanHub;
+    sig.onEnvelope = (e) => {
+      if (e.type === "relay") {
+        const p = e.payload as { ch?: string; text?: string; data?: string };
+        if (p.ch) {
+          if (p.text !== undefined) chanHub.dispatchText(p.ch, p.text);
+          else if (p.data) chanHub.dispatchB64(p.ch, p.data);
+          return;
+        }
+      }
+      session.onEnvelope(e);
+    };
     sig.onBinaryRelay = (data) => session.onBinaryRelay(data);
+    sig.onChanRelay = (tag, data) => chanHub.dispatchBinary(tag, data);
 
     try {
       await sig.connect();
@@ -274,6 +297,15 @@ export function App() {
       rc.onState = (s) => setRec(s);
       recRef.current = rc;
 
+      // Relay sessions (ADR-010 amendment 3): once the host confirms the
+      // relay transport, rebind the side panels onto the tunnel — the
+      // p2p DataChannels above never open there.
+      session.onRelayReady = () => {
+        ft.attach(chanHub.make(TAG_FILES));
+        ts.factory = () => (session.relayReady ? chanHub.make(TAG_TERM) : null);
+        au.factory = () => (session.relayReady ? chanHub.make(TAG_AUDIO) : null);
+      };
+
       // ?transport=relay skips the p2p attempt entirely (known-broken
       // ICE, or diagnosing the relay path): no WebRTC offer is sent.
       const forceRelay = new URLSearchParams(location.search).get("transport") === "relay";
@@ -315,6 +347,8 @@ export function App() {
   const stopSession = () => {
     sessionRef.current?.stop();
     sessionRef.current = null;
+    chanHubRef.current?.closeAll();
+    chanHubRef.current = null;
     ftRef.current = null;
     termRef.current?.close();
     termRef.current = null;
@@ -932,6 +966,14 @@ class ActiveSession {
   transport: "p2p" | "relay" = "p2p";
   /** True once the host confirmed the session (dc open / relay answer). */
   opened = false;
+  /** True when the relay tunnel is usable: side channels (files/term/
+   * audio over the hub path) may open their virtual channels. */
+  get relayReady(): boolean {
+    return this.opened && this.transport === "relay";
+  }
+  /** Fired when the relay answer confirms the session: the App rebinds
+   * the side panels onto the ChanHub tunnel (amendment 3). */
+  onRelayReady: (() => void) | null = null;
   onIce: ((c: string) => void) | null = null;
   onOpen: (() => void) | null = null;
   onStat: ((frames: number, bytes: number) => void) | null = null;
@@ -1127,6 +1169,9 @@ class ActiveSession {
           this.opened = true;
           this.note("streaming via hub relay…");
           this.onOpen?.();
+          // Side channels now have a live tunnel: rebind files/term/
+          // audio onto the virtual channels (amendment 3).
+          this.onRelayReady?.();
           // Announce tile-delta support (matches the p2p onopen path).
           this.sendText(JSON.stringify({ kind: "proto", tiles: 1 }));
           // Same join-mid-stream nudge as the p2p open path.

@@ -3,7 +3,9 @@
 // AudioWorklet processor receives raw frames via port messages and
 // feeds a ring of s16→f32 samples; playback pulls at real time and the
 // UI shows a live frames counter. Browsers require a user gesture for
-// audio, hence the explicit Start audio button.
+// audio, hence the explicit Start audio button. The channel may be a
+// relay-tunnel VirtualChan (ADR-010 amendment 3).
+import type { Chan } from "./chan";
 
 export type AudioState = {
   /** Channel open and capture confirmed. */
@@ -60,13 +62,13 @@ export class AudioSession {
   private ctx: AudioContext | null = null;
   private node: AudioWorkletNode | null = null;
   private dest: MediaStreamAudioDestinationNode | null = null;
-  private dc: RTCDataChannel | null = null;
+  private dc: Chan | null = null;
   private frames = 0;
   private denied = false;
   private closed = false;
   onState: ((s: AudioState) => void) | null = null;
   /** Called on dc.onopen to create the channel lazily; return null to abort. */
-  factory: (() => RTCDataChannel | null) | null = null;
+  factory: (() => Chan | null) | null = null;
 
   /**
    * The live audio as a MediaStreamTrack for consumers like the

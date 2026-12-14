@@ -1,6 +1,8 @@
 // Terminal panel over the or-term DataChannel (ADR-009 M4b). The host
 // answers binary frames with PTY bytes; text frames are the resize
-// request outbound and the term-denied notice inbound.
+// request outbound and the term-denied notice inbound. The channel may
+// be a relay-tunnel VirtualChan (ADR-010 amendment 3).
+import type { Chan } from "./chan";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -16,7 +18,7 @@ export function initialTermState(): TermState {
 }
 
 export class TermSession {
-  private dc: RTCDataChannel | null = null;
+  private dc: Chan | null = null;
   private term: Terminal | null = null;
   private fit: FitAddon | null = null;
   private resizeObs: ResizeObserver | null = null;
@@ -96,14 +98,15 @@ export class TermSession {
     this.emit({ open: true, denied: null, dead: false });
   }
 
-  private pcChannel(): RTCDataChannel | null {
+  private pcChannel(): Chan | null {
     // The session object hands us the factory via openOn; without it we
     // cannot create a channel.
     return this.factory?.() ?? null;
   }
 
-  /** Channel factory injected by App (pc.createDataChannel bound). */
-  factory: (() => RTCDataChannel | null) | null = null;
+  /** Channel factory injected by App (pc.createDataChannel or the relay
+   * tunnel bound). */
+  factory: (() => Chan | null) | null = null;
 
   private onControl(text: string) {
     try {

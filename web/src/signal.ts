@@ -95,6 +95,9 @@ export class Signal {
   onEnvelope: ((e: Envelope) => void) | null = null;
   /** Binary relay media chunk: raw frame bytes (already header-stripped). */
   onBinaryRelay: ((data: Uint8Array) => void) | null = null;
+  /** Chan-tunnel frame (flags=1, ADR-010 amendment 3): tag byte plus the
+   * payload — files/term/audio bytes through the same WebSocket. */
+  onChanRelay: ((tag: string, data: Uint8Array) => void) | null = null;
   onClose: (() => void) | null = null;
 
   connect(): Promise<void> {
@@ -124,10 +127,15 @@ export class Signal {
       };
       ws.onmessage = (ev) => {
         if (ev.data instanceof ArrayBuffer) {
-          // Binary relay frame: strip the 18-byte header and hand the
-          // chunk straight to the session — no JSON, no base64.
+          // Binary relay frame: [u8 version][u8 flags][16-byte sender id]
+          // [payload]. flags=0 is media (ADR-010 protocol 2), flags=1 is
+          // the side-channel tunnel (amendment 3): payload [tag][bytes].
           const frame = new Uint8Array(ev.data);
           if (frame.length < 18 || frame[0] !== 1) return; // unknown frame: drop
+          if (frame[1] === 1) {
+            this.onChanRelay?.(String.fromCharCode(frame[18]), frame.slice(19));
+            return;
+          }
           this.onBinaryRelay?.(frame.slice(18));
           return;
         }
@@ -165,6 +173,33 @@ export class Signal {
   /** One relay-transport envelope (ADR-010): input events, cursor, control. */
   relay(to: string, text: string) {
     this.emit({ v: PROTO, type: "relay", to, payload: { text } });
+  }
+
+  /** Chan-tagged relay envelope (amendment 3): side-channel control JSON. */
+  relayChan(to: string, tag: string, text: string) {
+    this.emit({ v: PROTO, type: "relay", to, payload: { ch: tag, text } });
+  }
+
+  /** Chan-flagged binary relay frame (amendment 3): side-channel bulk
+   * bytes — [version][flags=1][peer id][tag][data]. Only valid once the
+   * hub negotiated protocol 2 (channels open after the relay answer). */
+  binaryChan(to: string, tag: string, data: Uint8Array | ArrayBuffer) {
+    const payload = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const frame = new Uint8Array(19 + payload.length);
+    frame[0] = 1;
+    frame[1] = 1;
+    for (let i = 0; i < 16; i++) {
+      frame[2 + i] = parseInt(to.slice(i * 2, i * 2 + 2), 16);
+    }
+    frame[18] = tag.charCodeAt(0);
+    frame.set(payload, 19);
+    this.ws?.send(frame);
+  }
+
+  /** Bytes queued on the signaling socket: the tunnel's backpressure
+   * signal (the virtual channels' bufferedAmount). */
+  buffered(): number {
+    return this.ws?.bufferedAmount ?? 0;
   }
 
   ice(to: string, candidate: string) {

@@ -1,6 +1,9 @@
 // Controller side of the ADR-009 M4a file-transfer protocol on the
 // or-files DataChannel: JSON control envelopes (text frames) plus bare
 // 16 KiB payload chunks (binary frames). One transfer per direction.
+// The channel is an RTCDataChannel (p2p) or a relay-tunnel VirtualChan
+// (ADR-010 amendment 3) — both satisfy the Chan surface.
+import type { Chan } from "./chan";
 
 export type FileEntry = { name: string; size: number };
 
@@ -110,7 +113,7 @@ type Control = {
 };
 
 export class FileTransfer {
-  private dc: RTCDataChannel | null = null;
+  private dc: Chan | null = null;
   private seq = 0;
   // Upload in flight: id → payload + digest (chunk loop runs detached).
   private up: { id: string; name: string; buf: ArrayBuffer } | null = null;
@@ -120,7 +123,7 @@ export class FileTransfer {
   onState: ((s: FilesState) => void) | null = null;
   st: FilesState = initialFilesState();
 
-  attach(dc: RTCDataChannel) {
+  attach(dc: Chan) {
     this.dc = dc;
     dc.binaryType = "arraybuffer";
     dc.onopen = () => {
