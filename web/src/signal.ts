@@ -18,7 +18,7 @@ export type Envelope = {
   payload?: unknown;
 };
 
-const PROTO = 1;
+const PROTO = 2;
 
 function randomDeviceID(): string {
   const b = new Uint8Array(16);
@@ -32,7 +32,13 @@ export class Signal {
   private queue: Envelope[] = [];
   private registered = false;
   readonly deviceID = randomDeviceID();
+  /** Protocol the hub negotiated for this connection (welcome echo):
+   * >= 2 means relay media arrives as raw binary frames (18-byte header:
+   * version, flags, sender device id) instead of base64 JSON envelopes. */
+  relayBinary = false;
   onEnvelope: ((e: Envelope) => void) | null = null;
+  /** Binary relay media chunk: raw frame bytes (already header-stripped). */
+  onBinaryRelay: ((data: Uint8Array) => void) | null = null;
   onClose: (() => void) | null = null;
 
   connect(): Promise<void> {
@@ -40,6 +46,7 @@ export class Signal {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(`${proto}//${location.host}/ws`);
       this.ws = ws;
+      ws.binaryType = "arraybuffer";
       ws.onopen = () => {
         this.send({
           v: PROTO,
@@ -59,10 +66,20 @@ export class Signal {
         this.onClose?.();
       };
       ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          // Binary relay frame: strip the 18-byte header and hand the
+          // chunk straight to the session — no JSON, no base64.
+          const frame = new Uint8Array(ev.data);
+          if (frame.length < 18 || frame[0] !== 1) return; // unknown frame: drop
+          this.onBinaryRelay?.(frame.slice(18));
+          return;
+        }
         const e = JSON.parse(ev.data as string) as Envelope;
         if (e.type === "welcome") {
           this.registered = true;
-          for (const p of this.queue) this.send(p);
+          const p = e.payload as { proto?: number } | undefined;
+          this.relayBinary = (p?.proto ?? 1) >= 2;
+          for (const q of this.queue) this.send(q);
           this.queue = [];
           return;
         }

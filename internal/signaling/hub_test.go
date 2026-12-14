@@ -91,32 +91,42 @@ func (f *fakeRegistry) hasUpsert(id string) bool {
 }
 
 // fakeConn is a scriptable Conn for hub tests: pre-scripted reads via queue,
-// later reads via feed, all writes land in out.
+// later reads via feed, all writes land in out (envelopes) or binOut
+// (binary frames).
 type fakeConn struct {
 	mu        sync.Mutex
-	queue     []*Envelope
+	queue     []*Message
 	deadline  time.Time
-	feed      chan *Envelope
+	feed      chan *Message
 	out       chan *Envelope
+	binOut    chan []byte
 	closed    chan struct{}
 	closeOnce sync.Once
 }
 
 func newFakeConn() *fakeConn {
 	return &fakeConn{
-		feed:   make(chan *Envelope, 32),
+		feed:   make(chan *Message, 32),
 		out:    make(chan *Envelope, 64),
+		binOut: make(chan []byte, 64),
 		closed: make(chan struct{}),
 	}
 }
 
-func (f *fakeConn) ReadEnvelope() (*Envelope, error) {
+// queueEnvelope scripts one envelope read.
+func (f *fakeConn) queueEnvelope(envs ...*Envelope) {
+	for _, e := range envs {
+		f.queue = append(f.queue, &Message{Env: e})
+	}
+}
+
+func (f *fakeConn) Read() (*Message, error) {
 	f.mu.Lock()
 	if len(f.queue) > 0 {
-		env := f.queue[0]
+		m := f.queue[0]
 		f.queue = f.queue[1:]
 		f.mu.Unlock()
-		return env, nil
+		return m, nil
 	}
 	deadline := f.deadline
 	f.mu.Unlock()
@@ -126,8 +136,8 @@ func (f *fakeConn) ReadEnvelope() (*Envelope, error) {
 		timer = time.After(time.Until(deadline))
 	}
 	select {
-	case env := <-f.feed:
-		return env, nil
+	case m := <-f.feed:
+		return m, nil
 	case <-timer:
 		return nil, os.ErrDeadlineExceeded
 	case <-f.closed:
@@ -138,6 +148,15 @@ func (f *fakeConn) ReadEnvelope() (*Envelope, error) {
 func (f *fakeConn) WriteEnvelope(e *Envelope) error {
 	select {
 	case f.out <- e:
+		return nil
+	case <-f.closed:
+		return errors.New("connection closed")
+	}
+}
+
+func (f *fakeConn) WriteBinary(b []byte) error {
+	select {
+	case f.binOut <- b:
 		return nil
 	case <-f.closed:
 		return errors.New("connection closed")
@@ -225,8 +244,7 @@ func waitFor(t *testing.T, cond func() bool) {
 func TestHubHelloWelcome(t *testing.T) {
 	hub, _ := newTestHub(t)
 	fc := newFakeConn()
-	fc.queue = []*Envelope{helloEnv(RoleHost, testHostID)}
-
+	fc.queueEnvelope(helloEnv(RoleHost, testHostID))
 	done := make(chan struct{})
 	go func() {
 		hub.HandleConn(context.Background(), fc)
@@ -262,10 +280,9 @@ func TestHubRelayHostToController(t *testing.T) {
 	hub, met := newTestHub(t)
 
 	host := newFakeConn()
-	host.queue = []*Envelope{helloEnv(RoleHost, testHostID)}
+	host.queueEnvelope(helloEnv(RoleHost, testHostID))
 	ctrl := newFakeConn()
-	ctrl.queue = []*Envelope{helloEnv(RoleController, testCtrlID)}
-
+	ctrl.queueEnvelope(helloEnv(RoleController, testCtrlID))
 	go hub.HandleConn(context.Background(), host)
 	go hub.HandleConn(context.Background(), ctrl)
 
@@ -276,7 +293,7 @@ func TestHubRelayHostToController(t *testing.T) {
 	})
 
 	payload := MustPayload(map[string]string{"sdp": "fake-sdp"})
-	host.feed <- &Envelope{V: ProtoVersion, Type: TypeOffer, To: testCtrlID, Payload: payload}
+	host.feed <- &Message{Env: &Envelope{V: ProtoVersion, Type: TypeOffer, To: testCtrlID, Payload: payload}}
 
 	got := recvEnvelope(t, ctrl)
 	if got.Type != TypeOffer || got.From != testHostID {
@@ -293,15 +310,177 @@ func TestHubRelayHostToController(t *testing.T) {
 	_ = ctrl.Close()
 }
 
-func TestHubPeerOffline(t *testing.T) {
+// helloV1 is a protocol-1 hello: old agent build (no binary framing).
+func helloV1(role, id string) *Envelope {
+	env := helloEnv(role, id)
+	env.V = 1
+	var hp HelloPayload
+	if err := DecodePayload(env, &hp); err != nil {
+		panic(err)
+	}
+	hp.Proto = 1
+	env.Payload = MustPayload(hp)
+	return env
+}
+
+func TestHubBinaryRelayV2ToV2(t *testing.T) {
+	hub, met := newTestHub(t)
+
+	host := newFakeConn()
+	host.queueEnvelope(helloEnv(RoleHost, testHostID))
+	ctrl := newFakeConn()
+	ctrl.queueEnvelope(helloEnv(RoleController, testCtrlID))
+	go hub.HandleConn(context.Background(), host)
+	go hub.HandleConn(context.Background(), ctrl)
+
+	recvEnvelope(t, host) // welcome
+	recvEnvelope(t, ctrl)
+	waitFor(t, func() bool {
+		return hub.lookup(testHostID) != nil && hub.lookup(testCtrlID) != nil
+	})
+
+	payload := []byte("raw-chunk-bytes-\x00\x01\xff")
+	frame, err := EncodeBinaryRelay(testCtrlID, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host.feed <- &Message{Binary: true, Data: frame}
+
+	// The controller receives a binary frame with the header rewritten
+	// to the sender's id and the payload untouched.
+	var got []byte
+	select {
+	case got = <-ctrl.binOut:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for binary frame")
+	}
+	peer, chunk, err := DecodeBinaryRelay(got)
+	if err != nil {
+		t.Fatalf("decode forwarded frame: %v", err)
+	}
+	if peer != testHostID {
+		t.Fatalf("forwarded header carries %q, want sender id %q", peer, testHostID)
+	}
+	if string(chunk) != string(payload) {
+		t.Fatal("payload must be forwarded verbatim")
+	}
+	if met.Snapshot().Messages.RelayedTotal != 1 {
+		t.Fatalf("relayed counter = %d", met.Snapshot().Messages.RelayedTotal)
+	}
+
+	_ = host.Close()
+	_ = ctrl.Close()
+}
+
+func TestHubBinaryRelayToV1Controller(t *testing.T) {
+	hub, _ := newTestHub(t)
+
+	host := newFakeConn()
+	host.queueEnvelope(helloEnv(RoleHost, testHostID)) // v2 sender
+	ctrl := newFakeConn()
+	ctrl.queueEnvelope(helloV1(RoleController, testCtrlID))
+	go hub.HandleConn(context.Background(), host)
+	go hub.HandleConn(context.Background(), ctrl)
+
+	recvEnvelope(t, host)
+	recvEnvelope(t, ctrl)
+	waitFor(t, func() bool {
+		return hub.lookup(testHostID) != nil && hub.lookup(testCtrlID) != nil
+	})
+
+	payload := []byte("chunk-for-an-old-peer")
+	frame, _ := EncodeBinaryRelay(testCtrlID, payload)
+	host.feed <- &Message{Binary: true, Data: frame}
+
+	// The v1 controller must get exactly the envelope shape it always
+	// knew: type relay, from set, base64 data payload.
+	got := recvEnvelope(t, ctrl)
+	if got.Type != TypeRelay || got.From != testHostID {
+		t.Fatalf("bad bridged envelope: %+v", got)
+	}
+	var rp RelayPayload
+	if err := DecodePayload(got, &rp); err != nil {
+		t.Fatalf("decode bridged payload: %v", err)
+	}
+	raw, err := base64.StdEncoding.DecodeString(rp.Data)
+	if err != nil || string(raw) != string(payload) {
+		t.Fatalf("bridged payload mismatch (err %v)", err)
+	}
+
+	_ = host.Close()
+	_ = ctrl.Close()
+}
+
+func TestHubBinaryFromV1SenderRejected(t *testing.T) {
+	hub, met := newTestHub(t)
+
+	host := newFakeConn()
+	host.queueEnvelope(helloV1(RoleHost, testHostID))
+	ctrl := newFakeConn()
+	ctrl.queueEnvelope(helloEnv(RoleController, testCtrlID))
+	go hub.HandleConn(context.Background(), host)
+	go hub.HandleConn(context.Background(), ctrl)
+
+	recvEnvelope(t, host)
+	recvEnvelope(t, ctrl)
+	waitFor(t, func() bool {
+		return hub.lookup(testHostID) != nil && hub.lookup(testCtrlID) != nil
+	})
+
+	frame, _ := EncodeBinaryRelay(testCtrlID, []byte("junk"))
+	host.feed <- &Message{Binary: true, Data: frame}
+
+	got := recvEnvelope(t, host)
+	var ep ErrorPayload
+	if err := DecodePayload(got, &ep); err != nil || ep.Code != CodeBadPayload {
+		t.Fatalf("expected bad-payload, got %+v (err %v)", ep, err)
+	}
+	if met.Snapshot().Messages.RelayErrorsTotal != 1 {
+		t.Fatal("relay error must be counted")
+	}
+
+	_ = host.Close()
+	_ = ctrl.Close()
+}
+
+func TestHubBinaryMalformed(t *testing.T) {
 	hub, met := newTestHub(t)
 	host := newFakeConn()
-	host.queue = []*Envelope{helloEnv(RoleHost, testHostID)}
+	host.queueEnvelope(helloEnv(RoleHost, testHostID))
 	go hub.HandleConn(context.Background(), host)
 	recvEnvelope(t, host)
 	waitFor(t, func() bool { return hub.lookup(testHostID) != nil })
 
-	host.feed <- &Envelope{V: ProtoVersion, Type: TypeICE, To: testPeerID}
+	// Short frame and wrong frame version both bounce with an error.
+	host.feed <- &Message{Binary: true, Data: []byte{1, 2, 3}}
+	got := recvEnvelope(t, host)
+	var ep ErrorPayload
+	if err := DecodePayload(got, &ep); err != nil || ep.Code != CodeBadPayload {
+		t.Fatalf("short frame: expected bad-payload, got %+v (err %v)", ep, err)
+	}
+	frame, _ := EncodeBinaryRelay(testCtrlID, []byte("x"))
+	frame[0] = 99
+	host.feed <- &Message{Binary: true, Data: frame}
+	got = recvEnvelope(t, host)
+	if err := DecodePayload(got, &ep); err != nil || ep.Code != CodeBadPayload {
+		t.Fatalf("bad version: expected bad-payload, got %+v (err %v)", ep, err)
+	}
+	if met.Snapshot().Messages.RelayErrorsTotal != 2 {
+		t.Fatalf("relay errors = %d, want 2", met.Snapshot().Messages.RelayErrorsTotal)
+	}
+
+	_ = host.Close()
+}
+
+func TestHubPeerOffline(t *testing.T) {
+	hub, met := newTestHub(t)
+	host := newFakeConn()
+	host.queueEnvelope(helloEnv(RoleHost, testHostID))
+	go hub.HandleConn(context.Background(), host)
+	recvEnvelope(t, host)
+	waitFor(t, func() bool { return hub.lookup(testHostID) != nil })
+
+	host.feed <- &Message{Env: &Envelope{V: ProtoVersion, Type: TypeICE, To: testPeerID}}
 	got := recvEnvelope(t, host)
 	if got.Type != TypeError {
 		t.Fatalf("expected error, got %q", got.Type)
@@ -323,12 +502,12 @@ func TestHubPeerOffline(t *testing.T) {
 func TestHubUnknownTypeRejected(t *testing.T) {
 	hub, _ := newTestHub(t)
 	host := newFakeConn()
-	host.queue = []*Envelope{helloEnv(RoleHost, testHostID)}
+	host.queueEnvelope(helloEnv(RoleHost, testHostID))
 	go hub.HandleConn(context.Background(), host)
 	recvEnvelope(t, host)
 	waitFor(t, func() bool { return hub.lookup(testHostID) != nil })
 
-	host.feed <- &Envelope{V: ProtoVersion, Type: "bogus"}
+	host.feed <- &Message{Env: &Envelope{V: ProtoVersion, Type: "bogus"}}
 	got := recvEnvelope(t, host)
 	var ep ErrorPayload
 	if err := DecodePayload(got, &ep); err != nil || ep.Code != CodeUnknownType {
@@ -341,12 +520,12 @@ func TestHubUnknownTypeRejected(t *testing.T) {
 func TestHubSecondHelloRejected(t *testing.T) {
 	hub, _ := newTestHub(t)
 	host := newFakeConn()
-	host.queue = []*Envelope{helloEnv(RoleHost, testHostID)}
+	host.queueEnvelope(helloEnv(RoleHost, testHostID))
 	go hub.HandleConn(context.Background(), host)
 	recvEnvelope(t, host)
 	waitFor(t, func() bool { return hub.lookup(testHostID) != nil })
 
-	host.feed <- helloEnv(RoleHost, testHostID)
+	host.feed <- &Message{Env: helloEnv(RoleHost, testHostID)}
 	got := recvEnvelope(t, host)
 	var ep ErrorPayload
 	if err := DecodePayload(got, &ep); err != nil || ep.Code != CodeBadPayload {
@@ -359,11 +538,11 @@ func TestHubSecondHelloRejected(t *testing.T) {
 func TestHubUnsupportedVersion(t *testing.T) {
 	hub, _ := newTestHub(t)
 	fc := newFakeConn()
-	fc.queue = []*Envelope{{
+	fc.queueEnvelope(&Envelope{
 		V:       99,
 		Type:    TypeHello,
 		Payload: MustPayload(HelloPayload{Role: RoleHost, DeviceID: testHostID, Proto: ProtoVersion}),
-	}}
+	})
 	go hub.HandleConn(context.Background(), fc)
 
 	got := recvEnvelope(t, fc)
@@ -401,10 +580,9 @@ func TestHubDeviceConflictReplacesSession(t *testing.T) {
 	hub, _ := newTestHub(t)
 
 	a := newFakeConn()
-	a.queue = []*Envelope{helloEnv(RoleHost, testHostID)}
+	a.queueEnvelope(helloEnv(RoleHost, testHostID))
 	b := newFakeConn()
-	b.queue = []*Envelope{helloEnv(RoleHost, testHostID)}
-
+	b.queueEnvelope(helloEnv(RoleHost, testHostID))
 	go hub.HandleConn(context.Background(), a)
 	recvEnvelope(t, a)
 	waitFor(t, func() bool { return hub.lookup(testHostID) != nil })
@@ -435,7 +613,7 @@ func runHostHandshake(t *testing.T, reg *fakeRegistry, key ed25519.PrivateKey, i
 	hub, _ := newTestHub(t)
 	hub.store = reg
 	fc := newFakeConn()
-	fc.queue = []*Envelope{helloEnv(RoleHost, id)}
+	fc.queueEnvelope(helloEnv(RoleHost, id))
 	go hub.HandleConn(context.Background(), fc)
 	w := recvEnvelope(t, fc)
 	if w.Type != TypeWelcome {
@@ -474,7 +652,7 @@ func TestHubChallengeAuthAccepted(t *testing.T) {
 		t.Fatalf("challenge %q must be 32-byte hex", wp.Challenge)
 	}
 	// The hub now waits for the auth envelope.
-	fc.feed <- authEnv(testHostID, wp.Challenge, hostKey)
+	fc.feed <- &Message{Env: authEnv(testHostID, wp.Challenge, hostKey)}
 	waitFor(t, func() bool { return reg.hasUpsert(testHostID) })
 	select {
 	case e := <-fc.out:
@@ -489,7 +667,7 @@ func TestHubBadSignatureRejected(t *testing.T) {
 	_ = reg.SetDevicePubKey(context.Background(), testHostID, hostKey.Public().(ed25519.PublicKey))
 	fc, wp := runHostHandshake(t, reg, hostKey, testHostID)
 	// Sign with the WRONG key (peer's).
-	fc.feed <- authEnv(testHostID, wp.Challenge, peerKey)
+	fc.feed <- &Message{Env: authEnv(testHostID, wp.Challenge, peerKey)}
 	e := recvEnvelope(t, fc)
 	if e.Type != TypeError {
 		t.Fatalf("expected error, got %q", e.Type)
@@ -518,7 +696,7 @@ func TestHubKeyMismatchRejected(t *testing.T) {
 	hub, _ := newTestHub(t)
 	hub.store = reg
 	fc := newFakeConn()
-	fc.queue = []*Envelope{helloEnv(RoleHost, testHostID)}
+	fc.queueEnvelope(helloEnv(RoleHost, testHostID))
 	go hub.HandleConn(context.Background(), fc)
 	e := recvEnvelope(t, fc)
 	if e.Type != TypeError {
@@ -547,7 +725,7 @@ func TestHubControllerWithPubkeyRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	hp.PubKey = pubB64(hostKey)
-	fc.queue = []*Envelope{{V: ProtoVersion, Type: TypeHello, Payload: MustPayload(hp)}}
+	fc.queueEnvelope(&Envelope{V: ProtoVersion, Type: TypeHello, Payload: MustPayload(hp)})
 	go hub.HandleConn(context.Background(), fc)
 	e := recvEnvelope(t, fc)
 	if e.Type != TypeError {

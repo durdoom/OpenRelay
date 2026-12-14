@@ -51,6 +51,7 @@ type recorder struct {
 	ice     chan signaling.ICESignalPayload
 	ctrl    chan signaling.CtrlPayload
 	relay   chan signaling.RelayPayload
+	binary  chan []byte
 }
 
 func newRecorder(t *testing.T) *recorder {
@@ -60,6 +61,7 @@ func newRecorder(t *testing.T) *recorder {
 		ice:     make(chan signaling.ICESignalPayload, 64),
 		ctrl:    make(chan signaling.CtrlPayload, 16),
 		relay:   make(chan signaling.RelayPayload, 4096),
+		binary:  make(chan []byte, 4096),
 	}
 }
 
@@ -76,6 +78,14 @@ func (r *recorder) reply(typ string, payload any) error {
 	default:
 		r.t.Errorf("unexpected reply payload type %T", payload)
 	}
+	return nil
+}
+
+// replyBinary records raw binary relay chunks (protocol 2 sender path).
+func (r *recorder) replyBinary(data []byte) error {
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	r.binary <- cp
 	return nil
 }
 
@@ -98,7 +108,7 @@ func TestSessionNoWedgeAfterFailedICE(t *testing.T) {
 	offer := loopbackOffer(t)
 
 	// First session: accepted, but its channel never opens and ICE dies.
-	go mgr.HandleOffer("ctrl-1", signaling.OfferPayload{SDP: offer.SDP, Password: "pw"}, rec.reply)
+	go mgr.HandleOffer("ctrl-1", signaling.OfferPayload{SDP: offer.SDP, Password: "pw"}, session.Sender{Reply: rec.reply})
 	select {
 	case <-rec.answers:
 	case <-rec.ctrl:
@@ -111,7 +121,7 @@ func TestSessionNoWedgeAfterFailedICE(t *testing.T) {
 
 	// The manager must still answer: run the second offer on a goroutine
 	// so a regression (mu wedged) fails via timeout, not test deadlock.
-	go mgr.HandleOffer("ctrl-2", signaling.OfferPayload{SDP: offer.SDP, Password: "pw"}, rec.reply)
+	go mgr.HandleOffer("ctrl-2", signaling.OfferPayload{SDP: offer.SDP, Password: "pw"}, session.Sender{Reply: rec.reply})
 	select {
 	case <-rec.answers:
 	case <-rec.ctrl:
@@ -197,7 +207,7 @@ func TestSessionLoopback(t *testing.T) {
 	}
 	offer = *offerPC.LocalDescription()
 
-	go mgr.HandleOffer("ctrl-1", signaling.OfferPayload{SDP: offer.SDP, Password: "loop-pw"}, rec.reply)
+	go mgr.HandleOffer("ctrl-1", signaling.OfferPayload{SDP: offer.SDP, Password: "loop-pw"}, session.Sender{Reply: rec.reply})
 
 	// The answer must arrive.
 	var answer signaling.AnswerPayload
@@ -290,7 +300,7 @@ func TestSessionBadPassword(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		mgr.HandleOffer("ctrl-2", signaling.OfferPayload{SDP: offer.SDP, Password: "wrong-pw"}, rec.reply)
+		mgr.HandleOffer("ctrl-2", signaling.OfferPayload{SDP: offer.SDP, Password: "wrong-pw"}, session.Sender{Reply: rec.reply})
 	}()
 
 	select {
@@ -343,7 +353,7 @@ func TestSessionPasswordExact(t *testing.T) {
 		t.Fatal(err)
 	}
 	offer = *pc.LocalDescription()
-	go mgr.HandleOffer("ctrl-3", signaling.OfferPayload{SDP: offer.SDP, Password: "s3cret pw"}, rec.reply)
+	go mgr.HandleOffer("ctrl-3", signaling.OfferPayload{SDP: offer.SDP, Password: "s3cret pw"}, session.Sender{Reply: rec.reply})
 	select {
 	case a := <-rec.answers:
 		if a.SDP == "" {
@@ -388,7 +398,7 @@ func TestSessionOfferBudget(t *testing.T) {
 	// Budget is 6; the next two must be rate-limited without hashing.
 	var rateLimited int
 	for i := 0; i < 8; i++ {
-		mgr.HandleOffer("flood-ctrl", signaling.OfferPayload{SDP: offer.SDP, Password: "nope"}, rec.reply)
+		mgr.HandleOffer("flood-ctrl", signaling.OfferPayload{SDP: offer.SDP, Password: "nope"}, session.Sender{Reply: rec.reply})
 	}
 	// Drain ctrl events asynchronously recorded by rec: count reasons.
 	close(rec.ctrl)
@@ -678,7 +688,7 @@ func loopback(t *testing.T, cfg session.Config, extra []string) (*webrtc.PeerCon
 	}
 	offer = *pc.LocalDescription()
 
-	go mgr.HandleOffer("ctrl-in", signaling.OfferPayload{SDP: offer.SDP, Password: "pw-1234"}, rec.reply)
+	go mgr.HandleOffer("ctrl-in", signaling.OfferPayload{SDP: offer.SDP, Password: "pw-1234"}, session.Sender{Reply: rec.reply})
 	select {
 	case a := <-rec.answers:
 		if err := pc.SetRemoteDescription(webrtc.SessionDescription{
@@ -792,7 +802,7 @@ func TestRelaySessionStreamsAndAcceptsInput(t *testing.T) {
 	go mgr.HandleOffer("ctrl-r", signaling.OfferPayload{
 		Password:  "pw",
 		Transport: signaling.TransportRelay,
-	}, rec.reply)
+	}, session.Sender{Reply: rec.reply})
 
 	// The answer carries transport=relay and no SDP.
 	select {
@@ -853,13 +863,68 @@ func TestRelaySessionStreamsAndAcceptsInput(t *testing.T) {
 	go mgr.HandleOffer("ctrl-r2", signaling.OfferPayload{
 		Password:  "pw",
 		Transport: signaling.TransportRelay,
-	}, rec.reply)
+	}, session.Sender{Reply: rec.reply})
 	select {
 	case <-rec.answers:
 	case <-time.After(5 * time.Second):
 		t.Fatal("manager wedged: no answer after dropped relay session")
 	}
 	mgr.Drop("ctrl-r2")
+}
+
+// TestRelayBinaryFraming: when the hub negotiated protocol 2 the session
+// sends media chunks through Sender.ReplyBinary — raw chunk bytes with no
+// base64 and no JSON envelope. Reassembling the raw chunks must yield a
+// decodable jpeg, proving the bytes are the frame payload verbatim.
+func TestRelayBinaryFraming(t *testing.T) {
+	rec := newRecorder(t)
+	hash, err := passcred.Hash("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := session.NewManager(session.Config{
+		PasswordHash: hash,
+		Source:       &stubSource{},
+		Mode:         signaling.ModeManaged,
+	})
+
+	go mgr.HandleOffer("ctrl-bin", signaling.OfferPayload{
+		Password:  "pw",
+		Transport: signaling.TransportRelay,
+	}, session.Sender{Reply: rec.reply, ReplyBinary: rec.replyBinary})
+
+	select {
+	case <-rec.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay answer")
+	}
+
+	reasm := frames.NewReassembler()
+	deadline := time.After(15 * time.Second)
+	for {
+		var chunk []byte
+		select {
+		case chunk = <-rec.binary:
+		case rp := <-rec.relay:
+			// Cursor/input text still rides JSON envelopes; a Data
+			// envelope would mean a chunk fell back to base64.
+			if rp.Data != "" {
+				t.Fatal("media chunk traveled as base64 JSON despite binary sender")
+			}
+			continue
+		case <-deadline:
+			t.Fatal("no binary relay chunk received")
+		}
+		frame, err := reasm.Feed(chunk)
+		if err != nil || frame == nil {
+			continue
+		}
+		if _, err := jpeg.Decode(bytes.NewReader(frame)); err != nil {
+			t.Fatalf("reassembled binary frame is not a jpeg: %v", err)
+		}
+		break
+	}
+	mgr.Drop("ctrl-bin")
 }
 
 // TestRelayPeerOfflineDropsSession: the first peer-offline error for the
@@ -882,7 +947,7 @@ func TestRelayPeerOfflineDropsSession(t *testing.T) {
 	go mgr.HandleOffer("ctrl-po", signaling.OfferPayload{
 		Password:  "pw",
 		Transport: signaling.TransportRelay,
-	}, rec.reply)
+	}, session.Sender{Reply: rec.reply})
 	select {
 	case <-rec.answers:
 	case <-time.After(5 * time.Second):
@@ -963,7 +1028,7 @@ func TestRelayInputTimestampEcho(t *testing.T) {
 	go mgr.HandleOffer("ctrl-ts", signaling.OfferPayload{
 		Password:  "pw",
 		Transport: signaling.TransportRelay,
-	}, rec.reply)
+	}, session.Sender{Reply: rec.reply})
 	select {
 	case <-rec.answers:
 	case <-time.After(5 * time.Second):
@@ -1010,7 +1075,7 @@ func TestRelayPerfEnvelope(t *testing.T) {
 	go mgr.HandleOffer("ctrl-perf", signaling.OfferPayload{
 		Password:  "pw",
 		Transport: signaling.TransportRelay,
-	}, rec.reply)
+	}, session.Sender{Reply: rec.reply})
 	select {
 	case <-rec.answers:
 	case <-time.After(5 * time.Second):
@@ -1114,7 +1179,7 @@ func TestRelayClipboardSetAndFetch(t *testing.T) {
 	go mgr.HandleOffer("ctrl-cb", signaling.OfferPayload{
 		Password:  "pw",
 		Transport: signaling.TransportRelay,
-	}, rec.reply)
+	}, session.Sender{Reply: rec.reply})
 	select {
 	case <-rec.answers:
 	case <-time.After(5 * time.Second):
@@ -1190,7 +1255,7 @@ func TestRelayKeyframeRequestShipsStaticFrame(t *testing.T) {
 	go mgr.HandleOffer("ctrl-kf", signaling.OfferPayload{
 		Password:  "pw",
 		Transport: signaling.TransportRelay,
-	}, rec.reply)
+	}, session.Sender{Reply: rec.reply})
 	select {
 	case <-rec.answers:
 	case <-time.After(5 * time.Second):
@@ -1245,7 +1310,7 @@ func TestRelayKeyframeBurstBoostsEncoder(t *testing.T) {
 	go mgr.HandleOffer("ctrl-kf", signaling.OfferPayload{
 		Password:  "pw",
 		Transport: signaling.TransportRelay,
-	}, rec.reply)
+	}, session.Sender{Reply: rec.reply})
 	select {
 	case <-rec.answers:
 	case <-time.After(5 * time.Second):
@@ -1307,7 +1372,7 @@ func TestRelayInputWakesCapture(t *testing.T) {
 	go mgr.HandleOffer("ctrl-wake", signaling.OfferPayload{
 		Password:  "pw",
 		Transport: signaling.TransportRelay,
-	}, rec.reply)
+	}, session.Sender{Reply: rec.reply})
 	select {
 	case <-rec.answers:
 	case <-time.After(5 * time.Second):

@@ -577,7 +577,7 @@ func (h *Host) handleOffer(ctx context.Context, from string, env *signaling.Enve
 		return
 	}
 	if mgr := h.currentManager(); mgr != nil {
-		mgr.HandleOffer(from, op, reply)
+		mgr.HandleOffer(from, op, session.Sender{Reply: reply})
 		return
 	}
 
@@ -610,7 +610,7 @@ func (h *Host) handleOffer(ctx context.Context, from string, env *signaling.Enve
 		denySession(reply, "declined")
 		return
 	}
-	mgr.HandleOffer(from, op, reply)
+	mgr.HandleOffer(from, op, session.Sender{Reply: reply})
 }
 
 // answerChallenge signs the server challenge exactly like the desktop
@@ -694,12 +694,15 @@ func readLoop(conn signaling.Conn) (<-chan *signaling.Envelope, <-chan error) {
 	errCh := make(chan error, 1)
 	go func() {
 		for {
-			env, err := conn.ReadEnvelope()
+			msg, err := conn.Read()
 			if err != nil {
 				errCh <- err
 				return
 			}
-			envCh <- env
+			if msg.Binary {
+				continue // inbound binary is reserved; never fatal
+			}
+			envCh <- msg.Env
 		}
 	}()
 	return envCh, errCh

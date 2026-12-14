@@ -127,6 +127,7 @@ export function App() {
     sessionRef.current = session;
 
     sig.onEnvelope = (e) => session.onEnvelope(e);
+    sig.onBinaryRelay = (data) => session.onBinaryRelay(data);
 
     try {
       await sig.connect();
@@ -944,6 +945,14 @@ class ActiveSession {
     } catch {
       /* already failed */
     }
+  }
+
+  // Binary relay media (protocol 2, ADR-010): the hub already stripped
+  // the routing header; the chunk goes straight to the frame pipeline —
+  // no JSON, no base64.
+  onBinaryRelay(data: Uint8Array) {
+    if (this.stopped) return;
+    this.onMediaChunk(data);
   }
 
   onEnvelope(e: Envelope) {

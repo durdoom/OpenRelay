@@ -15,7 +15,67 @@ import (
 )
 
 // ProtoVersion is the signaling protocol version implemented here.
-const ProtoVersion = 1
+// Version 2 adds binary relay frames (raw media bytes instead of the
+// base64 JSON envelopes); hello/welcome negotiate it — a version 1 peer
+// keeps working unchanged, and the hub bridges the two on relay media.
+const ProtoVersion = 2
+
+// MinProtoVersion is the oldest peer protocol this build talks to.
+const MinProtoVersion = 1
+
+// Binary relay frames (protocol 2): raw WS binary frames carrying relay
+// media chunks, replacing the base64 JSON envelopes on the hottest path
+// (agent → controller video, ADR-010). Layout:
+//
+//	[0]      frame version (BinaryRelayVersion)
+//	[1]      flags, reserved (0)
+//	[2..17]  peer device id, raw 16 bytes (the 32-hex id decoded)
+//	[18..]   payload, verbatim relay chunk bytes
+//
+// The hub reads the destination from the header on the way in and
+// rewrites it to the sender's id on the way out, so the receiver learns
+// the peer without an envelope. A v1 receiver gets the payload wrapped
+// in the classic JSON relay envelope instead.
+const (
+	BinaryRelayVersion = 1
+	BinaryRelayHeader  = 18
+)
+
+// EncodeBinaryRelay builds one binary relay frame addressed to deviceID.
+func EncodeBinaryRelay(deviceID string, payload []byte) ([]byte, error) {
+	dst, err := decodeDeviceID(deviceID)
+	if err != nil {
+		return nil, err
+	}
+	frame := make([]byte, BinaryRelayHeader+len(payload))
+	frame[0] = BinaryRelayVersion
+	frame[1] = 0 // flags, reserved
+	copy(frame[2:], dst)
+	copy(frame[BinaryRelayHeader:], payload)
+	return frame, nil
+}
+
+// DecodeBinaryRelay parses one binary relay frame into the peer device
+// id (hex) and the payload slice (aliased into frame — copy if it must
+// outlive it).
+func DecodeBinaryRelay(frame []byte) (string, []byte, error) {
+	if len(frame) < BinaryRelayHeader {
+		return "", nil, fmt.Errorf("binary relay frame too short: %d", len(frame))
+	}
+	if frame[0] != BinaryRelayVersion {
+		return "", nil, fmt.Errorf("binary relay frame version %d", frame[0])
+	}
+	id := hex.EncodeToString(frame[2:BinaryRelayHeader])
+	return id, frame[BinaryRelayHeader:], nil
+}
+
+// decodeDeviceID converts the 32-hex device id to its raw 16 bytes.
+func decodeDeviceID(id string) ([]byte, error) {
+	if !deviceIDRe.MatchString(id) {
+		return nil, fmt.Errorf("device id %q is not 32 hex chars", id)
+	}
+	return hex.DecodeString(id)
+}
 
 // MaxMessageBytes caps a single envelope on the wire.
 const MaxMessageBytes = 1 << 20 // 1 MiB
@@ -209,8 +269,11 @@ func ValidateHello(h *HelloPayload) error {
 	if !deviceIDRe.MatchString(h.DeviceID) {
 		return errors.New("device_id must be 32 lowercase hex chars")
 	}
-	if h.Proto != ProtoVersion {
-		return fmt.Errorf("proto %d must equal supported version %d", h.Proto, ProtoVersion)
+	// Protocol negotiation (binary relay framing): a peer announces the
+	// newest version it speaks; anything between MinProtoVersion and
+	// ProtoVersion is accepted, so version 1 peers keep connecting.
+	if h.Proto < MinProtoVersion || h.Proto > ProtoVersion {
+		return fmt.Errorf("proto %d not supported, want %d..%d", h.Proto, MinProtoVersion, ProtoVersion)
 	}
 	if !ValidMode(h.Mode) {
 		return fmt.Errorf("mode %q must be %q or %q", h.Mode, ModeManaged, ModeAssisted)

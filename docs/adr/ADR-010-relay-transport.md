@@ -77,3 +77,25 @@ parser; p2p and relay sessions share the whole downstream pipeline.
   both peers and browsers, and it relays through the same hub anyway.
   The WS relay achieves the same fallback with the transport we
   already trust and run.
+
+## Amendment (2026-12-14): binary relay framing, protocol 2
+
+The base64 JSON envelopes carried every video chunk — +33% wire bytes
+plus JSON encode/decode at the hub and both peers on the hottest path.
+Protocol 2 replaces them for media with raw binary WS frames:
+
+    [u8 frame version = 1][u8 flags = 0][16-byte peer device id][payload]
+
+- Negotiation: the hello `proto` field accepts 1..2 (`ProtoVersion` is
+  now 2). The welcome echoes the negotiated version; a sender uses
+  binary frames iff its connection negotiated 2. Senders never learn
+  the receiver's version — the hub bridges: to a v2 receiver it
+  forwards the frame with the header rewritten to the sender's id; to
+  a v1 receiver it wraps the payload in the classic base64 relay
+  envelope. Old agents and old browsers keep working unchanged.
+- Direction: media flows agent → controller only (input/cursor/actions
+  stay small JSON relay envelopes). A v1 sender cannot inject binary
+  frames (the hub rejects them with an error envelope); inbound binary
+  frames at an agent are dropped, never fatal.
+- The 1 MiB read cap (ADR-001) applies to binary frames too.
+

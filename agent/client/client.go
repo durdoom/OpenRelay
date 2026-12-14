@@ -60,6 +60,10 @@ type Options struct {
 type Client struct {
 	opts Options
 	log  *slog.Logger
+	// relayBinary is set when the hub negotiated protocol 2 for this
+	// connection (welcome Proto): relay media then goes out as raw
+	// binary frames instead of base64 JSON envelopes. Reset per session.
+	relayBinary bool
 }
 
 // New builds a client, filling in defaults for nil fields.
@@ -85,6 +89,10 @@ func New(opts Options) *Client {
 type lockedSender struct {
 	conn signaling.Conn
 	mu   sync.Mutex
+	// relayBinary mirrors the client's negotiated flag at sender build
+	// time: binary relay media is offered to the session manager only
+	// when the hub speaks protocol 2.
+	relayBinary bool
 }
 
 func (s *lockedSender) send(env *signaling.Envelope) error {
@@ -102,6 +110,24 @@ func (s *lockedSender) reply(to string) session.Reply {
 			To:      to,
 			Payload: signaling.MustPayload(payload),
 		})
+	}
+}
+
+// replyBinary builds the binary media sender bound to one peer: raw
+// relay frames with no JSON or base64 on the path (protocol 2). nil
+// when the hub predates binary framing — callers fall back to JSON.
+func (s *lockedSender) replyBinary(to string) func([]byte) error {
+	if !s.relayBinary {
+		return nil
+	}
+	return func(data []byte) error {
+		frame, err := signaling.EncodeBinaryRelay(to, data)
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.conn.WriteBinary(frame)
 	}
 }
 
@@ -160,7 +186,7 @@ func (c *Client) session(ctx context.Context) error {
 	}
 
 	envCh, errCh := startReader(conn)
-	sender := &lockedSender{conn: conn}
+	sender := &lockedSender{conn: conn, relayBinary: c.relayBinary}
 
 	select {
 	case <-ctx.Done():
@@ -174,6 +200,11 @@ func (c *Client) session(ctx context.Context) error {
 			if err := signaling.DecodePayload(env, &wp); err != nil {
 				return fmt.Errorf("welcome payload: %w", err)
 			}
+			// Binary relay frames need the hub on protocol 2; the
+			// welcome echoes the negotiated version. The sender was
+			// built before the welcome, so refresh its flag too.
+			c.relayBinary = wp.Proto >= 2
+			sender.relayBinary = c.relayBinary
 			// Device authentication (ADR-005): sign the challenge.
 			if wp.Challenge != "" {
 				msg := signaling.AuthMessage(wp.DeviceID, wp.Challenge)
@@ -235,7 +266,10 @@ func (c *Client) handle(sender *lockedSender, env *signaling.Envelope) {
 			c.log.Warn("bad offer payload", "from", env.From, "err", err)
 			return
 		}
-		c.opts.Manager.HandleOffer(env.From, op, sender.reply(env.From))
+		c.opts.Manager.HandleOffer(env.From, op, session.Sender{
+			Reply:       sender.reply(env.From),
+			ReplyBinary: sender.replyBinary(env.From),
+		})
 	case signaling.TypeICE:
 		if c.opts.Manager == nil {
 			return
@@ -288,12 +322,19 @@ func startReader(conn signaling.Conn) (<-chan *signaling.Envelope, <-chan error)
 	errCh := make(chan error, 1)
 	go func() {
 		for {
-			env, err := conn.ReadEnvelope()
+			msg, err := conn.Read()
 			if err != nil {
 				errCh <- err
 				return
 			}
-			envCh <- env
+			if msg.Binary {
+				// Relay media flows agent → controller only (ADR-010);
+				// an inbound binary frame would be controller→agent
+				// media, which v1 reserved. Log and drop — never let a
+				// frame kill the connection.
+				continue
+			}
+			envCh <- msg.Env
 		}
 	}()
 	return envCh, errCh

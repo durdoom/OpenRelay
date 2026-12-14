@@ -16,28 +16,29 @@ import (
 )
 
 // pipeConn is an in-memory signaling.Conn (same shape as the agent
-// client tests): writes land in the peer's inbox.
+// client tests): writes land in the peer's inbox. Binary frames carry
+// through the same channel.
 type pipeConn struct {
-	in     chan *signaling.Envelope
-	out    chan *signaling.Envelope
+	in     chan *signaling.Message
+	out    chan *signaling.Message
 	closed chan struct{}
 	once   sync.Once
 }
 
 func newPipe() (a, b *pipeConn) {
-	a = &pipeConn{in: make(chan *signaling.Envelope, 32), closed: make(chan struct{})}
-	b = &pipeConn{in: make(chan *signaling.Envelope, 32), closed: make(chan struct{})}
+	a = &pipeConn{in: make(chan *signaling.Message, 32), closed: make(chan struct{})}
+	b = &pipeConn{in: make(chan *signaling.Message, 32), closed: make(chan struct{})}
 	a.out, b.out = b.in, a.in
 	return a, b
 }
 
-func (p *pipeConn) ReadEnvelope() (*signaling.Envelope, error) {
+func (p *pipeConn) Read() (*signaling.Message, error) {
 	select {
-	case env, ok := <-p.in:
+	case m, ok := <-p.in:
 		if !ok {
 			return nil, errors.New("closed")
 		}
-		return env, nil
+		return m, nil
 	case <-p.closed:
 		return nil, errors.New("closed")
 	}
@@ -45,7 +46,16 @@ func (p *pipeConn) ReadEnvelope() (*signaling.Envelope, error) {
 
 func (p *pipeConn) WriteEnvelope(e *signaling.Envelope) error {
 	select {
-	case p.out <- e:
+	case p.out <- &signaling.Message{Env: e}:
+		return nil
+	case <-p.closed:
+		return errors.New("closed")
+	}
+}
+
+func (p *pipeConn) WriteBinary(b []byte) error {
+	select {
+	case p.out <- &signaling.Message{Binary: true, Data: b}:
 		return nil
 	case <-p.closed:
 		return errors.New("closed")
@@ -135,8 +145,8 @@ func newTestHost(t *testing.T, serverConn *pipeConn) (*Host, *testListener) {
 func mustRead(t *testing.T, conn *pipeConn) *signaling.Envelope {
 	t.Helper()
 	select {
-	case env := <-conn.in:
-		return env
+	case m := <-conn.in:
+		return m.Env
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for server envelope")
 		return nil
@@ -150,9 +160,9 @@ func mustReadType(t *testing.T, conn *pipeConn, typ string) *signaling.Envelope 
 	deadline := time.After(3 * time.Second)
 	for {
 		select {
-		case env := <-conn.in:
-			if env.Type == typ {
-				return env
+		case m := <-conn.in:
+			if m.Env != nil && m.Env.Type == typ {
+				return m.Env
 			}
 		case <-deadline:
 			t.Fatalf("timed out waiting for %q envelope", typ)

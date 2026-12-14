@@ -31,6 +31,17 @@ import (
 // Implementations must be safe for concurrent use.
 type Reply func(typ string, payload any) error
 
+// Sender is the outbound path to one connecting controller. Reply sends
+// signaling envelopes; ReplyBinary, when non-nil, sends raw binary relay
+// frames (protocol 2, EncodeBinaryRelay) — the hub negotiated binary
+// framing for this connection. nil means the hub predates binary frames
+// and callers fall back to JSON envelopes. Both must be safe for
+// concurrent use.
+type Sender struct {
+	Reply       Reply
+	ReplyBinary func(data []byte) error
+}
+
 // PeerFactory builds a fresh peer connection; overridden in tests.
 type PeerFactory func() (*webrtc.PeerConnection, error)
 
@@ -135,7 +146,7 @@ type activeSession struct {
 	pc        *webrtc.PeerConnection             // nil for relay-transport sessions (ADR-010)
 	dc        *webrtc.DataChannel                // set on controller-created or1; action replies
 	video     atomic.Pointer[webrtc.DataChannel] // lossy or-video frames channel (optional)
-	relay     Reply                              // hub-relay transport: persistent envelope writer (ADR-010)
+	relay     Sender                             // hub-relay transport: persistent outbound path (ADR-010)
 	enc       atomic.Pointer[capture.Encoder]    // this session's stream encoder (keyframe requests)
 	cancelMu  sync.Mutex                         // guards cancel: written by stream (OnOpen), read by closeLocked
 	cancel    context.CancelFunc                 // stops the capture loop
@@ -241,7 +252,8 @@ func newPeer() (*webrtc.PeerConnection, error) {
 // HandleOffer processes one controller offer: verify the password, answer, and
 // stream frames once the DataChannel opens. Any previous session is closed
 // first (latest offer wins).
-func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Reply) {
+func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender) {
+	reply := snd.Reply
 	m.mu.Lock()
 	m.closeLocked("replaced by newer offer")
 
@@ -274,7 +286,7 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 	// connection, so the capture loop streams through it; a dead socket
 	// fails the writes and ends the session.
 	if op.Transport == signaling.TransportRelay {
-		act := &activeSession{peerID: from, done: make(chan struct{}), relay: reply, wake: make(chan struct{}, 1)}
+		act := &activeSession{peerID: from, done: make(chan struct{}), relay: snd, wake: make(chan struct{}, 1)}
 		act.inputOK = m.inputAllowed()
 		m.active = act
 		m.mu.Unlock()
@@ -291,7 +303,7 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, reply Repl
 			m.Drop(from)
 			return
 		}
-		m.stream(act, relaySink{reply})
+		m.stream(act, relaySink{snd})
 		return
 	}
 
@@ -454,18 +466,24 @@ func (s dcSink) Send(b []byte) error     { return s.dc.Send(b) }
 func (s dcSink) SendText(t string) error { return s.dc.SendText(t) }
 func (s dcSink) BufferedAmount() uint64  { return s.dc.BufferedAmount() }
 
-// relaySink adapts a session Reply to mediaSink: chunks and cursor/input
-// text travel as relay envelopes through the hub (ADR-010).
-type relaySink struct{ reply Reply }
+// relaySink adapts a session Sender to mediaSink: chunks and cursor/input
+// text travel as relay envelopes through the hub (ADR-010). Binary chunks
+// use ReplyBinary when the hub negotiated protocol 2 — no JSON, no base64
+// on the hottest path; the JSON envelope remains the fallback for older
+// hubs.
+type relaySink struct{ snd Sender }
 
 func (s relaySink) Send(b []byte) error {
-	return s.reply(signaling.TypeRelay, signaling.RelayPayload{
+	if s.snd.ReplyBinary != nil {
+		return s.snd.ReplyBinary(b)
+	}
+	return s.snd.Reply(signaling.TypeRelay, signaling.RelayPayload{
 		Data: base64.StdEncoding.EncodeToString(b),
 	})
 }
 
 func (s relaySink) SendText(t string) error {
-	return s.reply(signaling.TypeRelay, signaling.RelayPayload{Text: t})
+	return s.snd.Reply(signaling.TypeRelay, signaling.RelayPayload{Text: t})
 }
 
 func (s relaySink) BufferedAmount() uint64 { return 0 }
@@ -479,7 +497,7 @@ const videoQueueLimit = 512 * 1024
 // channel when it is open, else the reliable or1 (p2p), else the relay.
 // It also returns the congestion limit that applies to that path.
 func (act *activeSession) frameSink(defaultSink mediaSink, defaultLimit uint64) (mediaSink, uint64) {
-	if act.relay != nil {
+	if act.relay.Reply != nil {
 		return relaySink{act.relay}, defaultLimit
 	}
 	if v := act.video.Load(); v != nil && v.ReadyState() == webrtc.DataChannelStateOpen {
@@ -495,7 +513,7 @@ func (act *activeSession) frameSink(defaultSink mediaSink, defaultLimit uint64) 
 // dropped whole when the DataChannel is congested (ADR-003), and JPEG
 // quality adapts down under congestion, back up when the link is idle.
 func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
-	m.log.Info("stream starting", "from", act.peerID, "relay", act.relay != nil, "fps", m.cfg.FPS)
+	m.log.Info("stream starting", "from", act.peerID, "relay", act.relay.Reply != nil, "fps", m.cfg.FPS)
 	ctx, cancel := context.WithCancel(context.Background())
 	// act.cancel is written here (the view channel's OnOpen) and read in
 	// closeLocked (session teardown) — these race, so both sides take
@@ -654,7 +672,7 @@ func ilName(rid uint32) string {
 func (m *Manager) HandleRelay(from string, rp signaling.RelayPayload) {
 	m.mu.Lock()
 	act := m.active
-	match := act != nil && act.peerID == from && act.relay != nil
+	match := act != nil && act.peerID == from && act.relay.Reply != nil
 	m.mu.Unlock()
 	if !match {
 		return
@@ -857,7 +875,7 @@ func (m *Manager) replyAction(act *activeSession, result []byte) {
 	if len(result) == 0 {
 		return
 	}
-	if act.relay != nil {
+	if act.relay.Reply != nil {
 		sink := relaySink{act.relay}
 		if err := sink.SendText(string(result)); err != nil {
 			m.log.Debug("action relay reply failed", "from", act.peerID, "err", err)
@@ -960,7 +978,7 @@ func (m *Manager) ActivePeer() (string, bool) {
 func (m *Manager) HandlePeerOffline(peerID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.active == nil || m.active.relay == nil || m.active.peerID != peerID {
+	if m.active == nil || m.active.relay.Reply == nil || m.active.peerID != peerID {
 		return
 	}
 	m.log.Info("relay controller gone (peer-offline); ending session", "from", peerID)

@@ -1,6 +1,7 @@
 package signaling
 
 import (
+	"encoding/json"
 	"net/http"
 	"time"
 
@@ -37,20 +38,33 @@ func Upgrade(w http.ResponseWriter, r *http.Request) (*WSConn, error) {
 	return &WSConn{c: c}, nil
 }
 
-// ReadEnvelope reads one JSON envelope, enforcing the message size cap.
-func (w *WSConn) ReadEnvelope() (*Envelope, error) {
+// Read reads one message, enforcing the size cap on both frame kinds.
+func (w *WSConn) Read() (*Message, error) {
 	w.c.SetReadLimit(MaxMessageBytes)
-	var e Envelope
-	if err := w.c.ReadJSON(&e); err != nil {
+	mt, data, err := w.c.ReadMessage()
+	if err != nil {
 		return nil, err
 	}
-	return &e, nil
+	if mt == websocket.BinaryMessage {
+		return &Message{Binary: true, Data: data}, nil
+	}
+	var e Envelope
+	if err := json.Unmarshal(data, &e); err != nil {
+		return nil, err
+	}
+	return &Message{Env: &e}, nil
 }
 
 // WriteEnvelope writes one JSON envelope with a write deadline.
 func (w *WSConn) WriteEnvelope(e *Envelope) error {
 	_ = w.c.SetWriteDeadline(time.Now().Add(writeWait))
 	return w.c.WriteJSON(e)
+}
+
+// WriteBinary writes one raw binary frame with a write deadline.
+func (w *WSConn) WriteBinary(b []byte) error {
+	_ = w.c.SetWriteDeadline(time.Now().Add(writeWait))
+	return w.c.WriteMessage(websocket.BinaryMessage, b)
 }
 
 // SetReadDeadline adjusts the read deadline (used for the hello timeout).

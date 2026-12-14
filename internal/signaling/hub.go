@@ -44,6 +44,19 @@ type session struct {
 	platform string
 	mode     string
 	conn     Conn
+	// proto is the newest protocol version this peer announced (hello
+	// payload); helloV the envelope version it greeted with. They gate
+	// binary relay frames (protocol 2): a v2 peer receives raw binary
+	// frames, a v1 peer gets the payload wrapped in JSON envelopes —
+	// the hub bridges, so senders never need the peer's version.
+	proto  int
+	helloV int
+}
+
+// idHex returns the session id's raw 16 bytes for binary relay headers.
+func (s *session) idHex() []byte {
+	b, _ := hex.DecodeString(s.id)
+	return b
 }
 
 // Hub routes envelopes between registered sessions (ADR-001).
@@ -110,20 +123,24 @@ func (h *Hub) handshake(ctx context.Context, conn Conn) (*session, error) {
 	if ds, ok := conn.(deadlineSetter); ok {
 		_ = ds.SetReadDeadline(time.Now().Add(HelloTimeout))
 	}
-	env, err := conn.ReadEnvelope()
+	msg, err := conn.Read()
 	if ds, ok := conn.(deadlineSetter); ok {
 		_ = ds.SetReadDeadline(time.Time{})
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read hello: %w", err)
 	}
+	if msg.Binary {
+		return nil, errors.New("binary frame during handshake")
+	}
+	env := msg.Env
 	if env.Type != TypeHello {
 		h.reject(conn, env, CodeBadPayload, "first message must be hello")
 		return nil, errors.New("first message is not hello")
 	}
-	if env.V != ProtoVersion {
+	if env.V < MinProtoVersion || env.V > ProtoVersion {
 		h.reject(conn, env, CodeUnsupportedVersion,
-			fmt.Sprintf("protocol version %d not supported, want %d", env.V, ProtoVersion))
+			fmt.Sprintf("protocol version %d not supported, want %d..%d", env.V, MinProtoVersion, ProtoVersion))
 		return nil, errors.New("unsupported protocol version")
 	}
 	var hp HelloPayload
@@ -169,11 +186,16 @@ func (h *Hub) handshake(ctx context.Context, conn Conn) (*session, error) {
 	}
 
 	welcome := &Envelope{
-		V:    ProtoVersion,
+		// Echo the peer's envelope version: strict old clients may
+		// check it, and it costs nothing.
+		V:    env.V,
 		Type: TypeWelcome,
 		Payload: MustPayload(WelcomePayload{
-			DeviceID:  hp.DeviceID,
-			Proto:     ProtoVersion,
+			DeviceID: hp.DeviceID,
+			// The negotiated version for this connection: the newer of
+			// the peer's announcements capped by what the hub speaks.
+			// v2 peers use it to switch relay media to binary frames.
+			Proto:     hp.Proto,
 			Server:    "openrelay/" + version.String(),
 			ICE:       []ICEServer{},
 			Challenge: challenge,
@@ -196,6 +218,8 @@ func (h *Hub) handshake(ctx context.Context, conn Conn) (*session, error) {
 		platform: hp.Platform,
 		mode:     hp.Mode,
 		conn:     conn,
+		proto:    hp.Proto,
+		helloV:   env.V,
 	}, nil
 }
 
@@ -204,13 +228,17 @@ func (h *Hub) verifyAuth(conn Conn, deviceID, challenge string) error {
 	if ds, ok := conn.(deadlineSetter); ok {
 		_ = ds.SetReadDeadline(time.Now().Add(AuthTimeout))
 	}
-	env, err := conn.ReadEnvelope()
+	msg, err := conn.Read()
 	if ds, ok := conn.(deadlineSetter); ok {
 		_ = ds.SetReadDeadline(time.Time{})
 	}
 	if err != nil {
 		return fmt.Errorf("read auth: %w", err)
 	}
+	if msg.Binary || msg.Env == nil {
+		return errors.New("binary frame during auth")
+	}
+	env := msg.Env
 	if env.Type != TypeAuth {
 		h.reject(conn, env, CodeBadAuth, "expected auth")
 		return errors.New("expected auth envelope")
@@ -303,7 +331,7 @@ var relayedTypes = map[string]bool{
 
 func (h *Hub) readLoop(ctx context.Context, s *session) {
 	for {
-		env, err := s.conn.ReadEnvelope()
+		msg, err := s.conn.Read()
 		if err != nil {
 			return
 		}
@@ -312,7 +340,80 @@ func (h *Hub) readLoop(ctx context.Context, s *session) {
 			return
 		default:
 		}
-		h.route(s, env)
+		if msg.Binary {
+			h.routeBinary(s, msg.Data)
+			continue
+		}
+		h.route(s, msg.Env)
+	}
+}
+
+// routeBinary forwards one binary relay frame (protocol 2, ADR-010):
+// raw media bytes through the hub with no JSON or base64 on the path.
+// The header carries the destination on the way in and is rewritten to
+// the sender's id on the way out; a v1 destination gets the payload
+// wrapped in the classic JSON relay envelope instead, so any v2 sender
+// can stream to any peer.
+func (h *Hub) routeBinary(s *session, frame []byte) {
+	if s.proto < 2 {
+		// Only negotiated v2 senders may use binary frames at all.
+		h.reject(s.conn, &Envelope{To: s.id}, CodeBadPayload,
+			"binary relay frames require hello proto 2")
+		if h.met != nil {
+			h.met.RelayError()
+		}
+		return
+	}
+	if len(frame) < BinaryRelayHeader || frame[0] != BinaryRelayVersion {
+		if h.met != nil {
+			h.met.RelayError()
+		}
+		h.reject(s.conn, &Envelope{To: s.id}, CodeBadPayload, "malformed binary relay frame")
+		return
+	}
+	// The frame header carries the raw destination; hex-encode it for
+	// the registry lookup (DecodeBinaryRelay would validate the version
+	// again — it is already checked above).
+	dstID := hex.EncodeToString(frame[2:BinaryRelayHeader])
+	payload := frame[BinaryRelayHeader:]
+	dst := h.lookup(dstID)
+	if dst == nil {
+		if h.met != nil {
+			h.met.RelayError()
+		}
+		h.reject(s.conn, &Envelope{To: dstID}, CodePeerOffline, "peer is not connected")
+		return
+	}
+	var err error
+	if dst.proto >= 2 {
+		// Rewrite the header to carry the sender's id so the receiver
+		// knows its peer without an envelope.
+		out := make([]byte, BinaryRelayHeader+len(payload))
+		out[0] = BinaryRelayVersion
+		copy(out[2:], s.idHex())
+		copy(out[BinaryRelayHeader:], payload)
+		err = dst.conn.WriteBinary(out)
+	} else {
+		// Bridge to a v1 receiver: the exact envelope shape it always
+		// got, base64 included.
+		err = dst.conn.WriteEnvelope(&Envelope{
+			V:    1,
+			Type: TypeRelay,
+			From: s.id,
+			Payload: MustPayload(RelayPayload{
+				Data: base64.StdEncoding.EncodeToString(payload),
+			}),
+		})
+	}
+	if err != nil {
+		if h.met != nil {
+			h.met.RelayError()
+		}
+		h.log.Warn("relay write failed", "from", s.id, "to", dst.id, "err", err)
+		return
+	}
+	if h.met != nil {
+		h.met.Relayed()
 	}
 }
 
@@ -339,7 +440,9 @@ func (h *Hub) route(s *session, env *Envelope) {
 		return
 	}
 	out := &Envelope{
-		V:       ProtoVersion,
+		// The receiver's envelope version: nothing checks it today, but
+		// strict future clients may.
+		V:       dst.helloV,
 		Type:    env.Type,
 		ID:      env.ID,
 		From:    s.id,

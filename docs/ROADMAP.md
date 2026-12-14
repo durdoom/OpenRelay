@@ -121,10 +121,14 @@ the motivating ADR-010 case), relay transport:
   input→frame 16 ms at ~17 fps host-side. Remaining latency on remote
   links is network flight time; the tuning hooks (wake-on-input,
   fast-follow pacing) shipped earlier. Size: M.
-- [ ] **Binary relay framing**: raw chunk bytes in binary WS frames
-  (or a v2 envelope), hub forwards verbatim; saves the ~33% base64
-  overhead plus JSON parse on the hottest path. Feature-negotiate via
-  the hello `proto` field so old peers keep working. Size: M.
+- [x] **Binary relay framing**: raw chunk bytes in binary WS frames
+  (protocol 2, negotiated via the hello `proto` field). The hub reads
+  the destination from the 18-byte header, forwards the payload
+  verbatim to a v2 receiver with the header rewritten to the sender's
+  id, and wraps it in the classic base64 envelope for v1 receivers —
+  old agents and browsers keep working unchanged. Saves the ~33%
+  base64 overhead plus JSON encode/decode at the hub and both peers on
+  the video path. Size: M.
 - [x] **Adaptive fps ladder**: the capture loop paces motion by
   payload: tile deltas fast-follow, full frames keep the 150 ms
   bandwidth-guard cadence, and a congestion probe (the sink's
