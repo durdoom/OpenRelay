@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"log/slog"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -69,7 +70,13 @@ var (
 
 // comCall invokes vtable slot idx on self. Only the needed slot is
 // read: a vtable's tail beyond the interface's methods may be unmapped.
+// A nil self returns 0 instead of dereferencing null: drivers have been
+// observed returning S_OK with a NULL out-resource during desktop
+// transitions, and one panic here kills the whole agent.
 func comCall(self unsafe.Pointer, idx int, args ...uintptr) uintptr {
+	if self == nil {
+		return 0
+	}
 	vtbl := *(*unsafe.Pointer)(self) // object's first field -> vtable
 	vt := unsafe.Slice((*uintptr)(vtbl), idx+1)
 	r1, _, _ := syscall.SyscallN(vt[idx], append([]uintptr{uintptr(self)}, args...)...)
@@ -200,6 +207,11 @@ type d3d11Mapped struct {
 type dxgiSource struct {
 	ScreenSource // CursorPos inherited; rawFrame = GDI base capture
 
+	// mu serializes the COM state machine: the source is shared across
+	// sessions (Manager-level), and one session's teardown can overlap
+	// the next session's first frames — unsynchronized dropDupl/acquire
+	// interleavings there crashed the agent (nil deref mid-acquire).
+	mu      sync.Mutex
 	device  unsafe.Pointer // ID3D11Device
 	context unsafe.Pointer // ID3D11DeviceContext
 	output  unsafe.Pointer // IDXGIOutput1
@@ -282,6 +294,8 @@ func (s *dxgiSource) createDevice() error {
 }
 
 func (s *dxgiSource) destroy() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	comRelease(s.dupl)
 	comRelease(s.staging)
 	comRelease(s.output)
@@ -306,6 +320,8 @@ func (s *dxgiSource) dropDupl() {
 // consecutive DXGI errors the source serves plain GDI frames for a
 // minute before retrying DXGI.
 func (s *dxgiSource) Frame() (image.Image, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if time.Now().Before(s.gdiUntil) {
 		return s.ScreenSource.Frame()
 	}
@@ -370,6 +386,12 @@ func (s *dxgiSource) acquire() error {
 	}
 	if hr != 0 {
 		return fmt.Errorf("AcquireNextFrame: 0x%08x", hr)
+	}
+	if res == nil {
+		// S_OK with a NULL resource: seen on rapid session churn
+		// (drivers mid-transition). Not dereferenceable — treat like
+		// an access loss: drop the duplication, caller backs off.
+		return fmt.Errorf("AcquireNextFrame: ok but nil resource")
 	}
 	defer comRelease(res)
 	defer comCall(s.dupl, duplReleaseFrame)
