@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"regexp"
 	"time"
+
+	"openrelay/internal/wol"
 )
 
 // ProtoVersion is the signaling protocol version implemented here.
@@ -147,6 +149,10 @@ type HelloPayload struct {
 	// Required for hosts (ADR-005); controllers must not send it.
 	PubKey string `json:"pubkey,omitempty"`
 	Proto  int    `json:"proto"`
+	// WoLMAC is the host's primary interface MAC (12 hex chars) for
+	// Wake-on-LAN: the admin plane broadcasts the magic packet on the
+	// hub's LAN. Optional; controllers don't send it.
+	WoLMAC string `json:"wol_mac,omitempty"`
 }
 
 // Device modes for hosts (ADR-004). Assisted hosts may have a person at
@@ -278,6 +284,9 @@ func ValidateHello(h *HelloPayload) error {
 	if !ValidMode(h.Mode) {
 		return fmt.Errorf("mode %q must be %q or %q", h.Mode, ModeManaged, ModeAssisted)
 	}
+	if h.WoLMAC != "" && !wol.ValidMAC(h.WoLMAC) {
+		return errors.New("wol_mac must be 12 hex chars")
+	}
 	switch h.Role {
 	case RoleHost:
 		pub, err := base64.StdEncoding.DecodeString(h.PubKey)
@@ -294,6 +303,9 @@ func ValidateHello(h *HelloPayload) error {
 	case RoleController:
 		if h.PubKey != "" {
 			return errors.New("controllers must not send pubkey")
+		}
+		if h.WoLMAC != "" {
+			return errors.New("controllers must not send wol_mac")
 		}
 	}
 	return nil

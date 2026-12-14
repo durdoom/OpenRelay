@@ -51,16 +51,18 @@ type fakeRegistry struct {
 	mu      sync.Mutex
 	keys    map[string][]byte
 	upserts []string
+	wolMACs map[string]string // device id -> advertised mac
 }
 
 func newFakeRegistry() *fakeRegistry {
-	return &fakeRegistry{keys: map[string][]byte{}}
+	return &fakeRegistry{keys: map[string][]byte{}, wolMACs: map[string]string{}}
 }
 
-func (f *fakeRegistry) UpsertHost(_ context.Context, id, _, _, _ string) error {
+func (f *fakeRegistry) UpsertHost(_ context.Context, id, _, _, _, wolMAC string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.upserts = append(f.upserts, id)
+	f.wolMACs[id] = wolMAC
 	return nil
 }
 
@@ -639,6 +641,39 @@ func TestHubTOFURegistersDeviceKey(t *testing.T) {
 	_ = fc.Close()
 }
 
+// TestHubStoresWoLMAC checks the hello → registry path for the Wake-on-LAN
+// MAC: separators are normalized before storage, and an empty MAC stays
+// empty (the field is optional).
+func TestHubStoresWoLMAC(t *testing.T) {
+	reg := newFakeRegistry()
+	hub, _ := newTestHub(t)
+	hub.store = reg
+	fc := newFakeConn()
+	hp := HelloPayload{
+		Role:     RoleHost,
+		DeviceID: testHostID,
+		Name:     "wol-pc",
+		Platform: "test",
+		PubKey:   pubB64(hostKey),
+		Proto:    ProtoVersion,
+		WoLMAC:   "AA-BB-CC-DD-EE-FF",
+	}
+	fc.queueEnvelope(&Envelope{V: ProtoVersion, Type: TypeHello, Payload: MustPayload(hp)})
+	go hub.HandleConn(context.Background(), fc)
+	w := recvEnvelope(t, fc)
+	if w.Type != TypeWelcome {
+		t.Fatalf("expected welcome, got %q", w.Type)
+	}
+	waitFor(t, func() bool { return reg.hasUpsert(testHostID) })
+	reg.mu.Lock()
+	got := reg.wolMACs[testHostID]
+	reg.mu.Unlock()
+	if got != "aabbccddeeff" {
+		t.Fatalf("registry mac %q, want normalized aabbccddeeff", got)
+	}
+	_ = fc.Close()
+}
+
 func TestHubChallengeAuthAccepted(t *testing.T) {
 	reg := newFakeRegistry()
 	if err := reg.SetDevicePubKey(context.Background(), testHostID, hostKey.Public().(ed25519.PublicKey)); err != nil {
@@ -734,5 +769,43 @@ func TestHubControllerWithPubkeyRejected(t *testing.T) {
 	var ep ErrorPayload
 	if err := DecodePayload(e, &ep); err != nil || ep.Code != CodeBadPayload {
 		t.Fatalf("expected bad-payload, got %+v", ep)
+	}
+}
+
+// TestValidateHelloWoLMAC covers the optional Wake-on-LAN MAC field.
+func TestValidateHelloWoLMAC(t *testing.T) {
+	base := HelloPayload{
+		Role:     RoleHost,
+		DeviceID: testHostID,
+		PubKey:   pubB64(hostKey),
+		Proto:    ProtoVersion,
+	}
+	cases := []struct {
+		name   string
+		mac    string
+		role   string
+		wantOK bool
+	}{
+		{"host with mac", "aabbccddeeff", RoleHost, true},
+		{"host with separators", "AA:BB:CC:DD:EE:FF", RoleHost, true},
+		{"host without mac", "", RoleHost, true},
+		{"host bad hex", "zzbbccddeeff", RoleHost, false},
+		{"host short", "aabbcc", RoleHost, false},
+		{"controller with mac", "aabbccddeeff", RoleController, false},
+	}
+	for _, c := range cases {
+		hp := base
+		hp.WoLMAC = c.mac
+		hp.Role = c.role
+		if c.role == RoleController {
+			hp.PubKey = "" // controllers never send one
+		}
+		err := ValidateHello(&hp)
+		if c.wantOK && err != nil {
+			t.Fatalf("%s: unexpected error %v", c.name, err)
+		}
+		if !c.wantOK && err == nil {
+			t.Fatalf("%s: accepted, want rejection", c.name)
+		}
 	}
 }

@@ -154,7 +154,7 @@ func TestLoginFlow(t *testing.T) {
 func TestDeviceManagement(t *testing.T) {
 	ts, st, secret := testServer(t)
 	ctx := context.Background()
-	if err := st.UpsertHost(ctx, "aa", "old-name", "windows", "assisted"); err != nil {
+	if err := st.UpsertHost(ctx, "aa", "old-name", "windows", "assisted", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.SetDevicePubKey(ctx, "aa", []byte(strings.Repeat("p", 32))); err != nil {

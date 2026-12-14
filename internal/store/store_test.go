@@ -207,7 +207,7 @@ func TestDevicePubKeyTOFU(t *testing.T) {
 	}
 
 	// A later UpsertHost (hub registration) must preserve the key.
-	if err := s.UpsertHost(ctx, id, "lab", "windows", "managed"); err != nil {
+	if err := s.UpsertHost(ctx, id, "lab", "windows", "managed", ""); err != nil {
 		t.Fatalf("upsert host: %v", err)
 	}
 	pk, _ = s.DevicePubKey(ctx, id)
@@ -217,5 +217,51 @@ func TestDevicePubKeyTOFU(t *testing.T) {
 
 	if err := s.SetDevicePubKey(ctx, id, nil); err == nil {
 		t.Fatal("empty key must be rejected")
+	}
+}
+
+func TestWoLMACUpsert(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	id := "22222222222222222222222222222222"
+
+	// Fresh registration with a MAC.
+	if err := s.UpsertHost(ctx, id, "pc", "windows", "managed", "AA:BB:CC:DD:EE:FF"); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.GetDevice(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.WoLMAC != "AA:BB:CC:DD:EE:FF" {
+		t.Fatalf("stored mac %q as-is (hub normalizes)", d.WoLMAC)
+	}
+
+	// An update without a MAC (old agent, no wol support) must not erase it.
+	if err := s.UpsertHost(ctx, id, "pc", "windows", "managed", ""); err != nil {
+		t.Fatal(err)
+	}
+	d, _ = s.GetDevice(ctx, id)
+	if d.WoLMAC != "AA:BB:CC:DD:EE:FF" {
+		t.Fatalf("empty mac erased stored value: %q", d.WoLMAC)
+	}
+
+	// A new MAC (interface changed) overwrites.
+	if err := s.UpsertHost(ctx, id, "pc", "windows", "managed", "112233445566"); err != nil {
+		t.Fatal(err)
+	}
+	d, _ = s.GetDevice(ctx, id)
+	if d.WoLMAC != "112233445566" {
+		t.Fatalf("new mac ignored: %q", d.WoLMAC)
+	}
+
+	// A fresh device without MAC has an empty field, not a default MAC.
+	id2 := "33333333333333333333333333333333"
+	if err := s.UpsertHost(ctx, id2, "laptop", "linux", "managed", ""); err != nil {
+		t.Fatal(err)
+	}
+	d, _ = s.GetDevice(ctx, id2)
+	if d.WoLMAC != "" {
+		t.Fatalf("fresh device mac = %q, want empty", d.WoLMAC)
 	}
 }

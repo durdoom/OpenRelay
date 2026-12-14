@@ -21,6 +21,7 @@ import (
 	"openrelay/agent/passcred"
 	"openrelay/agent/session"
 	"openrelay/internal/logging"
+	"openrelay/internal/netinfo"
 	"openrelay/internal/signaling"
 	"openrelay/internal/version"
 )
@@ -189,6 +190,7 @@ func run() error {
 			Identity:  id,
 			Platform:  runtime.GOOS,
 			Mode:      *mode,
+			WoLMAC:    netinfo.PrimaryMAC(),
 			Log:       log,
 			Manager:   mgr,
 		}).Run(ctx)

@@ -223,3 +223,26 @@ recorded — this is inherent to projecting pixels and sound to an
 untrusted client and is documented as such (ADR-009); operators with
 confidentiality requirements must treat any authorized viewer as able to
 record.
+
+## STRIDE-lite review — Wake-on-LAN (admin action)
+
+Scope: the agent advertises its primary interface MAC in hello
+(`wol_mac`); the hub stores it; the admin plane broadcasts a magic
+packet (`POST /admin/api/devices/{id}/wake`, internal/wol).
+
+| Category | Current state | Disposition |
+| --- | --- | --- |
+| Spoofing | the MAC travels inside the authenticated hello (device key challenge, ADR-005) and is normalized/validated (12 hex) before storage; a controller cannot set it (rejected) | OK |
+| Tampering | the packet is fixed-format (6×FF + 16×MAC) over UDP broadcast; nothing attacker-controllable beyond the stored MAC, which only the device itself (or an admin, via no exposed setter) can change | OK |
+| Repudiation | `device.wake` audit row carries device id, MAC, and frame count; failures are not audit-logged (nothing happened) and do log a WARN server-side | OK |
+| Information disclosure | the magic packet contains a MAC the local LAN already knows; the endpoint response exposes nothing beyond the stored MAC; admin devices listing now carries `wol_mac` (same trust tier as the key fingerprint) | OK |
+| Denial of service | wake is TOTP-gated like kick; the broadcast is a handful of small datagrams (one per interface) per explicit admin click — no amplification, no loop | OK |
+| Elevation of privilege | none beyond the admin plane itself: waking a machine is a power action an operator could otherwise perform by walking to the box; the packet only works on the hub's own LAN segment | accepted |
+
+WoL-specific accepted risks: the packet wakes the machine unconditionally
+once the MAC is stored (an operator with admin access can power on a
+device — that is the feature); routers on other segments (routed VPN
+setups) must forward WoL themselves — the hub does not proxy beyond its
+LAN; a spoofed MAC stored by a compromised *device* could wake a machine
+it claims — bounded because MACs are only stored from key-authenticated
+hellos.

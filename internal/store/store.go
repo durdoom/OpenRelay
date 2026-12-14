@@ -225,6 +225,8 @@ var migrations = []string{
 		key   TEXT PRIMARY KEY,
 		value TEXT NOT NULL
 	)`,
+	// v3: Wake-on-LAN MAC advertised by the agent at registration.
+	`ALTER TABLE devices ADD COLUMN wol_mac TEXT NOT NULL DEFAULT ''`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -264,6 +266,7 @@ type Device struct {
 	Mode        string
 	Platform    string
 	PublicKey   []byte // nil until device keypairs land (M3)
+	WoLMAC      string // 12 hex chars; "" until a wol-capable agent registers
 	FirstSeenAt time.Time
 	LastSeenAt  time.Time
 }
@@ -277,26 +280,29 @@ func (s *Store) UpsertDevice(ctx context.Context, d Device) error {
 	}
 	now := nowFunc().Unix()
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO devices (id, name, mode, platform, public_key, first_seen_at, last_seen_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO devices (id, name, mode, platform, public_key, wol_mac, first_seen_at, last_seen_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name         = excluded.name,
 			mode         = excluded.mode,
 			platform     = excluded.platform,
+			wol_mac      = CASE WHEN excluded.wol_mac = '' THEN devices.wol_mac ELSE excluded.wol_mac END,
 			last_seen_at = excluded.last_seen_at`,
-		d.ID, d.Name, d.Mode, d.Platform, d.PublicKey, now, now)
+		d.ID, d.Name, d.Mode, d.Platform, d.PublicKey, d.WoLMAC, now, now)
 	if err != nil {
 		return fmt.Errorf("upsert device %s: %w", d.ID, err)
 	}
 	return nil
 }
 
-const deviceColumns = `id, name, mode, platform, public_key, first_seen_at, last_seen_at`
+const deviceColumns = `id, name, mode, platform, public_key, wol_mac, first_seen_at, last_seen_at`
 
 // UpsertHost records a host registration from the signaling hub: identity
-// fields and mode refresh, first_seen stays untouched.
-func (s *Store) UpsertHost(ctx context.Context, id, name, platform, mode string) error {
-	return s.UpsertDevice(ctx, Device{ID: id, Name: name, Platform: platform, Mode: mode})
+// fields and mode refresh, first_seen stays untouched. wolMAC is the
+// agent's primary interface MAC for Wake-on-LAN ("" keeps the stored one —
+// pre-WoL agents must not erase it).
+func (s *Store) UpsertHost(ctx context.Context, id, name, platform, mode, wolMAC string) error {
+	return s.UpsertDevice(ctx, Device{ID: id, Name: name, Platform: platform, Mode: mode, WoLMAC: wolMAC})
 }
 
 // DevicePubKey returns the stored public key for a device: (nil, nil) when
@@ -337,7 +343,7 @@ func scanDevice(row interface{ Scan(...any) error }) (Device, error) {
 	var d Device
 	var mode string
 	var first, last int64
-	if err := row.Scan(&d.ID, &d.Name, &mode, &d.Platform, &d.PublicKey, &first, &last); err != nil {
+	if err := row.Scan(&d.ID, &d.Name, &mode, &d.Platform, &d.PublicKey, &d.WoLMAC, &first, &last); err != nil {
 		return Device{}, err
 	}
 	d.Mode = mode

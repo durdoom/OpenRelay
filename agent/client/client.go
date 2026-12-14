@@ -44,7 +44,10 @@ type Options struct {
 	Platform  string
 	// Mode is the device mode advertised in hello (ADR-004): "managed" or
 	// "assisted". Empty = assisted.
-	Mode   string
+	Mode string
+	// WoLMAC is the primary interface MAC (12 hex) advertised in hello so
+	// the admin plane can Wake-on-LAN the device. Empty = not advertised.
+	WoLMAC string
 	Log    *slog.Logger
 	Dialer Dialer
 	// Manager runs view sessions (M1). When nil, media signaling is logged
@@ -179,6 +182,7 @@ func (c *Client) session(ctx context.Context) error {
 			Mode:     c.opts.Mode,
 			PubKey:   pubKey,
 			Proto:    signaling.ProtoVersion,
+			WoLMAC:   c.opts.WoLMAC,
 		}),
 	}
 	if err := conn.WriteEnvelope(hello); err != nil {

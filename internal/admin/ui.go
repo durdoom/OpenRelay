@@ -387,6 +387,12 @@ function renderDevices() {
         try { await api('devices/' + d.id + '/reset-key', {method: 'POST'}); toast('key reset for ' + d.name); load(); }
         catch (e) { toast(e.message, true); }
       }),
+      item('Wake (WoL)', d.online || !d.wol_mac, async () => {
+        try {
+          const r = await api('devices/' + d.id + '/wake', {method: 'POST'});
+          toast('wake packet sent to ' + d.name + ' (' + r.mac + ', ' + r.packets + ' frames)');
+        } catch (e) { toast(e.message, true); }
+      }, false, d.online ? 'device is online' : 'no wake mac recorded yet'),
       item('Kick', !d.online, async () => {
         if (!confirm('Drop the live connection of ' + d.name + '? It will reconnect.')) return;
         try { await api('devices/' + d.id + '/kick', {method: 'POST'}); toast('kicked ' + d.name); load(); }
@@ -403,10 +409,10 @@ function renderDevices() {
     tb.append(tr);
   }
 }
-function item(label, disabled, fn, danger) {
+function item(label, disabled, fn, danger, why) {
   const b = document.createElement('button');
   b.textContent = label; if (danger) b.className = 'danger';
-  if (disabled) { b.disabled = true; b.title = 'device is offline'; }
+  if (disabled) { b.disabled = true; b.title = why || 'device is offline'; }
   else b.onclick = () => { closeMenus(); fn(); };
   return b;
 }

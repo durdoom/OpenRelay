@@ -16,6 +16,7 @@ import (
 
 	"openrelay/internal/metrics"
 	"openrelay/internal/version"
+	"openrelay/internal/wol"
 )
 
 // AuthTimeout bounds how long the server waits for the auth envelope from a
@@ -25,7 +26,7 @@ var AuthTimeout = 10 * time.Second
 // DeviceStore persists the device registry; the hub updates it when hosts
 // register. Implementations must tolerate concurrent calls.
 type DeviceStore interface {
-	UpsertHost(ctx context.Context, id, name, platform, mode string) error
+	UpsertHost(ctx context.Context, id, name, platform, mode, wolMAC string) error
 }
 
 // HostRegistry is the device-facing store the hub needs (ADR-005): host
@@ -43,6 +44,7 @@ type session struct {
 	name     string
 	platform string
 	mode     string
+	wolMAC   string
 	conn     Conn
 	// proto is the newest protocol version this peer announced (hello
 	// payload); helloV the envelope version it greeted with. They gate
@@ -101,16 +103,16 @@ func (h *Hub) HandleConn(ctx context.Context, conn Conn) {
 	defer h.unregister(s)
 
 	if s.role == RoleHost && h.store != nil {
-		go h.storeDevice(s.id, s.name, s.platform, s.mode)
+		go h.storeDevice(s.id, s.name, s.platform, s.mode, s.wolMAC)
 	}
 
 	h.readLoop(ctx, s)
 }
 
-func (h *Hub) storeDevice(id, name, platform, mode string) {
+func (h *Hub) storeDevice(id, name, platform, mode, wolMAC string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := h.store.UpsertHost(ctx, id, name, platform, mode); err != nil {
+	if err := h.store.UpsertHost(ctx, id, name, platform, mode, wolMAC); err != nil {
 		h.log.Warn("device upsert failed", "device", id, "err", err)
 	}
 }
@@ -211,12 +213,17 @@ func (h *Hub) handshake(ctx context.Context, conn Conn) (*session, error) {
 		}
 	}
 
+	// Normalize the advertised MAC to canonical 12-hex for storage
+	// (ValidateHello already accepted separators).
+	wolMAC, _ := wol.NormalizeMAC(hp.WoLMAC)
+
 	return &session{
 		id:       hp.DeviceID,
 		role:     hp.Role,
 		name:     hp.Name,
 		platform: hp.Platform,
 		mode:     hp.Mode,
+		wolMAC:   wolMAC,
 		conn:     conn,
 		proto:    hp.Proto,
 		helloV:   env.V,

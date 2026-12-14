@@ -18,6 +18,7 @@ import (
 
 	"openrelay/internal/ratelimit"
 	"openrelay/internal/store"
+	"openrelay/internal/wol"
 )
 
 // HubView is what the admin plane needs from the signaling hub: online
@@ -38,6 +39,9 @@ type Deps struct {
 	// Hub, when non-nil, adds the Online column, the kick action, and the
 	// controller count; every call must tolerate a nil receiver.
 	Hub HubView
+	// Wake, when non-nil, delivers Wake-on-LAN magic packets; nil falls
+	// back to the default LAN broadcast (internal/wol.SendAll).
+	Wake wol.Waker
 }
 
 // Server is the admin plane.
@@ -47,6 +51,7 @@ type Server struct {
 	secret string // base32 TOTP secret; also the cookie HMAC key
 	limit  *ratelimit.Limiter
 	hub    HubView
+	wake   wol.Waker
 }
 
 // New resolves (or creates) the TOTP secret and returns the admin server.
@@ -60,7 +65,10 @@ func New(ctx context.Context, d Deps) (*Server, bool, error) {
 	if d.Log == nil {
 		d.Log = slog.Default()
 	}
-	s := &Server{store: d.Store, log: d.Log, limit: d.LoginLimit, hub: d.Hub}
+	s := &Server{store: d.Store, log: d.Log, limit: d.LoginLimit, hub: d.Hub, wake: d.Wake}
+	if s.wake == nil {
+		s.wake = wol.SendAll
+	}
 	if s.limit == nil {
 		s.limit = ratelimit.New(5, 5, nil)
 	}
@@ -100,6 +108,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /admin/api/devices/{id}", s.auth(s.handleDeleteDevice))
 	mux.HandleFunc("POST /admin/api/devices/{id}/reset-key", s.auth(s.handleResetKey))
 	mux.HandleFunc("POST /admin/api/devices/{id}/kick", s.auth(s.handleKickDevice))
+	mux.HandleFunc("POST /admin/api/devices/{id}/wake", s.auth(s.handleWakeDevice))
 	mux.HandleFunc("GET /admin/api/audit", s.auth(s.handleAudit))
 	mux.HandleFunc("/admin", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/", http.StatusMovedPermanently)
@@ -208,6 +217,7 @@ type deviceRow struct {
 	Mode      string `json:"mode"`
 	Online    bool   `json:"online"`
 	KeyFP     string `json:"key_fingerprint,omitempty"`
+	WoLMAC    string `json:"wol_mac,omitempty"`
 	FirstSeen int64  `json:"first_seen"`
 	LastSeen  int64  `json:"last_seen"`
 }
@@ -228,6 +238,7 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 			ID: d.ID, Name: d.Name, Platform: d.Platform, Mode: d.Mode,
 			Online:    online,
 			KeyFP:     keyFingerprint(d.PublicKey),
+			WoLMAC:    d.WoLMAC,
 			FirstSeen: d.FirstSeenAt.Unix(),
 			LastSeen:  d.LastSeenAt.Unix(),
 		})
@@ -316,6 +327,34 @@ func (s *Server) handleKickDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r.Context(), "admin", "device.kick", id)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "kicked"})
+}
+
+// handleWakeDevice broadcasts a Wake-on-LAN magic packet on the hub's LAN
+// for the device's stored MAC. An operator action like kick: TOTP-gated,
+// audit-logged; the packet itself carries nothing sensitive (a MAC the
+// LAN already knows).
+func (s *Server) handleWakeDevice(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	dev, err := s.store.GetDevice(r.Context(), id)
+	if err != nil {
+		writeJSON(w, statusFor(err), map[string]string{"error": "device not found"})
+		return
+	}
+	if dev.WoLMAC == "" {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "no wake mac recorded; the device needs to reconnect with a wol-capable agent",
+		})
+		return
+	}
+	sent, err := s.wake(r.Context(), dev.WoLMAC)
+	if err != nil {
+		s.log.Warn("wake failed", "device", id, "mac", dev.WoLMAC, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "wake failed"})
+		return
+	}
+	s.audit(r.Context(), "admin", "device.wake", id+" mac="+dev.WoLMAC+" packets="+strconv.Itoa(sent))
+	s.log.Info("wake packet sent", "device", id, "mac", dev.WoLMAC, "packets", sent)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "woke", "mac": dev.WoLMAC, "packets": sent})
 }
 
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {

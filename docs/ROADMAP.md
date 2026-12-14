@@ -1,6 +1,6 @@
 # OpenRelay Development Roadmap
 
-Last updated: 2026-12-12 (after ADR-010 relay transport shipped, `6c91ae5`).
+Last updated: 2026-12-14 (after keyboard text typing and Wake-on-LAN shipped).
 
 This file is the working backlog. Items move to ADRs when a design
 decision is made, and to commits when shipped. Sizes: S (< day), M
@@ -175,8 +175,15 @@ the motivating ADR-010 case), relay transport:
   respawns; unix: atomic rename + service-manager restart. Unmanaged
   Windows runs only report the available update. Removes the manual
   4-command upgrade (the Lenovo dance).
-- [ ] **Wake-on-LAN** from the device list (store the host MAC at
-  registration). Size: S/M.
+- [x] **Wake-on-LAN** from the device list: the agent advertises its
+  primary interface MAC in hello (`wol_mac`, optional — old agents keep
+  working), the hub stores it on registration, and the admin plane gets
+  `POST /admin/api/devices/{id}/wake` (TOTP-gated, audit-logged
+  `device.wake`) broadcasting the magic packet on the hub's LAN. The
+  admin UI adds a Wake action for offline devices with a recorded MAC.
+  Covers the classic "wake the home PC from outside, then remote into
+  it" flow; hosts on other LANs (routed VPN) need their router to
+  forward WoL — out of scope. Size: S/M.
 - [ ] **Android client**: evaluate the existing `mobile/` package —
   WebRTC (p2p) is straightforward with Google's stack; relay-only is
   trivial (plain WebSocket). Decide after the desktop core stabilizes.

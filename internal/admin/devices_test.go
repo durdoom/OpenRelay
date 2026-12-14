@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"openrelay/internal/store"
+	"openrelay/internal/wol"
 )
 
 // fakeHub is a scripted HubView: answers come from maps, kicks counted.
@@ -36,12 +38,19 @@ func (f *fakeHub) OnlineControllers() int { return f.controllers }
 // authed()).
 func newTestServer(t *testing.T, hub *fakeHub) (*httptest.Server, *store.Store, *http.Request) {
 	t.Helper()
+	return newTestServerWake(t, hub, nil)
+}
+
+// newTestServerWake is newTestServer with an injectable Waker (nil =
+// the default LAN broadcast).
+func newTestServerWake(t *testing.T, hub *fakeHub, wake wol.Waker) (*httptest.Server, *store.Store, *http.Request) {
+	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	srv, _, err := New(context.Background(), Deps{Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Hub: hub})
+	srv, _, err := New(context.Background(), Deps{Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Hub: hub, Wake: wake})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +91,7 @@ func TestDeviceLifecycle(t *testing.T) {
 	hub := &fakeHub{online: map[string]bool{"d1": true}}
 	ts, st, base := newTestServer(t, hub)
 	ctx := context.Background()
-	if err := st.UpsertHost(ctx, "d1", "pc1", "windows", "managed"); err != nil {
+	if err := st.UpsertHost(ctx, "d1", "pc1", "windows", "managed", "aabbccddeeff"); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.SetDevicePubKey(ctx, "d1", []byte{1, 2, 3}); err != nil {
@@ -218,5 +227,123 @@ func TestAuditFilter(t *testing.T) {
 	}
 	if !strings.Contains(get("/admin/api/audit?actor=nobody&limit=50", 200), "[]") {
 		t.Fatal("unknown actor should yield an empty list")
+	}
+}
+
+// recordingWaker is a scripted Waker: records MACs, returns a fixed count.
+type recordingWaker struct {
+	macs []string
+	n    int
+	err  error
+}
+
+func (w *recordingWaker) Wake(_ context.Context, mac string) (int, error) {
+	w.macs = append(w.macs, mac)
+	return w.n, w.err
+}
+
+func TestWakeDevice(t *testing.T) {
+	waker := &recordingWaker{n: 3}
+	hub := &fakeHub{online: map[string]bool{}}
+	ts, st, base := newTestServerWake(t, hub, waker.Wake)
+	ctx := context.Background()
+	if err := st.UpsertHost(ctx, "d1", "pc1", "windows", "managed", "aabbccddeeff"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertHost(ctx, "d2", "pc2", "linux", "managed", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	post := func(id string, want int) string {
+		t.Helper()
+		req, err := http.NewRequest("POST", ts.URL+"/admin/api/devices/"+id+"/wake", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range base.Cookies() {
+			req.AddCookie(c)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != want {
+			t.Fatalf("wake %s: status %d body %s", id, resp.StatusCode, b)
+		}
+		return string(b)
+	}
+
+	// Known device with a MAC: the waker fires, the response carries the
+	// MAC and frame count, and the audit trail records the action.
+	body := post("d1", 200)
+	if !strings.Contains(body, `"mac":"aabbccddeeff"`) || !strings.Contains(body, `"packets":3`) {
+		t.Fatalf("wake response wrong: %s", body)
+	}
+	if len(waker.macs) != 1 || waker.macs[0] != "aabbccddeeff" {
+		t.Fatalf("waker got %v", waker.macs)
+	}
+	audit, err := st.ListAuditFiltered(ctx, 10, "", "device.wake")
+	if err != nil || len(audit) != 1 || !strings.Contains(audit[0].Details, "aabbccddeeff") {
+		t.Fatalf("audit row missing: %v %+v", err, audit)
+	}
+
+	// No MAC recorded yet: 409 with a helpful message.
+	post("d2", 409)
+
+	// Unknown device: 404.
+	post("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", 404)
+
+	// The devices listing exposes wol_mac so the UI can gate the button.
+	req, _ := http.NewRequest("GET", ts.URL+"/admin/api/devices", nil)
+	for _, c := range base.Cookies() {
+		req.AddCookie(c)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var rows []struct {
+		ID     string `json:"id"`
+		WoLMAC string `json:"wol_mac"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&rows); err != nil {
+		t.Fatal(err)
+	}
+	macs := map[string]string{}
+	for _, r := range rows {
+		macs[r.ID] = r.WoLMAC
+	}
+	if macs["d1"] != "aabbccddeeff" || macs["d2"] != "" {
+		t.Fatalf("devices listing macs wrong: %v", macs)
+	}
+}
+
+func TestWakeDeviceWakerFailure(t *testing.T) {
+	waker := &recordingWaker{err: context.DeadlineExceeded}
+	hub := &fakeHub{online: map[string]bool{}}
+	ts, st, base := newTestServerWake(t, hub, waker.Wake)
+	ctx := context.Background()
+	if err := st.UpsertHost(ctx, "d1", "pc1", "windows", "managed", "aabbccddeeff"); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest("POST", ts.URL+"/admin/api/devices/d1/wake", nil)
+	for _, c := range base.Cookies() {
+		req.AddCookie(c)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("waker failure: status %d, want 500", resp.StatusCode)
+	}
+	// No audit row on failure — the action did not happen.
+	audit, _ := st.ListAuditFiltered(ctx, 10, "", "device.wake")
+	if len(audit) != 0 {
+		t.Fatalf("failed wake must not be audit-logged: %+v", audit)
 	}
 }
