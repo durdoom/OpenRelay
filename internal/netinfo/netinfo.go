@@ -11,15 +11,43 @@ import "net"
 // Wi-Fi) win over everything else; inside a group the lowest index wins,
 // so the result is stable across runs.
 func PrimaryMAC() string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return ""
-	}
-	ifc := pickInterface(ifaces)
+	ifc := pickInterface(mustInterfaces())
 	if ifc == nil || len(ifc.HardwareAddr) == 0 {
 		return ""
 	}
 	return hexMAC(ifc.HardwareAddr)
+}
+
+// LANIP returns the primary interface's first IPv4 address ("192.168.1.10")
+// for URL advertisement; "" when none (the caller falls back to a
+// loopback or configured domain).
+func LANIP() string {
+	ifc := pickInterface(mustInterfaces())
+	if ifc == nil {
+		return ""
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		ipn, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		if ip4 := ipn.IP.To4(); ip4 != nil {
+			return ip4.String()
+		}
+	}
+	return ""
+}
+
+func mustInterfaces() []net.Interface {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	return ifaces
 }
 
 // pickInterface chooses the best WoL-capable interface from the list.

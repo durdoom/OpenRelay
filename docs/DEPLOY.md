@@ -51,7 +51,16 @@ Notes:
 
 ## 3. WinRM (a few machines, admin credentials in hand)
 
-From any admin workstation (or later, the hub's deploy endpoint):
+**From the admin UI (ADR-014)**: `+ Add device` → bottom of the dialog →
+host, admin user, password → **Deploy**. The hub probes WinRM (NTLM,
+5985); if the target has it disabled, the hub first enables it through
+WMI/DCOM with the same credentials (`Enable-PSRemoting` via
+`Invoke-CimMethod`, needs RPC 135 reachable and a Windows hub), then
+installs `/install.ps1` and verifies the service. The per-step log
+comes back with the response; credentials are used for that request
+only — nothing is stored, logged, or audited beyond host+user+result.
+
+Manually, the same thing from any admin workstation:
 
     $c = Get-Credential                       # target's local/domain admin
     $s = New-PSSession -ComputerName PC-01 -Credential $c
@@ -71,7 +80,12 @@ WinRM prerequisites on the target:
   firewall rule is the minimal variant; `quickconfig` sets the Private
   profile rules and refuses Public by design — that is a feature, not a
   bug: enabling remote admin on a Public profile invites the internet café
-  next door.
+  next door. The hub-side bootstrap uses the `-SkipNetworkProfileCheck`
+  variant, so its rules stay local-subnet-scoped.
+- The WMI bootstrap path needs RPC 135 (+ a dynamic RPC port) reachable
+  on the target — open on domain networks and typical home LANs;
+  locked-down firewalls that block RPC leave the manual `quickconfig`
+  route as the fallback.
 
 ## Assisted hosts
 

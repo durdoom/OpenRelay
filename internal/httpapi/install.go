@@ -46,21 +46,25 @@ Start-Service $svc
 Write-Output "OpenRelay agent installed as service $svc"
 `
 
+// InstallScriptFor renders /install.ps1 for the given host, choosing
+// ws/https schemes when the deployment serves TLS — the admin remote
+// deploy endpoint reuses it to hand the target the exact same installer.
+func InstallScriptFor(host string, tls bool) string {
+	scheme, wsScheme := "http", "ws"
+	if tls {
+		scheme, wsScheme = "https", "wss"
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	body := strings.ReplaceAll(installScriptTmpl, "__BASE__", scheme+"://"+host)
+	return strings.ReplaceAll(body, "__WS__", wsScheme+"://"+host+"/ws")
+}
+
 // handleInstallScript renders /install.ps1 for this request's host.
 func handleInstallScript() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		scheme := "http"
-		wsScheme := "ws"
-		if r.TLS != nil {
-			scheme = "https"
-			wsScheme = "wss"
-		}
-		host := r.Host
-		if host == "" {
-			host = "127.0.0.1"
-		}
-		body := strings.ReplaceAll(installScriptTmpl, "__BASE__", scheme+"://"+host)
-		body = strings.ReplaceAll(body, "__WS__", wsScheme+"://"+host+"/ws")
+		body := InstallScriptFor(r.Host, r.TLS != nil)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = io.WriteString(w, body)

@@ -251,8 +251,25 @@ const uiHTML = `<!doctype html>
       <button class="btn" onclick="copyCmd()">Copy command</button>
       <button class="btn" onclick="closeModal()">Close</button>
       <span class="note">No per-device password (ADR-012): view access is
-      the admin TOTP token in the controller browser.</span>
+      the admin TOTP token in the controller browser. Deploying remotely
+      needs WinRM on the target (domain machines usually have it); with
+      it disabled the hub first enables it via WMI with the entered
+      credentials (ADR-014). Credentials are used for this deploy only —
+      nothing is stored.</span>
     </div>
+    <div class="optrow" id="remote-row" style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px">
+      <label>remote deploy (WinRM)
+        <input id="rd-host" placeholder="host or ip" autocomplete="off" spellcheck="false">
+      </label>
+      <label>admin user
+        <input id="rd-user" placeholder="PC-01\admin" autocomplete="off" spellcheck="false">
+      </label>
+      <label>password
+        <input id="rd-pass" type="password" autocomplete="off">
+      </label>
+      <button class="btn" id="rd-go" onclick="deployRemote()">Deploy</button>
+    </div>
+    <div class="row"><span class="note" id="rd-out"></span></div>
   </div>
 </div>
 
@@ -596,6 +613,32 @@ function addDevice() {
 function closeModal() { $('modal').hidden = true; }
 function copyCmd() {
   navigator.clipboard.writeText($('cmd').textContent).then(() => toast('command copied'));
+}
+
+/* ---- remote deploy (ADR-014) ---- */
+async function deployRemote() {
+  const out = $('rd-out');
+  const go = $('rd-go');
+  const host = $('rd-host').value.trim();
+  const user = $('rd-user').value.trim();
+  const pass = $('rd-pass').value;
+  if (!host || !user || !pass) { out.textContent = 'host, user and password are required'; return; }
+  go.disabled = true;
+  out.textContent = 'deploying to ' + host + ' … (the install downloads from this hub; up to a few minutes)';
+  try {
+    const res = await api('deploy', {method: 'POST', body: JSON.stringify({host, user, pass})});
+    $('rd-pass').value = '';
+    const lines = res.steps.map(s => (s.ok ? '+ ' : 'x ') + s.name + (s.detail ? ': ' + s.detail : ''));
+    out.textContent = (res.ok ? 'DONE — agent installed on ' : 'FAILED — ') + host + '\n' + lines.join('\n');
+    if (res.ok) toast('agent deployed to ' + host);
+    else toast('deploy failed', true);
+    await loadDevices();
+  } catch (e) {
+    out.textContent = 'deploy failed: ' + e.message;
+    toast('deploy failed', true);
+  } finally {
+    go.disabled = false;
+  }
 }
 
 /* ---- toast ---- */

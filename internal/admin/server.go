@@ -16,7 +16,9 @@ import (
 	"strings"
 	"time"
 
+	"openrelay/internal/httpapi"
 	"openrelay/internal/ratelimit"
+	"openrelay/internal/remotedeploy"
 	"openrelay/internal/store"
 	"openrelay/internal/wol"
 )
@@ -42,6 +44,20 @@ type Deps struct {
 	// Wake, when non-nil, delivers Wake-on-LAN magic packets; nil falls
 	// back to the default LAN broadcast (internal/wol.SendAll).
 	Wake wol.Waker
+	// RemoteDeploy installs the agent on a remote Windows host over
+	// WinRM (ADR-014); nil = the default deployer (WinRM + WMI
+	// bootstrap). Tests inject a fake through the Deployer interface.
+	RemoteDeploy Deployer
+	// HubURL is the MAIN listener's URL (scheme://host[:port]) as the
+	// TARGET sees it — LAN IP or domain, never localhost. Empty disables
+	// remote deploy (the endpoint responds 503).
+	HubURL string
+}
+
+// Deployer runs one remote agent install (ADR-014). Implemented by
+// *remotedeploy.Deployer; faked in tests.
+type Deployer interface {
+	Deploy(p remotedeploy.Params) []remotedeploy.Step
 }
 
 // Server is the admin plane.
@@ -52,6 +68,8 @@ type Server struct {
 	limit  *ratelimit.Limiter
 	hub    HubView
 	wake   wol.Waker
+	deploy Deployer
+	hubURL string
 }
 
 // New resolves (or creates) the TOTP secret and returns the admin server.
@@ -65,7 +83,7 @@ func New(ctx context.Context, d Deps) (*Server, bool, error) {
 	if d.Log == nil {
 		d.Log = slog.Default()
 	}
-	s := &Server{store: d.Store, log: d.Log, limit: d.LoginLimit, hub: d.Hub, wake: d.Wake}
+	s := &Server{store: d.Store, log: d.Log, limit: d.LoginLimit, hub: d.Hub, wake: d.Wake, deploy: d.RemoteDeploy, hubURL: d.HubURL}
 	if s.wake == nil {
 		s.wake = wol.SendAll
 	}
@@ -129,6 +147,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/api/devices/{id}/reset-key", s.auth(s.handleResetKey))
 	mux.HandleFunc("POST /admin/api/devices/{id}/kick", s.auth(s.handleKickDevice))
 	mux.HandleFunc("POST /admin/api/devices/{id}/wake", s.auth(s.handleWakeDevice))
+	mux.HandleFunc("POST /admin/api/deploy", s.auth(s.handleDeploy))
 	mux.HandleFunc("GET /admin/api/audit", s.auth(s.handleAudit))
 	mux.HandleFunc("/admin", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/", http.StatusMovedPermanently)
@@ -421,6 +440,67 @@ func (s *Server) handleWakeDevice(w http.ResponseWriter, r *http.Request) {
 	s.audit(r.Context(), "admin", "device.wake", id+" mac="+dev.WoLMAC+" packets="+strconv.Itoa(sent))
 	s.log.Info("wake packet sent", "device", id, "mac", dev.WoLMAC, "packets", sent)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "woke", "mac": dev.WoLMAC, "packets": sent})
+}
+
+// handleDeploy installs the agent service on a remote Windows host over
+// WinRM, bootstrapping it via WMI when the target has it disabled
+// (ADR-014). The admin TOTP session is the authorization; the operator
+// provides the target's admin credentials and they are used transiently
+// for this request only — never stored, never logged, never audited.
+// Synchronous: the install (download + service start) runs while the
+// request waits, and the response carries the per-step log.
+func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
+	if s.deploy == nil || s.hubURL == "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "remote deploy unavailable (no hub url configured)",
+		})
+		return
+	}
+	var body struct {
+		Host string `json:"host"`
+		User string `json:"user"`
+		Pass string `json:"pass"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
+		return
+	}
+	host := strings.TrimSpace(body.Host)
+	user := strings.TrimSpace(body.User)
+	if host == "" || user == "" || body.Pass == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "host, user and pass are required"})
+		return
+	}
+	steps := s.deploy.Deploy(remotedeploy.Params{
+		Host:          host,
+		User:          user,
+		Pass:          body.Pass,
+		InstallScript: httpapi.InstallScriptFor(s.hubURL, isTLSURL(s.hubURL)),
+	})
+	ok := true
+	for _, st := range steps {
+		if !st.OK {
+			ok = false
+		}
+	}
+	detail := host + " user=" + user
+	if ok {
+		detail += " result=installed"
+	} else {
+		detail += " result=failed"
+	}
+	s.audit(r.Context(), "admin", "device.deploy", detail)
+	if ok {
+		s.log.Info("remote deploy complete", "host", host, "user", user)
+	} else {
+		s.log.Warn("remote deploy failed", "host", host, "user", user)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "steps": steps})
+}
+
+// isTLSURL reports whether the advertised hub URL is https.
+func isTLSURL(u string) bool {
+	return strings.HasPrefix(u, "https://")
 }
 
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {

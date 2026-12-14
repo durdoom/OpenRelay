@@ -1,6 +1,6 @@
 # OpenRelay Development Roadmap
 
-Last updated: 2026-12-14 (session lifetime limits, ADR-013).
+Last updated: 2026-12-14 (remote deploy from the admin UI: WinRM + WMI bootstrap, ADR-014).
 
 This file is the working backlog. Items move to ADRs when a design
 decision is made, and to commits when shipped. Sizes: S (< day), M
@@ -105,6 +105,14 @@ the motivating ADR-010 case), relay transport:
   `session-ended` ctrl event (max-duration/idle) before teardown; web
   stops cleanly with the reason. Default off; idle counts
   controller-to-host activity, not attention.
+- [x] **Remote deploy from the admin UI** (ADR-014, owner ask — "winrm
+  off? turn it on with the admin creds"): `POST /admin/api/deploy`
+  installs the agent over WinRM (NTLM, masterzen/winrm); on WinRM-less
+  targets it first enables WinRM via WMI/DCOM
+  (`Invoke-CimMethod` → `Enable-PSRemoting`) and retries. Credentials
+  are transient (never stored/logged/audited); the install runs the
+  same idempotent `/install.ps1` with the advertised hub URL baked in
+  (domain or LAN IP, never loopback); audit row `device.deploy`.
 - [ ] ~~**Pairing code**~~ — superseded by the controller token
   (ADR-012): there is no per-device secret left to bootstrap.
 - [ ] **Firewall rule installer** for the hub port (server flag or

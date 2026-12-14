@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -22,6 +23,7 @@ import (
 	"openrelay/internal/httpapi"
 	"openrelay/internal/logging"
 	"openrelay/internal/metrics"
+	"openrelay/internal/netinfo"
 	"openrelay/internal/ratelimit"
 	"openrelay/internal/signaling"
 	"openrelay/internal/store"
@@ -137,7 +139,12 @@ func run() error {
 	// run, re-printed on demand via -admin-qr. The plane lives under the
 	// main listener at /admin/ (TOTP-gated); the dedicated -admin-addr
 	// listener stays available for operators who want it isolated.
-	adminSrv, adminCreated, err := admin.New(context.Background(), admin.Deps{Store: st, Log: log, Hub: hub})
+	// HubURL is how the TARGET hosts reach this hub (LAN IP or domain) —
+	// it lands inside the remote-deploy install script (ADR-014) and must
+	// never be a loopback address.
+	adminSrv, adminCreated, err := admin.New(context.Background(), admin.Deps{
+		Store: st, Log: log, Hub: hub, HubURL: advertisedHubURL(cfg),
+	})
 	if err != nil {
 		return fmt.Errorf("admin plane: %w", err)
 	}
@@ -279,4 +286,28 @@ func stopAdmin(srv *http.Server, shutdownCtx context.Context, log *slog.Logger) 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Warn("graceful shutdown incomplete", "listener", "admin", "err", err)
 	}
+}
+
+// advertisedHubURL builds the hub's URL as TARGET hosts reach it —
+// domain (TLS mode) or the primary LAN IP plus the main listen port.
+// Loopback addresses are useless inside a deploy script executed on
+// another machine; the LAN IP fallback keeps single-box LAN setups
+// working without configuration.
+func advertisedHubURL(cfg config.Config) string {
+	scheme, defaultPort := "http", "80"
+	if cfg.Domain != "" {
+		return "https://" + cfg.Domain
+	}
+	host := netinfo.LANIP()
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	_, port, err := net.SplitHostPort(cfg.ListenAddr)
+	if err != nil || port == "" {
+		port = "8080"
+	}
+	if port != defaultPort {
+		host += ":" + port
+	}
+	return scheme + "://" + host
 }
