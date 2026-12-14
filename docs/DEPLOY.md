@@ -114,6 +114,7 @@ operator (`-allow-input`) before input/files/terminal work.
 
 ## See also
 
+- docs/HUB.md: hub listeners, TLS/reverse proxy, flags, troubleshooting
 - ADR-005: key-authenticated registration (TOFU + per-connection challenge)
 - ADR-011: agent self-update via the `/dl` manifest
 - ADR-012: controller access tokens (no per-device password)

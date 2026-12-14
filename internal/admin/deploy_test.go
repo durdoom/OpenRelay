@@ -148,3 +148,100 @@ func TestDeployEndpointNoHubURL(t *testing.T) {
 		t.Fatalf("status %d body %s", status, body)
 	}
 }
+
+// deployerFunc adapts a closure to the Deployer interface: lets a test
+// flip hub state (the agent registering) mid-deploy.
+type deployerFunc func(remotedeploy.Params) []remotedeploy.Step
+
+func (f deployerFunc) Deploy(p remotedeploy.Params) []remotedeploy.Step { return f(p) }
+
+// shortOnlineWait shrinks the registration-verify budget for the test run.
+func shortOnlineWait(t *testing.T) {
+	t.Helper()
+	oldWait, oldPoll := deployOnlineWait, deployOnlinePoll
+	deployOnlineWait, deployOnlinePoll = 600*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { deployOnlineWait, deployOnlinePoll = oldWait, oldPoll })
+}
+
+// newDeployTestServerHub is newDeployTestServer with a scripted hub.
+func newDeployTestServerHub(t *testing.T, dep Deployer, hub *fakeHub) (*httptest.Server, *store.Store) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	srv, _, err := New(context.Background(), Deps{
+		Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Hub: hub, RemoteDeploy: dep, HubURL: "http://192.168.1.10:8080",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts, st
+}
+
+func TestDeployReportsDeviceOnline(t *testing.T) {
+	shortOnlineWait(t)
+	hub := &fakeHub{online: map[string]bool{}}
+	var st *store.Store
+	dep := deployerFunc(func(p remotedeploy.Params) []remotedeploy.Step {
+		// The install worked: mimic the agent registering with the hub
+		// (the hub writes the device row, then the device is online).
+		if err := st.UpsertDevice(context.Background(), store.Device{ID: "d1aa", Name: "PC-01", Mode: "managed"}); err != nil {
+			t.Errorf("upsert: %v", err)
+		}
+		hub.online["d1aa"] = true
+		return okSteps()
+	})
+	ts, storeGot := newDeployTestServerHub(t, dep, hub)
+	st = storeGot
+	status, body := deployReq(t, ts, st, `{"host":"PC-01","user":"admin","pass":"pw"}`)
+	if status != http.StatusOK {
+		t.Fatalf("status %d body %s", status, body)
+	}
+	if !strings.Contains(body, `"device online"`) || !strings.Contains(body, `"detail":"PC-01 (d1aa) online"`) {
+		t.Fatalf("body %s", body)
+	}
+	if !strings.Contains(body, `"ok":true`) {
+		t.Fatalf("body %s", body)
+	}
+}
+
+func TestDeployDeviceOnlineTimeout(t *testing.T) {
+	shortOnlineWait(t)
+	hub := &fakeHub{online: map[string]bool{}}
+	dep := deployerFunc(func(p remotedeploy.Params) []remotedeploy.Step { return okSteps() })
+	ts, st := newDeployTestServerHub(t, dep, hub)
+	status, body := deployReq(t, ts, st, `{"host":"PC-01","user":"admin","pass":"pw"}`)
+	if status != http.StatusOK {
+		t.Fatalf("status %d body %s", status, body)
+	}
+	// The service is installed and Running, but nothing registered: the
+	// deploy must NOT report success (that silence cost a whole session).
+	if !strings.Contains(body, `"ok":false`) {
+		t.Fatalf("body %s", body)
+	}
+	if !strings.Contains(body, "service.log") {
+		t.Fatalf("body missing the service.log hint: %s", body)
+	}
+}
+
+func TestDeployRedeployAlreadyOnline(t *testing.T) {
+	shortOnlineWait(t)
+	hub := &fakeHub{online: map[string]bool{"h1": true}}
+	dep := deployerFunc(func(p remotedeploy.Params) []remotedeploy.Step { return okSteps() })
+	ts, st := newDeployTestServerHub(t, dep, hub)
+	if err := st.UpsertDevice(context.Background(), store.Device{ID: "h1", Name: "PC-01", Mode: "managed"}); err != nil {
+		t.Fatal(err)
+	}
+	status, body := deployReq(t, ts, st, `{"host":"PC-01","user":"admin","pass":"pw"}`)
+	if status != http.StatusOK {
+		t.Fatalf("status %d body %s", status, body)
+	}
+	if !strings.Contains(body, `"ok":true`) || !strings.Contains(body, "PC-01 (h1) online") {
+		t.Fatalf("body %s", body)
+	}
+}

@@ -32,7 +32,12 @@ follows.
    the trust path) and runs the **same idempotent `/install.ps1`** the
    hub serves, executed base64-wrapped inside the script block (no
    quoting layer can mangle it). Steps: probe → install → verify
-   (service Running). The response carries the per-step log. A pure-Go
+   (service Running) → **device online** (amended 2026-12-14: the hub
+   polls its own registry until the deployed agent registers, 45 s
+   budget; a device already online whose name matches the target counts
+   immediately — redeploy. A service that runs but never registers is
+   now a failed deploy, not a green one — that silence once masked a
+   supervisor bug). The response carries the per-step log. A pure-Go
    WinRM client was evaluated first and rejected: against current
    Windows builds its NTLM exchange was rejected with 401 while the
    OS's own client worked — keeping third-party auth code out of the

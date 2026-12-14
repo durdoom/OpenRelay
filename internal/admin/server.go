@@ -506,22 +506,41 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "host, user and pass are required"})
 		return
 	}
+	// Record which devices were online before the install, so the
+	// post-install step can tell "the agent registered" from "was already
+	// talking to us". Skipped when there is no hub (deploy then degrades
+	// to the service-level verify inside the deployer).
+	before, canVerify := s.onlineSnapshot(r.Context())
 	steps := s.deploy.Deploy(remotedeploy.Params{
 		Host:          host,
 		User:          user,
 		Pass:          body.Pass,
 		InstallScript: httpapi.InstallScriptFor(s.hubURL, isTLSURL(s.hubURL)),
 	})
-	ok := true
+	installOK := true
 	for _, st := range steps {
 		if !st.OK {
+			installOK = false
+		}
+	}
+	ok := installOK
+	// The service being Running proved nothing once: the supervisor could
+	// sit in a silent spawn loop while SCM reports green. The install is
+	// only a success when the agent actually registered with the hub.
+	if ok && canVerify {
+		online := s.verifyDeviceOnline(r.Context(), before, host)
+		steps = append(steps, online)
+		if !online.OK {
 			ok = false
 		}
 	}
 	detail := host + " user=" + user
-	if ok {
+	switch {
+	case ok:
 		detail += " result=installed"
-	} else {
+	case installOK:
+		detail += " result=no-registration"
+	default:
 		detail += " result=failed"
 	}
 	s.audit(r.Context(), "admin", "device.deploy", detail)
@@ -531,6 +550,105 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("remote deploy failed", "host", host, "user", user)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "steps": steps})
+}
+
+// Deploy registration-verify knobs. The agent normally registers seconds
+// after the service starts; the budget exists for slow first boots
+// (defender scans of a fresh 12 MB exe, sluggish VMs). Overridden in tests.
+var (
+	deployOnlineWait = 45 * time.Second
+	deployOnlinePoll = 1500 * time.Millisecond
+)
+
+// onlineSnapshot records which devices were online before an install.
+// ok is false when there is no hub or the registry failed — the online
+// step is then skipped entirely.
+func (s *Server) onlineSnapshot(ctx context.Context) (map[string]bool, bool) {
+	if s.hub == nil {
+		return nil, false
+	}
+	devs, err := s.store.ListDevices(ctx)
+	if err != nil {
+		return nil, false
+	}
+	before := make(map[string]bool, len(devs))
+	for _, d := range devs {
+		before[d.ID] = s.hub.IsOnline(d.ID)
+	}
+	return before, true
+}
+
+// verifyDeviceOnline waits until the freshly installed agent proves
+// itself by registering with the hub, or the budget runs out. Two green
+// paths, checked on every poll: a device whose name matches the target
+// host is online (the deployed machine, fresh or redeployed — the host
+// must be a machine name; IPs never match); or a device that was offline
+// (or unknown) at the snapshot comes online — a fresh install on a host
+// addressed by IP. A redeploy-by-IP of an already-online machine matches
+// neither and honestly times out.
+func (s *Server) verifyDeviceOnline(ctx context.Context, before map[string]bool, host string) remotedeploy.Step {
+	deadline := time.Now().Add(deployOnlineWait)
+	for {
+		if label, ok := s.matchedOnlineDevice(ctx, host); ok {
+			return remotedeploy.Step{Name: "device online", OK: true, Detail: label + " online"}
+		}
+		if label, ok := s.newlyOnlineDevice(ctx, before); ok {
+			return remotedeploy.Step{Name: "device online", OK: true, Detail: label + " registered"}
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return remotedeploy.Step{Name: "device online", OK: false, Detail: "request cancelled while waiting for the agent to register"}
+		case <-time.After(deployOnlinePoll):
+		}
+	}
+	return remotedeploy.Step{Name: "device online", OK: false,
+		Detail: fmt.Sprintf("no device registered within %s — the service is running but the agent is not reaching the hub; check service.log in the agent state dir on the host", deployOnlineWait)}
+}
+
+// matchedOnlineDevice finds an online device whose name matches the
+// deploy host (host may carry a domain suffix; IPs never match).
+func (s *Server) matchedOnlineDevice(ctx context.Context, host string) (string, bool) {
+	short := strings.ToLower(host)
+	if i := strings.IndexByte(short, '.'); i > 0 {
+		short = short[:i]
+	}
+	devs, err := s.store.ListDevices(ctx)
+	if err != nil {
+		return "", false
+	}
+	for _, d := range devs {
+		if s.hub.IsOnline(d.ID) && strings.EqualFold(d.Name, short) {
+			return devLabel(d), true
+		}
+	}
+	return "", false
+}
+
+// newlyOnlineDevice finds a device that is online now but was offline or
+// unknown at the snapshot.
+func (s *Server) newlyOnlineDevice(ctx context.Context, before map[string]bool) (string, bool) {
+	devs, err := s.store.ListDevices(ctx)
+	if err != nil {
+		return "", false
+	}
+	for _, d := range devs {
+		if s.hub.IsOnline(d.ID) && !before[d.ID] {
+			return devLabel(d), true
+		}
+	}
+	return "", false
+}
+
+// devLabel renders a device for a step detail: NAME (id8).
+func devLabel(d store.Device) string {
+	id := d.ID
+	if len(id) > 8 {
+		id = id[:8]
+	}
+	return d.Name + " (" + id + ")"
 }
 
 // isTLSURL reports whether the advertised hub URL is https.

@@ -1,6 +1,6 @@
 # OpenRelay Development Roadmap
 
-Last updated: 2026-12-14 (single admin entry: login → console → View → session, ADR-015).
+Last updated: 2026-12-14 (deploy verifies device online; docs/HUB.md: ports, TLS/NPM, flags, troubleshooting).
 
 This file is the working backlog. Items move to ADRs when a design
 decision is made, and to commits when shipped. Sizes: S (< day), M
@@ -114,7 +114,12 @@ the motivating ADR-010 case), relay transport:
   runs the same idempotent `/install.ps1` with the advertised hub URL
   baked in (domain or LAN IP, never loopback); audit row `device.deploy`.
   Windows hub required (the runner and bootstrap shell out to
-  powershell.exe); live-tested end to end on a workgroup host.
+  powershell.exe); live-tested end to end on a workgroup host. The
+  deploy's last step now waits for the agent to actually register with
+  the hub (45 s budget): a service that runs but never registers is
+  reported as a failure, not a success — that silence masked a real
+  supervisor bug once (fixed in the same pass: spawn failures are
+  logged, an unrunnable sidecar self-heals).
 - [x] **Single admin entry** (ADR-015, owner ask — "login → admin
   console → View → session, no second code"): the admin session mints
   the view token silently (`GET /admin/api/controller-token`), the
@@ -245,9 +250,9 @@ the motivating ADR-010 case), relay transport:
   (ADR-005) and no per-device second factor. Adding one would mean
   typing a code on every PC for every viewer — the owner explicitly
   does not want that. Size: M → won't do.
-- [ ] **Session lifetime limits**: max duration / idle timeout,
-  configurable per device; the agent ends the session at the limit
-  with a `ctrl` notice. Size: S/M.
+- [x] **Session lifetime limits** (ADR-013, shipped — see the quick
+  wins entry above): max duration / idle timeout, agent-side, with a
+  `ctrl` notice before teardown.
 - [ ] **mDNS discovery** (`_openrelay._tcp`) for zero-config LAN
   onboarding of controllers. Size: M.
 
@@ -259,9 +264,10 @@ the motivating ADR-010 case), relay transport:
   Size: M.
 - [ ] **Load test**: N hosts × M controllers through one hub, envelope
   forwarding bench, relay fan-out; publish numbers. Size: M.
-- [ ] **Docs pass**: hub behind TLS, ports reference, agent flags
-  reference, troubleshooting (the capture WARN and its meanings) — the
-  deployment/installation half is done (docs/DEPLOY.md). Size: S.
+- [x] **Docs pass**: hub listeners/ports + TLS (native Let's Encrypt and
+  reverse-proxy caveats) + server/agent flags + troubleshooting (spawn
+  failures, capture WARNs, lockout recovery) in docs/HUB.md; the
+  deployment/installation half lives in docs/DEPLOY.md. Size: S.
 
 ## Parking lot (ideas without a slot yet)
 
