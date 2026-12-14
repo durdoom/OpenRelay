@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { clearToken, controllerAuth, controllerAuthViaAdmin, listDevices, storedToken, Signal, type Device, type Envelope } from "./signal";
+import { clearToken, controllerAuth, controllerAuthViaAdmin, authHeaders, listDevices, storedToken, Signal, type Device, type Envelope } from "./signal";
 import { FrameReassembler, ortHeaderLen } from "./frames";
 import { FileTransfer, fmtBytes, initialFilesState, type FilesState } from "./files";
 import { TermSession, initialTermState, type TermState } from "./term";
@@ -32,6 +32,12 @@ const ICE_NOTE = new Map<string, string>([
 ]);
 
 export function App() {
+  /** Entry gate (ADR-015): until the browser proves it may see anything
+   * (a stored view token, or a silent mint off the admin session), the
+   * app renders nothing and — on failure — redirects to the admin
+   * login. The device list and stats are server-gated anyway. */
+  const [gated, setGated] = useState(true);
+  const gatedRef = useRef(true);
   const [stats, setStats] = useState<Stats | null>(null);
   const [devices, setDevices] = useState<Device[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -76,9 +82,10 @@ export function App() {
   useEffect(() => {
     let alive = true;
     const tick = async () => {
+      if (gatedRef.current) return; // gate not passed yet: fetches 401
       try {
         const [s, d] = await Promise.all([
-          fetch("/stats").then((r) => {
+          fetch("/stats", { headers: authHeaders() }).then((r) => {
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
             return r.json() as Promise<Stats>;
           }),
@@ -104,32 +111,43 @@ export function App() {
   // Single entry (ADR-015): this browser may already hold the admin
   // session cookie (the operator logged into /admin/) — mint the view
   // token silently, then honor the admin UI's View deep-link
-  // (/?device=<id>) by starting that session straight away.
+  // (/?device=<id>) by starting that session straight away. Without a
+  // token and without an admin session there is NOTHING to show:
+  // redirect to the admin login.
   const bootOnce = useRef(false);
   useEffect(() => {
     if (bootOnce.current) return;
     bootOnce.current = true;
-    const want = new URLSearchParams(location.search).get("device");
-    if (!storedToken()) {
-      void controllerAuthViaAdmin();
-    }
-    if (want) {
-      const tryStart = async (tries: number) => {
-        // Read fresh state: this closure's `devices` stays null forever.
-        const list = await listDevices().catch(() => null);
-        const dev = (list ?? []).find((d) => d.id === want);
-        if (dev) {
-          void startSession(dev);
-        } else if (tries > 0) {
-          setTimeout(() => void tryStart(tries - 1), 1500);
-        } else {
-          setError(`device from the link not found: ${want}`);
+    const go = async () => {
+      if (!storedToken()) {
+        const tok = await controllerAuthViaAdmin();
+        if (!tok) {
+          location.href = "/admin/";
+          return;
         }
-      };
-      // Give the silent mint a moment, then keep looking while the
-      // device list resolves.
-      setTimeout(() => void tryStart(20), 800);
-    }
+      }
+      gatedRef.current = false;
+      setGated(false);
+      const want = new URLSearchParams(location.search).get("device");
+      if (want) {
+        const tryStart = async (tries: number) => {
+          // Read fresh state: this closure's `devices` stays null forever.
+          const list = await listDevices().catch(() => null);
+          const dev = (list ?? []).find((d) => d.id === want);
+          if (dev) {
+            void startSession(dev);
+          } else if (tries > 0) {
+            setTimeout(() => void tryStart(tries - 1), 1500);
+          } else {
+            setError(`device from the link not found: ${want}`);
+          }
+        };
+        // Give the silent mint a moment, then keep looking while the
+        // device list resolves.
+        setTimeout(() => void tryStart(20), 800);
+      }
+    };
+    void go();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -500,6 +518,11 @@ export function App() {
       </button>
     </form>
   );
+
+  // Gated (ADR-015): an anonymous browser sees a blank page for the
+  // instant before the redirect to /admin/ — no names, no counts, no
+  // server banner.
+  if (gated) return <main class="wrap" />;
 
   return (
     <main class="wrap">

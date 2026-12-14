@@ -40,3 +40,10 @@ had already proven possession of the secret seconds earlier.
 - Deep links carry device IDs (opaque), never names; a stale link
   surfaces a clear "device from the link not found" error instead of
   silently connecting to the wrong machine.
+- Nothing is visible to anonymous visitors (owner requirement): the
+  public controller API (`/api/devices`, `/stats`) answers 401 unless
+  the request carries a valid view token or admin cookie
+  (`admin.Server.Authorize`, fail closed), and the controller app,
+  finding neither a token nor a mintable admin session, redirects
+  bare `/` to the admin login. The STRIDE-lite pass lives in
+  docs/SECURITY.md.

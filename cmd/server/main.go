@@ -170,10 +170,14 @@ func run() error {
 	}
 
 	handler := httpapi.NewRouter(httpapi.Deps{
-		Hub:            hub,
-		Metrics:        met,
-		Registry:       st,
-		ControllerAuth: adminSrv, // the admin secret mints controller tokens (ADR-012)
+		Hub:      hub,
+		Metrics:  met,
+		Registry: st,
+		// The admin secret both mints controller tokens (ADR-012) and
+		// authorizes reads of the public controller API (ADR-015):
+		// anonymous visitors get nothing.
+		ControllerAuth: adminSrv,
+		Authorize:      adminSrv,
 		WSLimit:        wsLimit,
 		Dist:           dist.FS(),
 	})

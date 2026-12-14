@@ -136,6 +136,21 @@ func (s *Server) ValidControllerToken(token string) bool {
 	return ValidControllerToken(s.secret, token, time.Now())
 }
 
+// Authorize reports whether the request may read the controller API on
+// the main listener (device list, stats): either a valid admin session
+// cookie or a valid controller token (ADR-015 — the hub's public
+// surface shows nothing to anonymous readers).
+func (s *Server) Authorize(r *http.Request) bool {
+	if tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "); tok != r.Header.Get("Authorization") &&
+		s.ValidControllerToken(tok) {
+		return true
+	}
+	if c, err := r.Cookie("or_admin"); err == nil && ValidSessionCookie(s.secret, c.Value, time.Now()) {
+		return true
+	}
+	return false
+}
+
 // Handler builds the admin routes: the single-page UI under /admin/ and
 // the JSON API under /admin/api/.
 func (s *Server) Handler() http.Handler {

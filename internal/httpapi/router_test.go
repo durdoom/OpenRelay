@@ -129,8 +129,18 @@ func TestWSRateLimited(t *testing.T) {
 	}
 }
 
+// stubAuthorize accepts requests carrying the header stubAuthHeader
+// (stand-in for the admin plane's Authorize, ADR-015).
+type stubAuthorize struct{}
+
+const stubAuthHeader = "Bearer letmein"
+
+func (s *stubAuthorize) Authorize(r *http.Request) bool {
+	return r.Header.Get("Authorization") == stubAuthHeader || r.URL.Query().Get("cookie") == "yes"
+}
+
 func TestStatsShape(t *testing.T) {
-	srv := httptest.NewServer(NewRouter(Deps{Metrics: metrics.New()}))
+	srv := httptest.NewServer(NewRouter(Deps{Metrics: metrics.New(), Authorize: &stubAuthorize{}}))
 	t.Cleanup(srv.Close)
 
 	resp, err := http.Get(srv.URL + "/stats")
@@ -138,11 +148,25 @@ func TestStatsShape(t *testing.T) {
 		t.Fatalf("get: %v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("anonymous /stats must be 401, got %d", resp.StatusCode)
+	}
+
+	authed, err := http.NewRequest("GET", srv.URL+"/stats", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authed.Header.Set("Authorization", stubAuthHeader)
+	resp2, err := http.DefaultClient.Do(authed)
+	if err != nil {
+		t.Fatalf("get authed: %v", err)
+	}
+	defer func() { _ = resp2.Body.Close() }()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp2.StatusCode)
 	}
 	var snap metrics.Snapshot
-	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+	if err := json.NewDecoder(resp2.Body).Decode(&snap); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
 	if snap.Version != "dev" {
@@ -192,10 +216,25 @@ func TestDevicesEndpoint(t *testing.T) {
 		{ID: "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", Name: "desktop", Platform: "windows", Mode: "managed"},
 		{ID: "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", Name: "laptop", Platform: "linux", Mode: "assisted"},
 	}}
-	srv := httptest.NewServer(NewRouter(Deps{Hub: hub, Metrics: metrics.New(), Registry: reg}))
+	srv := httptest.NewServer(NewRouter(Deps{Hub: hub, Metrics: metrics.New(), Registry: reg, Authorize: &stubAuthorize{}}))
 	t.Cleanup(srv.Close)
 
-	resp, err := http.Get(srv.URL + "/api/devices")
+	// Anonymous readers get nothing (ADR-015).
+	anon, err := http.Get(srv.URL + "/api/devices")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = anon.Body.Close()
+	if anon.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("anonymous status %d, want 401", anon.StatusCode)
+	}
+
+	req, err := http.NewRequest("GET", srv.URL+"/api/devices", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", stubAuthHeader)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,9 +255,14 @@ func TestDevicesEndpoint(t *testing.T) {
 }
 
 func TestDevicesEndpointNoRegistry(t *testing.T) {
-	srv := httptest.NewServer(NewRouter(Deps{}))
+	srv := httptest.NewServer(NewRouter(Deps{Authorize: &stubAuthorize{}}))
 	t.Cleanup(srv.Close)
-	resp, err := http.Get(srv.URL + "/api/devices")
+	req, err := http.NewRequest("GET", srv.URL+"/api/devices", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", stubAuthHeader)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -315,3 +315,19 @@ the WMI bootstrap widens the attack surface only toward hosts the
 operator could already reach with the same credentials; workgroup
 targets get Public-profile rules scoped to the local subnet
 (`SkipNetworkProfileCheck`), not a blanket enable.
+
+## STRIDE-lite review — single admin entry (ADR-015)
+
+Scope: `GET /admin/api/controller-token` (silent view-token mint off
+the admin session), the `/?device=<id>` deep link, and the new gate on
+the public controller API (`/api/devices`, `/stats`) — the owner's
+requirement: **nothing is visible without auth**.
+
+| Category | Current state | Disposition |
+| --- | --- | --- |
+| Spoofing | the gate accepts only a valid admin session cookie or a valid controller token (same HMAC secret, domain-separated); the silent mint is itself behind the admin cookie check | OK |
+| Tampering | no new writes: the gate covers reads only; the mint endpoint reuses the admin `auth` wrapper verbatim | OK |
+| Repudiation | token mints via TOTP exchange were already implicit in every login; the silent mint is the same issuance with a different transport — no separate audit trail needed (the admin login row already marks the session) | OK |
+| Information disclosure | `/api/devices` and `/stats` answer 401 to anonymous readers (fail closed — a deployment without the admin plane serves nothing); device names/platform/online now reach only authorized readers; the deep link carries an opaque device id, never a name | OK |
+| Denial of service | the gate is a header/cookie check on two cheap endpoints; no new rate-limit surface | OK |
+| Elevation of privilege | **the model change**: a logged-in admin browser now holds a view token without a second prompt — the browser that could already redeploy every host (ADR-014) gains view access to all of them. Accepted: same single-operator trust anchor as ADR-012's consolidation; an anonymous visitor gets strictly less than before | accepted, documented |

@@ -29,6 +29,12 @@ export function storedToken(): string {
   return localStorage.getItem(TOKEN_KEY) ?? "";
 }
 
+/** Auth header for the gated controller API (device list, stats). */
+export function authHeaders(): Record<string, string> {
+  const tok = storedToken();
+  return tok ? { authorization: `Bearer ${tok}` } : {};
+}
+
 export function saveToken(tok: string) {
   localStorage.setItem(TOKEN_KEY, tok);
 }
@@ -177,9 +183,9 @@ export class Signal {
   }
 }
 
-/** Fetch the device list from the server. */
+/** Fetch the device list from the server (gated, ADR-015). */
 export async function listDevices(): Promise<Device[]> {
-  const res = await fetch("/api/devices");
+  const res = await fetch("/api/devices", { headers: authHeaders() });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return (await res.json()) as Device[];
 }

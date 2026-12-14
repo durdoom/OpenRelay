@@ -38,6 +38,15 @@ type ControllerAuth interface {
 	IssueControllerToken() (string, error)
 }
 
+// Authorize reports whether the request may read the controller API
+// (device list, server stats): a valid controller token or an admin
+// session cookie (ADR-015). Implemented by *admin.Server. When nil the
+// endpoints fail closed — nothing is visible without a deployment that
+// can authorize.
+type Authorize interface {
+	Authorize(r *http.Request) bool
+}
+
 // Deps bundles the collaborators the HTTP layer needs.
 type Deps struct {
 	Hub      *signaling.Hub
@@ -46,6 +55,9 @@ type Deps struct {
 	// ControllerAuth, when nil, /api/controller-auth responds 503 (the
 	// deployment has no admin secret — unit tests).
 	ControllerAuth ControllerAuth
+	// Authorize, when nil, /api/devices and /stats respond 401 (fail
+	// closed: the deployment has no way to authorize readers).
+	Authorize Authorize
 	// ControllerAuthLimit bounds controller-auth attempts per remote IP;
 	// nil = 5/min burst 5 (the admin-login budget).
 	ControllerAuthLimit *ratelimit.Limiter
@@ -66,8 +78,8 @@ func NewRouter(d Deps) http.Handler {
 	r.Use(middleware.RequestID, middleware.Recoverer)
 
 	r.Get("/healthz", handleHealthz)
-	r.Get("/stats", handleStats(d.Metrics))
-	r.Get("/api/devices", handleDevices(d.Registry, d.Hub))
+	r.Get("/stats", gate(d.Authorize, handleStats(d.Metrics)))
+	r.Get("/api/devices", gate(d.Authorize, handleDevices(d.Registry, d.Hub)))
 	r.Post("/api/controller-auth", handleControllerAuth(d.ControllerAuth, d.ControllerAuthLimit))
 	r.Get("/install.ps1", handleInstallScript())
 	r.Get("/dl", handleDistroIndex(d.Dist))
@@ -138,6 +150,20 @@ func handleDevices(reg DeviceRegistry, hub *signaling.Hub) http.HandlerFunc {
 			})
 		}
 		writeJSON(w, http.StatusOK, view)
+	}
+}
+
+// gate fails closed: the controller API (device list, stats) stays
+// invisible to anyone the admin plane cannot authorize (ADR-015 —
+// nothing is readable without a session or a view token).
+func gate(a Authorize, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if a == nil || !a.Authorize(r) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="controller"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
 	}
 }
 
