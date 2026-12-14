@@ -54,16 +54,18 @@ func (s dcSinkChan) Send(b []byte) error     { return s.dc.Send(b) }
 func (s dcSinkChan) BufferedAmount() uint64  { return s.dc.BufferedAmount() }
 func (s dcSinkChan) Close() error            { return s.dc.Close() }
 
-// relaySinkChan adapts the session Sender to chanSink: control JSON
-// travels as a chan-tagged relay envelope, bulk bytes as a chan-tagged
-// binary relay frame (the hub bridges protocol versions transparently).
+// relaySinkChan adapts the session Sender to chanSink for one tunnel
+// channel (ADR-010 amendment 3): control JSON travels as a chan-tagged
+// relay envelope, bulk bytes as a chan-flagged binary relay frame (the
+// hub bridges protocol versions transparently).
 type relaySinkChan struct {
 	snd   Sender
+	tag   string
 	bytes *atomic.Int64
 }
 
 func (s relaySinkChan) SendText(t string) error {
-	return s.snd.Reply(signaling.TypeRelay, signaling.RelayPayload{Ch: signaling.ChanFiles, Text: t})
+	return s.snd.Reply(signaling.TypeRelay, signaling.RelayPayload{Ch: s.tag, Text: t})
 }
 
 func (s relaySinkChan) Send(b []byte) error {
@@ -73,10 +75,10 @@ func (s relaySinkChan) Send(b []byte) error {
 	if s.snd.ReplyChan != nil {
 		// Chan-flagged frame (flags=1, payload [tag][bytes]): receivers
 		// tell tunnel data from media by the flag, never by guessing.
-		return s.snd.ReplyChan(signaling.ChanFiles, b)
+		return s.snd.ReplyChan(s.tag, b)
 	}
 	return s.snd.Reply(signaling.TypeRelay, signaling.RelayPayload{
-		Ch:   signaling.ChanFiles,
+		Ch:   s.tag,
 		Data: base64.StdEncoding.EncodeToString(b),
 	})
 }
@@ -102,7 +104,7 @@ func (m *Manager) serveFiles(act *activeSession, dc *webrtc.DataChannel) {
 	if dc != nil {
 		sink = dcSinkChan{dc}
 	} else {
-		sink = relaySinkChan{snd: act.relay, bytes: &act.relayBytes}
+		sink = relaySinkChan{snd: act.relay, tag: signaling.ChanFiles, bytes: &act.relayBytes}
 	}
 	st := &filesState{act: act, store: m.cfg.Files, sink: sink}
 	act.files.Store(st)
@@ -120,8 +122,13 @@ func (m *Manager) serveFiles(act *activeSession, dc *webrtc.DataChannel) {
 
 // tunnel feeds one relay-tunnel message into the same handlers the p2p
 // channel uses: a chan binary frame carries bare upload chunks, the
-// chan-tagged envelope carries the control JSON.
+// chan-tagged envelope carries the control JSON. The p2p consent gate
+// (channel-level, inputOK) becomes per-message here.
 func (st *filesState) tunnel(data []byte) {
+	if !st.act.inputOK {
+		st.fileError("", "input-consent-required")
+		return
+	}
 	if len(data) > 0 && data[0] == '{' {
 		st.onControl(data)
 		return

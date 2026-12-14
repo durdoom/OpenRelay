@@ -26,6 +26,12 @@ export const TAG_FILES = "f";
 export const TAG_TERM = "t";
 export const TAG_AUDIO = "a";
 
+/** Tags whose agent-side handler starts on an explicit open marker:
+ * the terminal spawns its shell and audio opens its capture on
+ * chan-open (the p2p DataChannel open event has no tunnel equivalent).
+ * files is request/response and needs no marker. */
+const ANNOUNCE = new Set([TAG_TERM, TAG_AUDIO]);
+
 /** One virtual channel bound to a tag on the relay tunnel. */
 export class VirtualChan implements Chan {
   binaryType = "arraybuffer";
@@ -66,6 +72,12 @@ export class VirtualChan implements Chan {
   }
 
   close(): void {
+    // Tell the agent to stop the handler (kill the shell / stop the
+    // capture) before dropping the channel locally. Teardown paths use
+    // shut() instead — the whole session is dying there anyway.
+    if (ANNOUNCE.has(this.tag) && this.readyState === "open") {
+      this.hub.sendText(this.tag, JSON.stringify({ kind: "chan-close" }));
+    }
     this.hub.remove(this.tag);
     this.shut();
   }
@@ -93,14 +105,25 @@ export class ChanHub {
     if (!v) {
       v = new VirtualChan(this, tag);
       this.chans.set(tag, v);
-      if (this.alive()) v.open();
+      if (this.alive()) this.activate(v);
     }
     return v;
   }
 
   /** The relay answer arrived: open every channel created so far. */
   ready() {
-    for (const v of this.chans.values()) v.open();
+    for (const v of this.chans.values()) {
+      if (v.readyState === "connecting") this.activate(v);
+    }
+  }
+
+  /** Open a virtual channel and announce it to the agent if the tag's
+   * handler needs the explicit marker. */
+  private activate(v: VirtualChan) {
+    v.open();
+    if (ANNOUNCE.has(v.tag)) {
+      this.sendText(v.tag, JSON.stringify({ kind: "chan-open" }));
+    }
   }
 
   /** Binary relay frame with flags=1: payload is [tag][bytes]. */

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/json"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -8,18 +9,22 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"openrelay/agent/audio"
+	"openrelay/internal/signaling"
 )
 
 // audioState is the per-session or-audio channel handler (ADR-009 M4c):
 // one-way host→controller stream of 48 kHz mono s16le frames captured
 // from the default render endpoint (WASAPI loopback). Session-grade
-// consent: the view-session password authorizes it, and the host logs a
-// loud notice when capture starts. Backpressure drops frames whole once
-// the channel queues past the limit — audio is real-time, never delayed.
+// consent: the view session authorizes it, and the host logs a loud
+// notice when capture starts. Backpressure drops frames whole once the
+// channel queues past the limit — audio is real-time, never delayed.
+// On the relay tunnel (amendment 3) capture starts on the chan-open
+// control instead of channel open; frames go through the chanSink.
 type audioState struct {
-	m   *Manager
-	act *activeSession
-	dc  *webrtc.DataChannel
+	m     *Manager
+	act   *activeSession
+	sink  chanSink
+	relay bool
 
 	cap    audio.Source
 	mu     sync.Mutex
@@ -29,35 +34,79 @@ type audioState struct {
 }
 
 // serveAudio wires the or-audio channel. Capture starts on channel open
-// and dies with the channel; a controller that never opens the channel
-// never touches the microphone-adjacent machinery at all.
+// (p2p) or the chan-open control (tunnel) and dies with the channel; a
+// controller that never opens the channel never touches the capture
+// machinery at all.
 func (m *Manager) serveAudio(act *activeSession, dc *webrtc.DataChannel) {
-	st := &audioState{m: m, act: act, dc: dc}
-	dc.OnOpen(func() {
-		if m.cfg.Audio == nil {
-			sendTermDenied(dc, "audio-unsupported") // reuse the notice shape
-			return
+	var st *audioState
+	if dc != nil {
+		st = &audioState{m: m, act: act, sink: dcSinkChan{dc}}
+		dc.OnOpen(func() { st.startCapture() })
+		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+			// One-way channel: inbound frames are protocol violations.
+			st.bad.Add(1)
+		})
+		dc.OnClose(func() { st.cleanup() })
+	} else {
+		st = &audioState{
+			m: m, act: act,
+			sink:  relaySinkChan{snd: act.relay, tag: signaling.ChanAudio, bytes: &act.relayBytes},
+			relay: true,
 		}
-		cap, err := m.cfg.Audio() // one loopback capture per channel
-		if err != nil {
-			m.log.Warn("audio capture unavailable", "from", act.peerID, "err", err)
-			sendTermDenied(dc, "audio-unavailable")
-			return
-		}
-		st.cap = cap
-		st.mu.Lock()
-		st.pump = true
-		st.mu.Unlock()
-		act.audios.Add(1)
-		m.log.Warn("AUDIO CAPTURE STARTED: controller hears this host's playback",
-			"from", act.peerID)
-		go st.pumpLoop()
-	})
-	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-		// One-way channel: inbound frames are protocol violations.
+	}
+	act.audioSt.Store(st)
+}
+
+// tunnel routes one relay-tunnel message: only the lifecycle controls
+// are expected inbound — the channel is one-way.
+func (st *audioState) tunnel(data []byte) {
+	var c struct {
+		Kind string `json:"kind"`
+	}
+	if err := json.Unmarshal(data, &c); err != nil {
 		st.bad.Add(1)
-	})
-	dc.OnClose(func() { st.cleanup() })
+		return
+	}
+	switch c.Kind {
+	case "chan-open":
+		st.startCapture()
+	case "chan-close":
+		st.cleanup()
+	default:
+		st.bad.Add(1)
+	}
+}
+
+// startCapture opens the loopback capture — the p2p OnOpen body, and
+// the tunnel's chan-open action.
+func (st *audioState) startCapture() {
+	if st.m.cfg.Audio == nil {
+		st.sendDenied("audio-unsupported")
+		return
+	}
+	cap, err := st.m.cfg.Audio() // one loopback capture per channel
+	if err != nil {
+		st.m.log.Warn("audio capture unavailable", "from", st.act.peerID, "err", err)
+		st.sendDenied("audio-unavailable")
+		return
+	}
+	st.cap = cap
+	st.mu.Lock()
+	st.pump = true
+	st.mu.Unlock()
+	st.act.audios.Add(1)
+	st.m.log.Warn("AUDIO CAPTURE STARTED: controller hears this host's playback",
+		"from", st.act.peerID, "tunnel", st.relay)
+	go st.pumpLoop()
+}
+
+// sendDenied delivers the unsupported/unavailable notice.
+func (st *audioState) sendDenied(reason string) {
+	b, err := json.Marshal(&map[string]string{"kind": "audio-denied", "reason": reason})
+	if err != nil {
+		return
+	}
+	_ = st.sink.SendText(string(b))
 }
 
 // pumpLoop converts captured packets into wire frames and streams them,
@@ -90,11 +139,11 @@ func (st *audioState) pumpLoop() {
 		}
 		for _, frame := range audio.SplitFrames(pkt) {
 			// Backpressure: past the limit, drop the frame (not delay it).
-			if st.dc.BufferedAmount() > 2*1024*1024 {
+			if st.sink.BufferedAmount() > 2*1024*1024 {
 				dropped++
 				continue
 			}
-			if st.dc.Send(frame) != nil {
+			if st.sink.Send(frame) != nil {
 				return
 			}
 			st.frames.Add(1)
@@ -106,8 +155,8 @@ func (st *audioState) pumpLoop() {
 	}
 }
 
-// cleanup stops capture and the pump when the channel dies (also fired
-// by pc.Close during session teardown). Idempotent.
+// cleanup stops capture and the pump when the channel dies (dc.OnClose
+// on p2p, chan-close or capture end on the tunnel). Idempotent.
 func (st *audioState) cleanup() {
 	st.mu.Lock()
 	st.pump = false

@@ -115,6 +115,12 @@ export class TermSession {
         this.term?.write(`\x1b[31mhost denied the terminal: ${p.reason ?? "unknown"}\x1b[0m\r\n`);
         this.emit({ open: true, denied: p.reason ?? "unknown", dead: true });
       }
+      if (p.kind === "term-closed") {
+        // Tunnel mode: the shell exited on its own (p2p would have
+        // closed the DataChannel instead).
+        this.term?.write("\r\n\x1b[33m[shell exited]\x1b[0m\r\n");
+        this.emit({ open: true, denied: null, dead: true });
+      }
     } catch {
       /* ignore junk text frames */
     }

@@ -218,6 +218,9 @@ type activeSession struct {
 	// tunnel (ADR-010 amendment 3). Set by serveFiles, cleared when the
 	// session tears down.
 	files atomic.Pointer[filesState]
+	// termSt / audioSt: the or-term and or-audio handlers, same split.
+	termSt  atomic.Pointer[termState]
+	audioSt atomic.Pointer[audioState]
 	// wake pokes the capture loop: input just landed on the host, so
 	// show the reaction immediately instead of waiting for the next
 	// idle tick (capacity 1, non-blocking send — coalesced).
@@ -348,12 +351,19 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 			m.Drop(from)
 			return
 		}
-		// Side channels over the tunnel (ADR-010 amendment 3): files
-		// ride the same relay path as the media; dc nil selects the
-		// tunnel sink.
+		// Side channels over the tunnel (ADR-010 amendment 3): files,
+		// terminal and audio ride the same relay path as the media; the
+		// nil DataChannel selects the tunnel sink. Consent gates move
+		// into the handlers (start-time) — the tunnel has no channel
+		// creation moment to gate at. Audio always mounts so an
+		// unsupported host still answers the chan-open with a denial.
 		if m.cfg.Files != nil {
 			m.serveFiles(act, nil)
 		}
+		if m.cfg.TermShell != "" {
+			m.serveTerm(act, nil)
+		}
+		m.serveAudio(act, nil)
 		m.stream(act, relaySink{snd, &act.relayBytes})
 		return
 	}
@@ -450,11 +460,9 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 				m.log.Debug("terminal unsupported on this host", "from", from)
 				return
 			}
-			if !act.inputOK {
-				m.log.Warn("terminal denied (input control disabled)", "from", from)
-				dc.OnOpen(func() { sendTermDenied(dc, "input-consent-required") })
-				return
-			}
+			// The consent gate lives in startShell: it answers
+			// term-denied (input-consent-required) on open instead of
+			// starting a shell.
 			m.serveTerm(act, dc)
 		case "or-audio":
 			if m.cfg.Audio == nil {
@@ -773,15 +781,20 @@ func (m *Manager) HandleRelayBinary(from string, payload []byte) {
 }
 
 // handleChan routes one side-channel message to its channel handler.
-// Only files is wired so far (stage 1); term/audio follow.
 func (m *Manager) handleChan(act *activeSession, ch string, data []byte) {
 	switch ch {
 	case signaling.ChanFiles:
 		if fs := act.files.Load(); fs != nil {
 			fs.tunnel(data)
 		}
-	case signaling.ChanTerm, signaling.ChanAudio:
-		// wired in the following stages
+	case signaling.ChanTerm:
+		if ts := act.termSt.Load(); ts != nil {
+			ts.tunnel(data)
+		}
+	case signaling.ChanAudio:
+		if as := act.audioSt.Load(); as != nil {
+			as.tunnel(data)
+		}
 	}
 }
 
@@ -1199,10 +1212,17 @@ func (m *Manager) closeLocked(reason string) {
 	m.reportSession(act)
 	// Relay sessions have no peer connection to close (ADR-010); the
 	// capture loop is already stopped above via cancel. Their side
-	// channels (files tunnel) have no OnClose either — clean up here.
-	if act.files.Load() != nil && act.relay.Reply != nil {
+	// channels (files / term / audio tunnel) have no OnClose either —
+	// clean up here.
+	if act.relay.Reply != nil {
 		if fs := act.files.Load(); fs != nil {
 			fs.cleanup()
+		}
+		if ts := act.termSt.Load(); ts != nil {
+			ts.cleanup()
+		}
+		if as := act.audioSt.Load(); as != nil {
+			as.cleanup()
 		}
 	}
 	if act.pc != nil {

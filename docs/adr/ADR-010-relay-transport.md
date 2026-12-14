@@ -128,15 +128,26 @@ media, multiplexed, with the hub staying a dumb pipe.
   backpressure) — so `files.ts`, `term.ts`, `audio.ts` are
   transport-agnostic. A relay answer rebinds the panels onto the
   tunnel; the p2p DataChannels never open there anyway.
-- Terminal (`t`) and audio (`a`) use the same shapes; their dispatch
-  stubs exist on the agent and their panel factories are wired on the
-  controller, but the handlers themselves follow in later stages.
+- Terminal (`t`) and audio (`a`) use the same shapes and are wired:
+  the tunnel has no channel-creation moment, so their handlers start on
+  an explicit `chan-open` control (the web sends it when the panel
+  creates the virtual channel) and stop on `chan-close` (the web sends
+  it when the user closes the panel). A natural shell exit ships a
+  `term-closed` notice instead of closing the DataChannel; an
+  audio-less host answers chan-open with an `audio-denied` notice.
+  Consent gates move from channel creation into the start paths (the
+  gates are fixed per session, so the timing is equivalent).
 - Liveness/teardown: the tunnel lives and dies with the relay session
-  (Drop tears the files handler down); there is no per-channel close
+  (Drop tears the side handlers down); there is no per-channel close
   frame. A mixed-version peer never sends tunnel requests, so old
   bundles see no tunnel traffic at all.
-- Verified end to end on the forced-relay rig: stream + list +
-  download (digest checked by the panel) + upload (byte-identical on
-  disk), plus `TestRelayFilesTunnelUploadAndDownload` at the manager
-  level and `TestHubChanRelayFlagsSurvive` at the hub.
+- Verified end to end: files on the forced-relay rig (stream + list +
+  download digest-checked + upload byte-identical); terminal live (a
+  real shell echoed a marker command through the tunnel, resize
+  included); audio round-trip at the manager level with a stub source
+  plus the live chan-open→denial round trip (the rig's Windows audio
+  stack is broken machine-wide, so live frames need a healthy host).
+  Unit coverage: TestRelayFilesTunnelUploadAndDownload,
+  TestRelayTermTunnel, TestRelayTermDenied, TestRelayAudioTunnel,
+  TestRelayAudioUnsupported, TestHubChanRelayFlagsSurvive.
 
