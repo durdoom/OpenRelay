@@ -25,7 +25,6 @@ import (
 	"openrelay/agent/files"
 	"openrelay/agent/frames"
 	"openrelay/agent/input"
-	"openrelay/agent/passcred"
 	"openrelay/agent/session"
 	"openrelay/internal/signaling"
 )
@@ -57,7 +56,7 @@ type recorder struct {
 func newRecorder(t *testing.T) *recorder {
 	return &recorder{
 		t:       t,
-		answers: make(chan signaling.AnswerPayload, 4),
+		answers: make(chan signaling.AnswerPayload, 64),
 		ice:     make(chan signaling.ICESignalPayload, 64),
 		ctrl:    make(chan signaling.CtrlPayload, 16),
 		relay:   make(chan signaling.RelayPayload, 4096),
@@ -97,18 +96,13 @@ func (r *recorder) replyBinary(data []byte) error {
 // (mu held forever) after every failed-ICE session.
 func TestSessionNoWedgeAfterFailedICE(t *testing.T) {
 	rec := newRecorder(t)
-	hash, err := passcred.Hash("pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       &stubSource{},
+		Source: &stubSource{},
 	})
 	offer := loopbackOffer(t)
 
 	// First session: accepted, but its channel never opens and ICE dies.
-	go mgr.HandleOffer("ctrl-1", signaling.OfferPayload{SDP: offer.SDP, Password: "pw"}, session.Sender{Reply: rec.reply})
+	go mgr.HandleOffer("ctrl-1", signaling.OfferPayload{SDP: offer.SDP}, session.Sender{Reply: rec.reply})
 	select {
 	case <-rec.answers:
 	case <-rec.ctrl:
@@ -121,7 +115,7 @@ func TestSessionNoWedgeAfterFailedICE(t *testing.T) {
 
 	// The manager must still answer: run the second offer on a goroutine
 	// so a regression (mu wedged) fails via timeout, not test deadlock.
-	go mgr.HandleOffer("ctrl-2", signaling.OfferPayload{SDP: offer.SDP, Password: "pw"}, session.Sender{Reply: rec.reply})
+	go mgr.HandleOffer("ctrl-2", signaling.OfferPayload{SDP: offer.SDP}, session.Sender{Reply: rec.reply})
 	select {
 	case <-rec.answers:
 	case <-rec.ctrl:
@@ -158,18 +152,13 @@ func loopbackOffer(t *testing.T) webrtc.SessionDescription {
 }
 
 // TestSessionLoopback runs the full media path in-process: controller offer
-// → agent password check → answer → ICE exchange → DataChannel → JPEG frames.
+// → answer → ICE exchange → DataChannel → JPEG frames.
 func TestSessionLoopback(t *testing.T) {
 	rec := newRecorder(t)
-	hash, err := passcred.Hash("loop-pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		FPS:          30,
-		Quality:      60,
-		Source:       &stubSource{},
+		FPS:     30,
+		Quality: 60,
+		Source:  &stubSource{},
 	})
 
 	offerPC, err := webrtc.NewPeerConnection(webrtc.Configuration{})
@@ -207,7 +196,7 @@ func TestSessionLoopback(t *testing.T) {
 	}
 	offer = *offerPC.LocalDescription()
 
-	go mgr.HandleOffer("ctrl-1", signaling.OfferPayload{SDP: offer.SDP, Password: "loop-pw"}, session.Sender{Reply: rec.reply})
+	go mgr.HandleOffer("ctrl-1", signaling.OfferPayload{SDP: offer.SDP}, session.Sender{Reply: rec.reply})
 
 	// The answer must arrive.
 	var answer signaling.AnswerPayload
@@ -272,111 +261,12 @@ func TestSessionLoopback(t *testing.T) {
 	mgr.Drop("ctrl-1")
 }
 
-func TestSessionBadPassword(t *testing.T) {
-	rec := newRecorder(t)
-	badHash, err := passcred.Hash("right-password")
-	if err != nil {
-		t.Fatal(err)
-	}
-	mgr := session.NewManager(session.Config{
-		PasswordHash: badHash,
-		Source:       &stubSource{},
-	})
-
-	offerPC, err := webrtc.NewPeerConnection(webrtc.Configuration{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = offerPC.Close() }()
-
-	offer, err := offerPC.CreateOffer(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := offerPC.SetLocalDescription(offer); err != nil {
-		t.Fatal(err)
-	}
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		mgr.HandleOffer("ctrl-2", signaling.OfferPayload{SDP: offer.SDP, Password: "wrong-pw"}, session.Sender{Reply: rec.reply})
-	}()
-
-	select {
-	case c := <-rec.ctrl:
-		if c.Event != signaling.CtrlEventSessionDenied || c.Reason != "bad-password" {
-			t.Fatalf("ctrl event %+v, want session-denied/bad-password", c)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no denial within 5s")
-	}
-	// HandleOffer must have returned.
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("HandleOffer did not return")
-	}
-	// No answer must have been sent.
-	select {
-	case a := <-rec.answers:
-		t.Fatalf("unexpected answer: %+v", a)
-	default:
-	}
-}
-
-// TestSessionPasswordExact proves passwords match exactly: argon2id
-// verification normalizes nothing (ADR-005).
-func TestSessionPasswordExact(t *testing.T) {
-	rec := newRecorder(t)
-	hash, err := passcred.Hash("s3cret pw")
-	if err != nil {
-		t.Fatal(err)
-	}
-	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       &stubSource{},
-	})
-	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = pc.Close() }()
-	if _, err := pc.CreateDataChannel("or1", nil); err != nil {
-		t.Fatal(err)
-	}
-	offer, err := pc.CreateOffer(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pc.SetLocalDescription(offer); err != nil {
-		t.Fatal(err)
-	}
-	offer = *pc.LocalDescription()
-	go mgr.HandleOffer("ctrl-3", signaling.OfferPayload{SDP: offer.SDP, Password: "s3cret pw"}, session.Sender{Reply: rec.reply})
-	select {
-	case a := <-rec.answers:
-		if a.SDP == "" {
-			t.Fatal("empty answer sdp")
-		}
-	case <-rec.ctrl:
-		t.Fatal("the exact password must be accepted")
-	case <-time.After(5 * time.Second):
-		t.Fatal("no reply within 5s")
-	}
-}
-
 // TestSessionOfferBudget proves the per-controller offer budget denies
-// floods before any hashing work beyond the bucket depth (ADR-007).
+// floods before any expensive work (ADR-007).
 func TestSessionOfferBudget(t *testing.T) {
 	rec := newRecorder(t)
-	hash, err := passcred.Hash("pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       &stubSource{},
+		Source: &stubSource{},
 	})
 	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
@@ -395,10 +285,11 @@ func TestSessionOfferBudget(t *testing.T) {
 	}
 	offer = *pc.LocalDescription()
 
-	// Budget is 6; the next two must be rate-limited without hashing.
+	// Budget is 6; the next two must be rate-limited (offers 1..6 are
+	// accepted and answer — answers land in the buffered rec channel).
 	var rateLimited int
 	for i := 0; i < 8; i++ {
-		mgr.HandleOffer("flood-ctrl", signaling.OfferPayload{SDP: offer.SDP, Password: "nope"}, session.Sender{Reply: rec.reply})
+		mgr.HandleOffer("flood-ctrl", signaling.OfferPayload{SDP: offer.SDP}, session.Sender{Reply: rec.reply})
 	}
 	// Drain ctrl events asynchronously recorded by rec: count reasons.
 	close(rec.ctrl)
@@ -652,11 +543,6 @@ func inputLoopback(t *testing.T, cfg session.Config) (*webrtc.DataChannel, *reco
 func loopback(t *testing.T, cfg session.Config, extra []string) (*webrtc.PeerConnection, map[string]*webrtc.DataChannel, *recorder) {
 	t.Helper()
 	rec := newRecorder(t)
-	hash, err := passcred.Hash("pw-1234")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.PasswordHash = hash
 	cfg.Source = &stubSource{}
 	cfg.FPS = 30
 	mgr := session.NewManager(cfg)
@@ -688,7 +574,7 @@ func loopback(t *testing.T, cfg session.Config, extra []string) (*webrtc.PeerCon
 	}
 	offer = *pc.LocalDescription()
 
-	go mgr.HandleOffer("ctrl-in", signaling.OfferPayload{SDP: offer.SDP, Password: "pw-1234"}, session.Sender{Reply: rec.reply})
+	go mgr.HandleOffer("ctrl-in", signaling.OfferPayload{SDP: offer.SDP}, session.Sender{Reply: rec.reply})
 	select {
 	case a := <-rec.answers:
 		if err := pc.SetRemoteDescription(webrtc.SessionDescription{
@@ -784,14 +670,9 @@ func TestSessionInputDeniedOnAssisted(t *testing.T) {
 // (no peer connection involved) without wedging the manager.
 func TestRelaySessionStreamsAndAcceptsInput(t *testing.T) {
 	rec := newRecorder(t)
-	hash, err := passcred.Hash("pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	events := make(chan input.Event, 16)
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       &stubSource{},
+		Source: &stubSource{},
 		Injector: input.InjectorFunc(func(ev input.Event) error {
 			events <- ev
 			return nil
@@ -800,7 +681,6 @@ func TestRelaySessionStreamsAndAcceptsInput(t *testing.T) {
 	})
 
 	go mgr.HandleOffer("ctrl-r", signaling.OfferPayload{
-		Password:  "pw",
 		Transport: signaling.TransportRelay,
 	}, session.Sender{Reply: rec.reply})
 
@@ -861,7 +741,7 @@ func TestRelaySessionStreamsAndAcceptsInput(t *testing.T) {
 	// next relay offer is answered too.
 	mgr.Drop("ctrl-r")
 	go mgr.HandleOffer("ctrl-r2", signaling.OfferPayload{
-		Password:  "pw",
+
 		Transport: signaling.TransportRelay,
 	}, session.Sender{Reply: rec.reply})
 	select {
@@ -877,16 +757,11 @@ func TestRelaySessionStreamsAndAcceptsInput(t *testing.T) {
 // and counted relay bytes; without a configured device id nothing is
 // sent (mobile host, tests).
 func TestSessionReportOnClose(t *testing.T) {
-	hash, err := passcred.Hash("pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	reports := make(chan session.SessionReport, 4)
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       &stubSource{},
-		Mode:         signaling.ModeManaged,
-		DeviceID:     "d-test-32-hex-placeholderxxxxxxxxx",
+		Source:   &stubSource{},
+		Mode:     signaling.ModeManaged,
+		DeviceID: "d-test-32-hex-placeholderxxxxxxxxx",
 	})
 	mgr.SetReportSink(func(rep session.SessionReport) error {
 		reports <- rep
@@ -895,7 +770,6 @@ func TestSessionReportOnClose(t *testing.T) {
 
 	rec := newRecorder(t)
 	go mgr.HandleOffer("ctrl-rep", signaling.OfferPayload{
-		Password:  "pw",
 		Transport: signaling.TransportRelay,
 	}, session.Sender{Reply: rec.reply})
 	select {
@@ -943,15 +817,10 @@ func TestSessionReportOnClose(t *testing.T) {
 // TestSessionReportRequiresDeviceID: no DeviceID in the config → no
 // report (the sink must stay untouched).
 func TestSessionReportRequiresDeviceID(t *testing.T) {
-	hash, err := passcred.Hash("pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	called := false
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       &stubSource{},
-		Mode:         signaling.ModeManaged,
+		Source: &stubSource{},
+		Mode:   signaling.ModeManaged,
 	})
 	mgr.SetReportSink(func(session.SessionReport) error {
 		called = true
@@ -959,7 +828,6 @@ func TestSessionReportRequiresDeviceID(t *testing.T) {
 	})
 	rec := newRecorder(t)
 	go mgr.HandleOffer("ctrl-nodevid", signaling.OfferPayload{
-		Password:  "pw",
 		Transport: signaling.TransportRelay,
 	}, session.Sender{Reply: rec.reply})
 	select {
@@ -980,18 +848,13 @@ func TestSessionReportRequiresDeviceID(t *testing.T) {
 // decodable jpeg, proving the bytes are the frame payload verbatim.
 func TestRelayBinaryFraming(t *testing.T) {
 	rec := newRecorder(t)
-	hash, err := passcred.Hash("pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       &stubSource{},
-		Mode:         signaling.ModeManaged,
+		Source: &stubSource{},
+		Mode:   signaling.ModeManaged,
 	})
 
 	go mgr.HandleOffer("ctrl-bin", signaling.OfferPayload{
-		Password:  "pw",
+
 		Transport: signaling.TransportRelay,
 	}, session.Sender{Reply: rec.reply, ReplyBinary: rec.replyBinary})
 
@@ -1036,18 +899,13 @@ func TestRelayBinaryFraming(t *testing.T) {
 // not touch the session (stale envelopes from a replaced session).
 func TestRelayPeerOfflineDropsSession(t *testing.T) {
 	rec := newRecorder(t)
-	hash, err := passcred.Hash("pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       &stubSource{},
-		Mode:         signaling.ModeManaged,
+		Source: &stubSource{},
+		Mode:   signaling.ModeManaged,
 	})
 
 	go mgr.HandleOffer("ctrl-po", signaling.OfferPayload{
-		Password:  "pw",
+
 		Transport: signaling.TransportRelay,
 	}, session.Sender{Reply: rec.reply})
 	select {
@@ -1115,20 +973,15 @@ func (c *cursorSource) CursorPos() (float64, float64, bool) {
 // HUD can measure the input round trip.
 func TestRelayInputTimestampEcho(t *testing.T) {
 	rec := newRecorder(t)
-	hash, err := passcred.Hash("pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       &cursorSource{Source: staticSource{}},
-		FPS:          4,
-		Mode:         signaling.ModeManaged,
-		Injector:     input.InjectorFunc(func(input.Event) error { return nil }),
+		Source:   &cursorSource{Source: staticSource{}},
+		FPS:      4,
+		Mode:     signaling.ModeManaged,
+		Injector: input.InjectorFunc(func(input.Event) error { return nil }),
 	})
 
 	go mgr.HandleOffer("ctrl-ts", signaling.OfferPayload{
-		Password:  "pw",
+
 		Transport: signaling.TransportRelay,
 	}, session.Sender{Reply: rec.reply})
 	select {
@@ -1161,21 +1014,16 @@ func TestRelayInputTimestampEcho(t *testing.T) {
 // fps, drops) so the controller's HUD can profile the pipeline.
 func TestRelayPerfEnvelope(t *testing.T) {
 	rec := newRecorder(t)
-	hash, err := passcred.Hash("pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       staticSource{},
-		FPS:          30, // plenty of ticks inside the 2 s perf window
-		Mode:         signaling.ModeManaged,
-		Injector:     input.InjectorFunc(func(input.Event) error { return nil }),
-		Integrity:    12288, // high: the envelope must carry it for the HUD
+		Source:    staticSource{},
+		FPS:       30, // plenty of ticks inside the 2 s perf window
+		Mode:      signaling.ModeManaged,
+		Injector:  input.InjectorFunc(func(input.Event) error { return nil }),
+		Integrity: 12288, // high: the envelope must carry it for the HUD
 	})
 
 	go mgr.HandleOffer("ctrl-perf", signaling.OfferPayload{
-		Password:  "pw",
+
 		Transport: signaling.TransportRelay,
 	}, session.Sender{Reply: rec.reply})
 	select {
@@ -1264,22 +1112,16 @@ func (f *fakeClipboard) WriteText(text string) error {
 // and fetches the host text back; replies ride the relay text path.
 func TestRelayClipboardSetAndFetch(t *testing.T) {
 	rec := newRecorder(t)
-	hash, err := passcred.Hash("pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	clip := &fakeClipboard{text: "host-side-text"}
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       staticSource{},
-		FPS:          4,
-		Mode:         signaling.ModeManaged,
-		Injector:     input.InjectorFunc(func(input.Event) error { return nil }),
-		Clipboard:    clip,
+		Source:    staticSource{},
+		FPS:       4,
+		Mode:      signaling.ModeManaged,
+		Injector:  input.InjectorFunc(func(input.Event) error { return nil }),
+		Clipboard: clip,
 	})
 
 	go mgr.HandleOffer("ctrl-cb", signaling.OfferPayload{
-		Password:  "pw",
 		Transport: signaling.TransportRelay,
 	}, session.Sender{Reply: rec.reply})
 	select {
@@ -1343,19 +1185,14 @@ func TestRelayClipboardSetAndFetch(t *testing.T) {
 // well before the 2 s keyframe interval would.
 func TestRelayKeyframeRequestShipsStaticFrame(t *testing.T) {
 	rec := newRecorder(t)
-	hash, err := passcred.Hash("pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       staticSource{},
-		FPS:          1,
-		Mode:         signaling.ModeManaged,
+		Source: staticSource{},
+		FPS:    1,
+		Mode:   signaling.ModeManaged,
 	})
 
 	go mgr.HandleOffer("ctrl-kf", signaling.OfferPayload{
-		Password:  "pw",
+
 		Transport: signaling.TransportRelay,
 	}, session.Sender{Reply: rec.reply})
 	select {
@@ -1399,18 +1236,13 @@ func TestRelayKeyframeRequestShipsStaticFrame(t *testing.T) {
 // (Roadmap: keyframe rate on loss.)
 func TestRelayKeyframeBurstBoostsEncoder(t *testing.T) {
 	rec := newRecorder(t)
-	hash, err := passcred.Hash("pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       staticSource{},
-		FPS:          1,
-		Mode:         signaling.ModeManaged,
+		Source: staticSource{},
+		FPS:    1,
+		Mode:   signaling.ModeManaged,
 	})
 	go mgr.HandleOffer("ctrl-kf", signaling.OfferPayload{
-		Password:  "pw",
+
 		Transport: signaling.TransportRelay,
 	}, session.Sender{Reply: rec.reply})
 	select {
@@ -1458,21 +1290,15 @@ func TestRelayKeyframeBurstBoostsEncoder(t *testing.T) {
 // hosts (Lenovo GDI ticks ~700 ms).
 func TestRelayInputWakesCapture(t *testing.T) {
 	rec := newRecorder(t)
-	hash, err := passcred.Hash("pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	waker := &wakerSource{}
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       waker,
-		FPS:          1, // idle period 1 s: wake must beat it decisively
-		Mode:         signaling.ModeManaged,
-		Injector:     input.InjectorFunc(func(input.Event) error { return nil }),
+		Source:   waker,
+		FPS:      1, // idle period 1 s: wake must beat it decisively
+		Mode:     signaling.ModeManaged,
+		Injector: input.InjectorFunc(func(input.Event) error { return nil }),
 	})
 
 	go mgr.HandleOffer("ctrl-wake", signaling.OfferPayload{
-		Password:  "pw",
 		Transport: signaling.TransportRelay,
 	}, session.Sender{Reply: rec.reply})
 	select {

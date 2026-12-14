@@ -940,3 +940,65 @@ func TestHubClampsSessionReport(t *testing.T) {
 	}
 	_ = fc.Close()
 }
+
+// TestHubControllerTokenGate (ADR-012): with a verifier installed,
+// controller hellos need a valid token — tokenless ones are rejected
+// with CodeBadAuth before registration; hosts are unaffected. Without a
+// verifier (nil) everything passes (unit/test hubs).
+func TestHubControllerTokenGate(t *testing.T) {
+	hub, _ := newTestHub(t)
+	accepted := map[string]bool{"good": true}
+	hub.SetControllerTokenVerifier(func(tok string) bool { return accepted[tok] })
+
+	// Controller without a token: rejected with bad-auth, no welcome.
+	fc := newFakeConn()
+	fc.queueEnvelope(helloEnv(RoleController, testPeerID))
+	done := make(chan struct{})
+	go func() {
+		hub.HandleConn(context.Background(), fc)
+		close(done)
+	}()
+	e := recvEnvelope(t, fc)
+	if e.Type != TypeError || e.Payload == nil {
+		t.Fatalf("want error envelope, got %q", e.Type)
+	}
+	var ep ErrorPayload
+	if err := DecodePayload(e, &ep); err != nil || ep.Code != CodeBadAuth {
+		t.Fatalf("error payload %+v (err %v)", ep, err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection not closed after rejection")
+	}
+
+	// Controller with a valid token: welcome.
+	fc2 := newFakeConn()
+	hp := HelloPayload{Role: RoleController, DeviceID: testPeerID, Name: "web", Proto: ProtoVersion, Token: "good"}
+	fc2.queueEnvelope(&Envelope{V: ProtoVersion, Type: TypeHello, Payload: MustPayload(hp)})
+	go hub.HandleConn(context.Background(), fc2)
+	if w := recvEnvelope(t, fc2); w.Type != TypeWelcome {
+		t.Fatalf("tokened controller must get welcome, got %q", w.Type)
+	}
+	_ = fc2.Close()
+
+	// Host hellos carry no token and stay welcome (device keys gate them).
+	fc3 := newFakeConn()
+	fc3.queueEnvelope(helloEnv(RoleHost, testHostID))
+	go hub.HandleConn(context.Background(), fc3)
+	if w := recvEnvelope(t, fc3); w.Type != TypeWelcome {
+		t.Fatalf("host must get welcome, got %q", w.Type)
+	}
+	_ = fc3.Close()
+
+	// No verifier at all: tokenless controller still connects (older
+	// deployments / unit hubs).
+	hub2, _ := newTestHub(t)
+	fc4 := newFakeConn()
+	fc4.queueEnvelope(helloEnv(RoleController, testPeerID))
+	go hub2.HandleConn(context.Background(), fc4)
+	if w := recvEnvelope(t, fc4); w.Type != TypeWelcome {
+		t.Fatalf("verifier-less hub must welcome controllers, got %q", w.Type)
+	}
+	_ = fc4.Close()
+}

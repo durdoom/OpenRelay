@@ -171,15 +171,14 @@ func mustReadType(t *testing.T, conn *pipeConn, typ string) *signaling.Envelope 
 	}
 }
 
-// offerEnvelope builds a controller offer with the given password.
-func offerEnvelope(from, password string) *signaling.Envelope {
+// offerEnvelope builds a controller offer with the given (fake) SDP.
+func offerEnvelope(from, sdp string) *signaling.Envelope {
 	return &signaling.Envelope{
 		V:    signaling.ProtoVersion,
 		Type: signaling.TypeOffer,
 		From: from,
 		Payload: signaling.MustPayload(signaling.OfferPayload{
-			SDP:      "v=0 fake offer",
-			Password: password,
+			SDP: sdp,
 		}),
 	}
 }
@@ -224,14 +223,15 @@ func TestHostHandshakeTOFUAndOfferConsent(t *testing.T) {
 	waitFor(t, func() bool { return l.lastStatus() == StatusOnline })
 
 	// 3. offer arrives → consent prompt → accept + SetSharing.
-	_ = server.WriteEnvelope(offerEnvelope("ctrl-1", "wrong-password"))
+	_ = server.WriteEnvelope(offerEnvelope("ctrl-1", "v=0 fake offer"))
 	waitFor(t, func() bool { return l.lastRequest() != "" })
 	nonce := l.lastRequest()
 	h.SetSharing(true, false)
 	h.GrantConsent(nonce)
 
-	// 4. the host answers: session-denied (bad-password proves the offer
-	// reached the shared session manager and was verified there).
+	// 4. the host answers: session-denied (bad-sdp proves the offer
+	// reached the shared session manager and was parsed there — no
+	// password gate anymore, ADR-012).
 	env := mustRead(t, server)
 	if env.Type != signaling.TypeCtrl || env.To != "ctrl-1" {
 		t.Fatalf("reply %q to %q", env.Type, env.To)
@@ -240,8 +240,8 @@ func TestHostHandshakeTOFUAndOfferConsent(t *testing.T) {
 	if err := signaling.DecodePayload(env, &cp); err != nil {
 		t.Fatalf("ctrl payload: %v", err)
 	}
-	if cp.Event != signaling.CtrlEventSessionDenied || cp.Reason != "bad-password" {
-		t.Fatalf("ctrl = %+v, want session-denied/bad-password", cp)
+	if cp.Event != signaling.CtrlEventSessionDenied || cp.Reason != "bad-sdp" {
+		t.Fatalf("ctrl = %+v, want session-denied/bad-sdp", cp)
 	}
 
 	// 5. sharing transitioned on and stays on after the failed offer.
@@ -404,7 +404,7 @@ func TestHostFrameWithoutSharingRejected(t *testing.T) {
 	}
 }
 
-func TestHostIdentityAndCredentials(t *testing.T) {
+func TestHostIdentity(t *testing.T) {
 	_, hostEnd := newPipe()
 	h, _ := newTestHost(t, hostEnd)
 	if len(h.DeviceID()) != 32 {
@@ -412,9 +412,6 @@ func TestHostIdentityAndCredentials(t *testing.T) {
 	}
 	if h.DeviceName() != "test-phone" {
 		t.Fatalf("name %q", h.DeviceName())
-	}
-	if h.Password() == "" {
-		t.Fatal("empty device password")
 	}
 	if h.CoreVersion() == "" {
 		t.Fatal("empty core version")

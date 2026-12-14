@@ -244,18 +244,13 @@ const uiHTML = `<!doctype html>
           <option value="arm64">arm64</option>
         </select>
       </label>
-      <label>device password
-        <input id="pw" autocomplete="off" spellcheck="false" oninput="renderCmd()">
-      </label>
-      <button class="btn" onclick="genPw()">Random</button>
     </div>
     <div class="cmd" id="cmd"></div>
     <div class="row">
       <button class="btn" onclick="copyCmd()">Copy command</button>
       <button class="btn" onclick="closeModal()">Close</button>
-      <span class="note">Clear the password and the agent generates one
-      (kept in <b>&lt;state&gt;/password.json</b> on the host). You will
-      type the password in the controller to start a session.</span>
+      <span class="note">No per-device password (ADR-012): view access is
+      the admin TOTP token in the controller browser.</span>
     </div>
   </div>
 </div>
@@ -536,21 +531,10 @@ function setOS(name) {
     t.className = 'tab' + (t.getAttribute('data-os') === name ? ' on' : '');
   renderCmd();
 }
-const PW_ALPHABET = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-function genPw() {
-  const buf = new Uint8Array(12);
-  crypto.getRandomValues(buf);
-  let s = '';
-  for (const b of buf) s += PW_ALPHABET[b % PW_ALPHABET.length];
-  $('pw').value = s;
-  renderCmd();
-}
 function renderCmd() {
   const ws = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
   const base = location.protocol + '//' + location.host;
   const arch = $('arch').value;
-  const pw = $('pw').value.trim();
-  const pwArg = pw ? ' -password ' + pw : '';
   const exe = deployOS === 'windows';
   const goos = deployOS === 'macos' ? 'darwin' : deployOS;
   const file = 'openrelay-agent-' + goos + '-' + arch + (exe ? '.exe' : '');
@@ -561,7 +545,7 @@ function renderCmd() {
       'New-Item -ItemType Directory -Force $dir | Out-Null\n' +
       'Invoke-WebRequest -UseBasicParsing "' + url + '" -OutFile "$dir\\openrelay-agent.exe"\n' +
       'New-Service -Name OpenRelayAgent -DisplayName "OpenRelay Agent" -StartupType Automatic ' +
-        '-BinaryPathName "$dir\\openrelay-agent.exe -server ' + ws + ' -state $dir\\state -mode managed' + pwArg + '"\n' +
+        '-BinaryPathName "$dir\\openrelay-agent.exe -server ' + ws + ' -state $dir\\state -mode managed"\n' +
       'New-NetFirewallRule -DisplayName "OpenRelay Agent" -Direction Inbound -Program "$dir\\openrelay-agent.exe" -Action Allow | Out-Null\n' +
       'sc.exe failure OpenRelayAgent reset= 86400 actions= restart/5000/restart/5000/restart/5000\n' +
       'Start-Service OpenRelayAgent';
@@ -570,7 +554,7 @@ function renderCmd() {
       'sudo curl -fsSL ' + url + ' -o /opt/openrelay/openrelay-agent && sudo chmod +x /opt/openrelay/openrelay-agent\n' +
       "sudo tee /etc/systemd/system/openrelay-agent.service >/dev/null <<'EOF'\n" +
       '[Unit]\nDescription=OpenRelay agent\nAfter=network-online.target\n\n[Service]\n' +
-      'ExecStart=/opt/openrelay/openrelay-agent -server ' + ws + ' -state /opt/openrelay/state -mode managed' + pwArg + '\n' +
+      'ExecStart=/opt/openrelay/openrelay-agent -server ' + ws + ' -state /opt/openrelay/state -mode managed\n' +
       'Restart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\nEOF\n' +
       'sudo systemctl daemon-reload && sudo systemctl enable --now openrelay-agent';
   } else {
@@ -585,8 +569,7 @@ function renderCmd() {
       '    <string>/usr/local/bin/openrelay-agent</string>\n' +
       '    <string>-server</string><string>' + ws + '</string>\n' +
       '    <string>-state</string><string>/opt/openrelay/state</string>\n' +
-      '    <string>-mode</string><string>managed</string>\n' + (pw
-        ? '    <string>-password</string><string>' + pw + '</string>\n' : '') +
+      '    <string>-mode</string><string>managed</string>\n' +
       '  </array>\n' +
       '  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n' +
       '</dict></plist>\nEOF\n' +
@@ -595,7 +578,7 @@ function renderCmd() {
   $('cmd').textContent = cmd;
 }
 function addDevice() {
-  if (!$('pw').value) genPw(); else renderCmd();
+  renderCmd();
   $('modal').hidden = false;
 }
 function closeModal() { $('modal').hidden = true; }

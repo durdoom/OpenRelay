@@ -141,6 +141,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("admin plane: %w", err)
 	}
+	// Controller access (ADR-012): the admin secret also mints/verifies
+	// the controller tokens that replace the per-device view password.
+	hub.SetControllerTokenVerifier(adminSrv.ValidControllerToken)
 	if adminCreated || *adminQR {
 		if err := adminSrv.PrintOnboarding(os.Stdout); err != nil {
 			log.Warn("admin enrollment QR render failed", "err", err)

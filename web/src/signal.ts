@@ -20,6 +20,37 @@ export type Envelope = {
 
 const PROTO = 2;
 
+// Controller access token (ADR-012): minted by POST /api/controller-auth
+// (one admin TOTP code), kept per browser, sent in every hello. The hub
+// rejects tokenless controller hellos.
+const TOKEN_KEY = "or_ctrl_token";
+
+export function storedToken(): string {
+  return localStorage.getItem(TOKEN_KEY) ?? "";
+}
+
+export function saveToken(tok: string) {
+  localStorage.setItem(TOKEN_KEY, tok);
+}
+
+export function clearToken() {
+  localStorage.removeItem(TOKEN_KEY);
+}
+
+/** Exchange one admin TOTP code for a controller token (30 days). */
+export async function controllerAuth(code: string): Promise<string> {
+  const res = await fetch("/api/controller-auth", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code }),
+  });
+  const body = (await res.json().catch(() => ({}))) as { token?: string; error?: string };
+  if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+  if (!body.token) throw new Error("no token in response");
+  saveToken(body.token);
+  return body.token;
+}
+
 function randomDeviceID(): string {
   const b = new Uint8Array(16);
   crypto.getRandomValues(b);
@@ -56,6 +87,7 @@ export class Signal {
             device_id: this.deviceID,
             name: "web",
             proto: PROTO,
+            token: storedToken(),
           },
         });
         resolve();
@@ -101,8 +133,8 @@ export class Signal {
     }
   }
 
-  offer(to: string, sdp: string, password: string, transport = "") {
-    this.emit({ v: PROTO, type: "offer", to, payload: { sdp, password, transport } });
+  offer(to: string, sdp: string, transport = "") {
+    this.emit({ v: PROTO, type: "offer", to, payload: { sdp, transport } });
   }
 
   /** One relay-transport envelope (ADR-010): input events, cursor, control. */

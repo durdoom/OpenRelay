@@ -96,6 +96,25 @@ func (s *Server) URI() string {
 	return ProvisioningURI(s.secret, "OpenRelay", "admin")
 }
 
+// VerifyLoginCode checks a TOTP code against the admin secret (the
+// controller-auth endpoint on the main listener reuses it: the same
+// second factor gates the admin plane and view access).
+func (s *Server) VerifyLoginCode(code string) bool {
+	return VerifyCode(s.secret, code, time.Now())
+}
+
+// IssueControllerToken mints a controller access token (view sessions):
+// HMAC-signed with the admin secret, 30-day lifetime.
+func (s *Server) IssueControllerToken() (string, error) {
+	return NewControllerToken(s.secret, time.Now())
+}
+
+// ValidControllerToken reports whether a controller hello token
+// authenticates.
+func (s *Server) ValidControllerToken(token string) bool {
+	return ValidControllerToken(s.secret, token, time.Now())
+}
+
 // Handler builds the admin routes: the single-page UI under /admin/ and
 // the JSON API under /admin/api/.
 func (s *Server) Handler() http.Handler {

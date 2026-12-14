@@ -115,3 +115,37 @@ func TestProvisioningURI(t *testing.T) {
 		}
 	}
 }
+
+// TestControllerToken: roundtrip, expiry, secret binding, tamper — and
+// domain separation: a controller token must never validate as an admin
+// session cookie and vice versa (ADR-012).
+func TestControllerToken(t *testing.T) {
+	secret, _ := GenerateSecret()
+	now := time.Unix(1_700_000_000, 0)
+	tok, err := NewControllerToken(secret, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ValidControllerToken(secret, tok, now.Add(29*24*time.Hour)) {
+		t.Fatal("fresh token must validate within TTL")
+	}
+	if ValidControllerToken(secret, tok, now.Add(31*24*time.Hour)) {
+		t.Fatal("token must expire after 30 days")
+	}
+	if ValidControllerToken("another-secret", tok, now) {
+		t.Fatal("token bound to its secret")
+	}
+	if ValidControllerToken(secret, tok+"x", now.Add(time.Hour)) {
+		t.Fatal("tampered token must fail")
+	}
+	cookie, err := NewSessionCookie(secret, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ValidControllerToken(secret, cookie, now.Add(time.Hour)) {
+		t.Fatal("admin cookie must not work as a controller token")
+	}
+	if ValidSessionCookie(secret, tok, now.Add(time.Hour)) {
+		t.Fatal("controller token must not work as an admin cookie")
+	}
+}

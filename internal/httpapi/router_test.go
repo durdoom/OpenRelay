@@ -178,3 +178,79 @@ func TestDevicesEndpointNoRegistry(t *testing.T) {
 		t.Fatalf("status %d, want 503", resp.StatusCode)
 	}
 }
+
+// fakeControllerAuth stands in for the admin plane's token service.
+type fakeControllerAuth struct {
+	codes map[string]bool // code -> valid
+	last  string
+}
+
+func (f *fakeControllerAuth) VerifyLoginCode(code string) bool { return f.codes[code] }
+func (f *fakeControllerAuth) IssueControllerToken() (string, error) {
+	return "tok-" + f.last, nil
+}
+
+// TestControllerAuth (ADR-012): a good TOTP code mints a token, a bad
+// one 401s, the endpoint rate-limits per IP, and without the admin
+// plane it responds 503.
+func TestControllerAuth(t *testing.T) {
+	ca := &fakeControllerAuth{codes: map[string]bool{"123456": true}}
+	srv := httptest.NewServer(NewRouter(Deps{ControllerAuth: ca}))
+	t.Cleanup(srv.Close)
+
+	post := func(code string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest("POST", srv.URL+"/api/controller-auth",
+			strings.NewReader(`{"code":"`+code+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("content-type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	resp := post("999999") // wrong code
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong code: %d body %s", resp.StatusCode, body)
+	}
+
+	resp = post("123456")
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"token":"tok-"`) {
+		t.Fatalf("good code: %d body %s", resp.StatusCode, body)
+	}
+
+	// Budget is 5/min burst 5; two spent, so three more good requests
+	// pass, the sixth hits 429.
+	var last int
+	for i := 0; i < 4; i++ {
+		r := post("123456")
+		last = r.StatusCode
+		_, _ = io.Copy(io.Discard, r.Body)
+		_ = r.Body.Close()
+	}
+	if last != http.StatusTooManyRequests {
+		t.Fatalf("over-budget status %d, want 429", last)
+	}
+
+	// No admin plane: 503.
+	srv2 := httptest.NewServer(NewRouter(Deps{}))
+	t.Cleanup(srv2.Close)
+	r2, err := http.Post(srv2.URL+"/api/controller-auth", "application/json",
+		strings.NewReader(`{"code":"123456"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, r2.Body)
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("no auth plane: %d, want 503", r2.StatusCode)
+	}
+}

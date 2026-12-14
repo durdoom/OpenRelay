@@ -160,6 +160,11 @@ type HelloPayload struct {
 	// Wake-on-LAN: the admin plane broadcasts the magic packet on the
 	// hub's LAN. Optional; controllers don't send it.
 	WoLMAC string `json:"wol_mac,omitempty"`
+	// Token is the controller access capability (ADR-012): a bearer
+	// token minted by the hub's admin secret via /api/controller-auth —
+	// one admin TOTP code per browser per month replaces the per-device
+	// view password. Hosts authenticate with device keys instead.
+	Token string `json:"token,omitempty"`
 }
 
 // Device modes for hosts (ADR-004). Assisted hosts may have a person at
@@ -287,7 +292,8 @@ type ICESignalPayload struct {
 }
 
 // CtrlPayload carries application-level control events on the relayed ctrl
-// type (ADR-001). Events so far: "session-denied".
+// type (ADR-001). Events so far: "session-denied", "session-ended"
+// (host-side lifetime limits: reason "max-duration" or "idle").
 type CtrlPayload struct {
 	Event  string `json:"event"`
 	Reason string `json:"reason,omitempty"`
@@ -296,6 +302,7 @@ type CtrlPayload struct {
 // Control event names.
 const (
 	CtrlEventSessionDenied = "session-denied"
+	CtrlEventSessionEnded  = "session-ended"
 )
 
 var deviceIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)

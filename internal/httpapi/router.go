@@ -30,11 +30,25 @@ type DeviceRegistry interface {
 	ListDevices(ctx context.Context) ([]store.Device, error)
 }
 
+// ControllerAuth is what the controller access endpoint needs (ADR-012):
+// TOTP verification and token issuance from the admin plane's secret.
+// Implemented by *admin.Server.
+type ControllerAuth interface {
+	VerifyLoginCode(code string) bool
+	IssueControllerToken() (string, error)
+}
+
 // Deps bundles the collaborators the HTTP layer needs.
 type Deps struct {
 	Hub      *signaling.Hub
 	Metrics  *metrics.Metrics
 	Registry DeviceRegistry
+	// ControllerAuth, when nil, /api/controller-auth responds 503 (the
+	// deployment has no admin secret — unit tests).
+	ControllerAuth ControllerAuth
+	// ControllerAuthLimit bounds controller-auth attempts per remote IP;
+	// nil = 5/min burst 5 (the admin-login budget).
+	ControllerAuthLimit *ratelimit.Limiter
 	// WSLimit, when non-nil, bounds /ws attempts per remote IP (ADR-007).
 	WSLimit *ratelimit.Limiter
 	// Dist carries the embedded agent artifacts served at /dl/...
@@ -54,6 +68,7 @@ func NewRouter(d Deps) http.Handler {
 	r.Get("/healthz", handleHealthz)
 	r.Get("/stats", handleStats(d.Metrics))
 	r.Get("/api/devices", handleDevices(d.Registry, d.Hub))
+	r.Post("/api/controller-auth", handleControllerAuth(d.ControllerAuth, d.ControllerAuthLimit))
 	r.Get("/dl", handleDistroIndex(d.Dist))
 	r.Get("/dl/manifest.json", handleDistroManifest(d.Dist))
 	r.Get("/dl/{name}", handleDistroFile(d.Dist))
@@ -122,6 +137,49 @@ func handleDevices(reg DeviceRegistry, hub *signaling.Hub) http.HandlerFunc {
 			})
 		}
 		writeJSON(w, http.StatusOK, view)
+	}
+}
+
+// handleControllerAuth exchanges one admin TOTP code for a controller
+// access token (ADR-012): the second factor gates view sessions instead
+// of a per-device password — one code per browser, then a month of
+// token-gated hellos. Per-IP budget like the admin login: the 6-digit
+// space stays hopeless at 5 tries per minute.
+func handleControllerAuth(ca ControllerAuth, limit *ratelimit.Limiter) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if ca == nil {
+			http.Error(w, "controller auth unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if limit == nil {
+			limit = ratelimit.New(5, 5, nil)
+		}
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		if !limit.Allow(host) {
+			w.Header().Set("Retry-After", "10")
+			http.Error(w, "rate limited", http.StatusTooManyRequests)
+			return
+		}
+		var body struct {
+			Code string `json:"code"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
+			return
+		}
+		if !ca.VerifyLoginCode(body.Code) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "bad code"})
+			return
+		}
+		token, err := ca.IssueControllerToken()
+		if err != nil {
+			http.Error(w, "token issue failed", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"token": token, "ttl_days": 30})
 	}
 }
 

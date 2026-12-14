@@ -268,3 +268,28 @@ because the signaling connection died loses its report row (under-
 reporting, never over-reporting); p2p media bytes are invisible to the
 relay path (`bytes_tx` = −1); devices on pre-report agents leave no rows
 until they upgrade.
+
+## STRIDE-lite review — controller access tokens (ADR-012)
+
+Scope: `POST /api/controller-auth` (TOTP code → token), the token in
+controller hellos, the hub's verifier gate, and the removal of the
+argon2id device password from agents (the offer `password` field stays
+wire-compatible but is always empty from new bundles).
+
+| Category | Current state | Disposition |
+| --- | --- | --- |
+| Spoofing | controller hellos are rejected with bad-auth before registration unless they carry a token HMAC-signed with the admin TOTP secret (domain-separated from admin cookies — one cannot impersonate the other); hosts are unchanged (device keys + challenge) | OK |
+| Tampering | the token value is covered by the HMAC and carries a server-set expiry (30 days); the per-IP 5/min budget on the code exchange keeps 6-digit brute force hopeless (same math as the admin login) | OK |
+| Repudiation | failed code exchanges are rate-counted (429s); token-issued sessions are visible in the session audit (agent reports); token issuance itself is not audit-logged yet | deferred: an `access.token` audit row would close this — noted in roadmap follow-ups |
+| Information disclosure | the gate moves from "anyone holding a device password" to "anyone holding a hub-issued token"; `/api/devices` remains name/platform/online only; a tokenless probe learns only the rejection | OK |
+| Denial of service | the verifier runs before registration work; rejection is one envelope + close; the admin plane's own login limiter is untouched | OK |
+| Elevation of privilege | **the model change**: whoever holds the admin TOTP can view/control every registered host — previously bounded per device by separate passwords. Accepted by the owner: the operator is the same single person; the hub already terminates all signaling and could issue itself offers (ADR-002); a compromised *controller browser* now holds a 30-day view pass instead of one device's password — but the browser already held the pixels and could re-offer at will | accepted, documented |
+
+Controller-token accepted risks: the hub is now the single gate — a
+compromised hub can mint tokens (it could already manipulate sessions);
+a stolen localStorage token grants view access until expiry (mitigation:
+admin secret rotation invalidates all tokens at once; the code-exchange
+endpoint is rate-limited); old cached controller bundles still send a
+device password — new agents ignore it, new controllers fail against
+not-yet-updated agents with `bad-password` until auto-update (ADR-011)
+completes.

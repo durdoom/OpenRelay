@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"openrelay/agent/identity"
-	"openrelay/agent/passcred"
 	"openrelay/agent/session"
 	"openrelay/internal/signaling"
 )
@@ -208,14 +207,9 @@ func TestClientNegotiatesBinaryRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hash, err := passcred.Hash("pw")
-	if err != nil {
-		t.Fatal(err)
-	}
 	mgr := session.NewManager(session.Config{
-		PasswordHash: hash,
-		Source:       &imgSource{},
-		Mode:         signaling.ModeManaged,
+		Source: &imgSource{},
+		Mode:   signaling.ModeManaged,
 	})
 	agent, server := newPipe()
 	c := New(Options{ServerURL: "ws://unused/ws", Identity: id, Dialer: stubDialer{conn: agent}, Manager: mgr})
@@ -248,7 +242,7 @@ func TestClientNegotiatesBinaryRelay(t *testing.T) {
 		Type: signaling.TypeOffer,
 		From: ctrlID,
 		Payload: signaling.MustPayload(signaling.OfferPayload{
-			Password: "pw", Transport: signaling.TransportRelay,
+			Transport: signaling.TransportRelay,
 		}),
 	}); err != nil {
 		t.Fatal(err)
@@ -315,15 +309,10 @@ func TestClientSessionReportCapability(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			hash, err := passcred.Hash("pw")
-			if err != nil {
-				t.Fatal(err)
-			}
 			mgr := session.NewManager(session.Config{
-				PasswordHash: hash,
-				Source:       &imgSource{},
-				Mode:         signaling.ModeManaged,
-				DeviceID:     id.DeviceID,
+				Source:   &imgSource{},
+				Mode:     signaling.ModeManaged,
+				DeviceID: id.DeviceID,
 			})
 			agent, server := newPipe()
 			c := New(Options{ServerURL: "ws://unused/ws", Identity: id, Dialer: stubDialer{conn: agent}, Manager: mgr})
@@ -351,7 +340,7 @@ func TestClientSessionReportCapability(t *testing.T) {
 				Type: signaling.TypeOffer,
 				From: ctrlID,
 				Payload: signaling.MustPayload(signaling.OfferPayload{
-					Password: "pw", Transport: signaling.TransportRelay,
+					Transport: signaling.TransportRelay,
 				}),
 			}); err != nil {
 				t.Fatal(err)

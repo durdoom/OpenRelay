@@ -4,13 +4,15 @@ Self-hosted remote desktop for one technical owner: your machines
 (**managed**) and your relatives' machines (**assisted**), all through your
 own server. No third-party cloud, no telemetry, no accounts.
 
-**Status: M3c — admin plane with TOTP and audit log, works.** Screen streaming over
-WebRTC (encrypted end to end) plus mouse/keyboard injection on Windows hosts,
-gated by **argon2id device passwords** and **key-authenticated device
-registration** (ADR-004 consent rules, ADR-005); the server speaks HTTPS via
-automatic Let's Encrypt certificates when a domain is configured (ADR-007)
-and ships an opt-in admin plane with TOTP login, device management, and a
-durable audit log (ADR-008).
+**Status: M5-era — session audit + controller access via admin tokens, works.**
+Screen streaming over WebRTC (encrypted end to end) plus mouse/keyboard
+injection on Windows hosts, gated by **key-authenticated device
+registration** (ADR-004 consent rules, ADR-005); controllers need a
+**hub-issued access token minted by the admin TOTP secret** (ADR-012) —
+no per-device password. The server speaks HTTPS via automatic Let's
+Encrypt certificates when a domain is configured (ADR-007) and ships an
+opt-in admin plane with TOTP login, device management, and a durable
+audit log (ADR-008).
 Roadmap: M4 terminal / files / audio / recording → M5 more host platforms →
 M6 stretch → M7 Android host agent ([ADR-006](docs/adr/ADR-006-m7-android.md)).
 
@@ -43,13 +45,14 @@ M6 stretch → M7 Android host agent ([ADR-006](docs/adr/ADR-006-m7-android.md))
   **managed** hosts accept input for PIN-valid sessions; **assisted** hosts
   require the operator's explicit `-allow-input` consent flag. Enablement
   and event counts are audit-logged on the host.
-- **Hardened access (M3a)**: the pairing PIN is gone. Each host has a
-  **device password** verified with **argon2id** — the hash lives only in
-  the host's state dir, offers carry the plaintext through the opaque
-  relay ([ADR-005](docs/adr/ADR-005-m3a-passwords-keys.md)). Devices
-  **register their Ed25519 key on first connect** (TOFU, audited) and
-  **sign a per-connection challenge** on every later connect — a stolen
-  device id alone is worthless. `-pin` remains a deprecated alias.
+- **Hardened access (M3a → ADR-012)**: devices **register their Ed25519
+  key on first connect** (TOFU, audited) and **sign a per-connection
+  challenge** on every later connect — a stolen device id alone is
+  worthless. View access used to require a per-device argon2id
+  password; it was removed by owner decision (ADR-012): controllers
+  now authenticate with a **30-day token** minted by the admin TOTP
+  secret, and the hub rejects tokenless controller hellos before
+  registration.
 - **File transfer (M4a)**: a **Files** panel in the web controller uploads
   and downloads through the host's dedicated `Transfers` directory
   ([ADR-009](docs/adr/ADR-009-m4-services.md)). sha256 is verified on
@@ -99,8 +102,9 @@ Second terminal — a host agent:
 
     ./bin/openrelay-agent -server ws://127.0.0.1:8080/ws -state ./agent-state -name my-laptop -mode managed
 
-Note the **device password** in the agent log (generated once, stored in
-`agent-state/password.json`; set your own with `-password`).
+No per-device password: the first View press asks for the **admin TOTP
+code** (the same secret as the admin plane) and stores a 30-day token
+in the browser (ADR-012).
 
 > **Firewall note:** the first run of each binary makes Windows ask
 > whether to allow incoming connections (the server listens on its
@@ -112,8 +116,9 @@ Note the **device password** in the agent log (generated once, stored in
 
 1. Start the server and the agent as above.
 2. Open **http://127.0.0.1:8080/** — the device list shows `my-laptop`
-   (online dot, mode). Press **View**, enter the **device password**, and
-   the host's live screen starts streaming to the canvas.
+   (online dot, mode). Press **View**, enter the **admin TOTP code**
+   once (the token lasts 30 days in that browser), and the host's live
+   screen starts streaming to the canvas.
 3. **View-only is the default**: nothing you click reaches the host until
    you press **Control: off**. While control is on, a red **CONTROL** badge
    is shown, your clicks/keys go to the host (the agent logs
@@ -130,13 +135,12 @@ Note the **device password** in the agent log (generated once, stored in
 8. `./data/openrelay.db` is the whole server state; stop the server and copy
    the file to back everything up.
 
-Agent flags worth knowing: `-password` (device password; default:
-generated once and stored in `<state>/password.json`), `-log-file`
+Agent flags worth knowing: `-log-file`
 (mirror logs to a file; defaults to `<state>/agent.log` when running as
 a Windows service, where stderr is invisible), `-fps` (default
 15), `-jpeg-quality` (default 70), `-mode` (`managed`|`assisted`, default
 assisted), `-allow-input` (enable input control on an assisted host — the
-operator's explicit consent), `-pin` (deprecated alias for `-password`),
+operator's explicit consent),
 `-files` (serve the file-transfer channel, default on; uploads/downloads
 live in `<state>/Transfers`), `-max-transfer-mb` (per-file cap, default
 2048), `-term` (shell command line for the terminal channel, default
@@ -164,9 +168,8 @@ The admin UI turns this into a **Wazuh-style deploy dialog**: admin →
 It downloads the agent, installs it as a service (`New-Service`,
 systemd unit, or launchd daemon) and starts it. The agent registers
 under its own **hostname** (TOFU); rename or switch mode later from the
-device menu. A random device password is prefilled in the dialog — the
-operator chooses it before the first session; clearing the field makes
-the agent generate one into `<state>/password.json`.
+device menu. View access is the admin TOTP token — nothing to
+pre-configure on the device.
 
 ### HTTPS in one line (M3b)
 
@@ -178,8 +181,9 @@ issued and renewed automatically (ADR-007):
 The main listener switches to `:443` (override with `-listen`); a second
 listener on `:80` (`-http-addr`) answers ACME challenges and redirects
 everything else to https. Browsers then use `wss://` automatically, and
-offers — including device passwords — stop crossing the wire in cleartext.
-Without `-domain` nothing changes (plain HTTP, LAN-only).
+signaling — including the TOTP code exchange and tokens — stops crossing
+the wire in cleartext. Without `-domain` nothing changes (plain HTTP,
+LAN-only).
 
 ### Docker compose (dev)
 

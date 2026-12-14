@@ -1,6 +1,7 @@
 // Package session implements the agent side of a view session
-// (ADR-003): accept a controller offer after a password check, run the
-// WebRTC peer connection, and stream chunked JPEG frames over the "or1"
+// (ADR-003): accept a controller offer (the hub gates access via
+// admin-minted controller tokens, ADR-012), run the WebRTC peer
+// connection, and stream chunked JPEG frames over the "or1"
 // DataChannel. One controller at a time; a new offer replaces the active
 // session.
 package session
@@ -22,7 +23,6 @@ import (
 	"openrelay/agent/files"
 	"openrelay/agent/frames"
 	"openrelay/agent/input"
-	"openrelay/agent/passcred"
 	"openrelay/internal/ratelimit"
 	"openrelay/internal/signaling"
 )
@@ -47,12 +47,9 @@ type PeerFactory func() (*webrtc.PeerConnection, error)
 
 // Config tunes a Manager.
 type Config struct {
-	// PasswordHash is the argon2id PHC hash of the view-session password
-	// (ADR-005). Empty disables sessions entirely. The M1/M2 PIN flag feeds
-	// the same field.
-	PasswordHash string
-	FPS          int
-	Quality      int
+	// FPS is the target stream frame rate.
+	FPS     int
+	Quality int
 	// BufferedAmountLimit stops sending new frames once the DataChannel has
 	// this many bytes queued; frames are dropped whole (never queued) past it.
 	BufferedAmountLimit uint64
@@ -75,8 +72,7 @@ type Config struct {
 	Integrity uint32
 	// DeviceActions, when set, receives {"kind":"action"} DataChannel
 	// envelopes (ADR-006 §5) and returns the action-result JSON. Actions
-	// are gated by the session password; they do not require input
-	// consent — the executor owns its policy (allowlists, system
+	// do not require input consent — the executor owns its policy (allowlists, system
 	// dialogs). nil disables actions; attempts still get an explicit
 	// error envelope.
 	DeviceActions DeviceActions
@@ -274,16 +270,19 @@ func newPeer() (*webrtc.PeerConnection, error) {
 	})
 }
 
-// HandleOffer processes one controller offer: verify the password, answer, and
-// stream frames once the DataChannel opens. Any previous session is closed
-// first (latest offer wins).
+// HandleOffer processes one controller offer, answers, and streams
+// frames once the DataChannel opens. Any previous session is closed
+// first (latest offer wins). View access is gated upstream: the hub
+// only relays offers from controllers holding a valid admin-minted
+// token (ADR-012) — the per-device password is gone (owner decision,
+// 2026-12-14).
 func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender) {
 	reply := snd.Reply
 	m.mu.Lock()
 	m.closeLocked("replaced by newer offer")
 
 	// Offer budget check first: an over-budget controller costs nothing
-	// (no argon2id, no peer connection).
+	// (no peer connection).
 	if !m.offers.Allow(from) {
 		n := m.rateLimited.Add(1)
 		m.mu.Unlock()
@@ -291,16 +290,6 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 		_ = reply(signaling.TypeCtrl, signaling.CtrlPayload{
 			Event:  signaling.CtrlEventSessionDenied,
 			Reason: "rate-limited",
-		})
-		return
-	}
-
-	if m.cfg.PasswordHash != "" && passcred.Verify(m.cfg.PasswordHash, op.Password) != nil {
-		m.mu.Unlock()
-		m.log.Warn("session denied: bad device password", "from", from)
-		_ = reply(signaling.TypeCtrl, signaling.CtrlPayload{
-			Event:  signaling.CtrlEventSessionDenied,
-			Reason: "bad-password",
 		})
 		return
 	}

@@ -1,7 +1,8 @@
-// Command agent is the OpenRelay host agent. M0 scope: persistent identity
-// and the signaling session; M1 adds view-only screen streaming; M3
-// hardens access with argon2id device passwords and key-authenticated
-// registration (ADR-005).
+// Command agent is the OpenRelay host agent: persistent identity, the
+// signaling session (ADR-001), key-authenticated device registration
+// (ADR-005), view streaming (ADR-003) and input execution (ADR-004).
+// View access is gated by the hub: controllers need an admin-minted
+// token (ADR-012) — the per-device password is retired.
 package main
 
 import (
@@ -18,7 +19,6 @@ import (
 	"openrelay/agent/files"
 	"openrelay/agent/identity"
 	"openrelay/agent/input"
-	"openrelay/agent/passcred"
 	"openrelay/agent/session"
 	"openrelay/internal/logging"
 	"openrelay/internal/netinfo"
@@ -53,8 +53,6 @@ func run() error {
 		name        = flag.String("name", "", "device name (default hostname; env OR_AGENT_NAME)")
 		logLevel    = flag.String("log-level", "info", "debug|info|warn|error")
 		logFile     = flag.String("log-file", "", "log file (default <state>/agent.log when running as a Windows service)")
-		password    = flag.String("password", "", "device password for view sessions (default: generated once, stored in <state>/password.json)")
-		pin         = flag.String("pin", "", "deprecated alias for -password")
 		fps         = flag.Int("fps", 15, "screen capture frame rate")
 		quality     = flag.Int("jpeg-quality", 70, "JPEG quality 1..100 (floors adaptively under congestion)")
 		maxWidth    = flag.Int("max-width", 1920, "downscale frames wider than this before encoding (0 = native resolution)")
@@ -116,30 +114,9 @@ func run() error {
 		return err
 	}
 
-	// Device password (ADR-005): explicit flag wins (and is persisted so
-	// restarts keep it), otherwise load-or-generate from password.json.
-	var pw, pwHash, pwSource string
-	switch {
-	case *password != "" && *pin != "":
-		return fmt.Errorf("-password and -pin are mutually exclusive")
-	case *password != "":
-		pw, pwSource = *password, "-password flag"
-	case *pin != "":
-		log.Warn("-pin is deprecated, use -password (same semantics)")
-		pw, pwSource = *pin, "-pin flag (deprecated)"
-	default:
-		var generated bool
-		pw, pwHash, generated, err = passcred.LoadOrCreate(*stateDir)
-		if err != nil {
-			return err
-		}
-		pwSource = map[bool]string{true: "generated (stored in password.json)", false: "stored (password.json)"}[generated]
-	}
-	if pwHash == "" {
-		if pwHash, err = passcred.Store(*stateDir, pw); err != nil {
-			return err
-		}
-	}
+	// View access (ADR-012): the hub only relays offers from controllers
+	// holding an admin-minted token, so the agent verifies no password —
+	// the argon2id device password and password.json are retired.
 	if *mode != signaling.ModeManaged && *mode != signaling.ModeAssisted {
 		return fmt.Errorf("-mode must be %q or %q", signaling.ModeManaged, signaling.ModeAssisted)
 	}
@@ -156,20 +133,19 @@ func run() error {
 		filesStore = files.NewStore(filepath.Join(*stateDir, "Transfers"), int64(*maxTransMB)<<20)
 	}
 	mgr := session.NewManager(session.Config{
-		PasswordHash: pwHash,
-		FPS:          *fps,
-		Quality:      *quality,
-		MaxWidth:     *maxWidth,
-		Log:          log,
-		Injector:     injector,
-		Integrity:    integrityLevel(),
-		Files:        filesStore,
-		TermShell:    *termShell,
-		Mode:         *mode,
-		AllowInput:   *allowInput,
-		Audio:        audioProvider(*audioOn),
-		Clipboard:    clipboard.New(),
-		DeviceID:     id.DeviceID,
+		FPS:        *fps,
+		Quality:    *quality,
+		MaxWidth:   *maxWidth,
+		Log:        log,
+		Injector:   injector,
+		Integrity:  integrityLevel(),
+		Files:      filesStore,
+		TermShell:  *termShell,
+		Mode:       *mode,
+		AllowInput: *allowInput,
+		Audio:      audioProvider(*audioOn),
+		Clipboard:  clipboard.New(),
+		DeviceID:   id.DeviceID,
 	})
 
 	log.Info("agent starting",
@@ -182,8 +158,6 @@ func run() error {
 	log.Info("process integrity",
 		"il", integrityLevel(), "elevated", tokenElevated(),
 		"elevated-input", map[bool]string{true: "works", false: "blocked-into-elevated"}[tokenElevated()])
-	log.Info("device password (needed by the controller to start a view session)",
-		"password", pw, "source", pwSource)
 
 	run := func(ctx context.Context) error {
 		return client.New(client.Options{

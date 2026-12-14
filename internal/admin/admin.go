@@ -116,6 +116,42 @@ func NewSessionCookieTTL(secretB32 string, now time.Time, ttl time.Duration) (st
 // ValidSessionCookie reports whether the cookie value authenticates at
 // the given time.
 func ValidSessionCookie(secretB32, value string, now time.Time) bool {
+	return validSignedValue(secretB32, "admin-session", value, now)
+}
+
+// ControllerTokenTTL is how long one controller access token lasts: the
+// operator types the admin TOTP code once per browser, then the token
+// gates view sessions for a month.
+const ControllerTokenTTL = 30 * 24 * time.Hour
+
+// NewControllerToken returns a bearer token for controller hello
+// envelopes ("view access"). Domain-separated from admin session cookies
+// ("controller-token" payload vs "admin-session"), so neither value can
+// stand in for the other: stealing a controller token does not open the
+// admin plane and vice versa.
+func NewControllerToken(secretB32 string, now time.Time) (string, error) {
+	return newSignedValue(secretB32, "controller-token", now, ControllerTokenTTL)
+}
+
+// ValidControllerToken reports whether the token authenticates a
+// controller hello at the given time.
+func ValidControllerToken(secretB32, value string, now time.Time) bool {
+	return validSignedValue(secretB32, "controller-token", value, now)
+}
+
+// newSignedValue mints "<expiry>:<nonce>:<hmac>" under a domain tag.
+func newSignedValue(secretB32, domain string, now time.Time, ttl time.Duration) (string, error) {
+	nonce := make([]byte, 8)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("random: %w", err)
+	}
+	expiry := now.Add(ttl).Unix()
+	payload := fmt.Sprintf("%s:%d:%s", domain, expiry, hex.EncodeToString(nonce))
+	return fmt.Sprintf("%d:%s:%s", expiry, hex.EncodeToString(nonce), signCookie(secretB32, payload)), nil
+}
+
+// validSignedValue checks a newSignedValue token against its domain.
+func validSignedValue(secretB32, domain, value string, now time.Time) bool {
 	parts := strings.Split(value, ":")
 	if len(parts) != 3 {
 		return false
@@ -127,7 +163,7 @@ func ValidSessionCookie(secretB32, value string, now time.Time) bool {
 	if now.Unix() >= expiry {
 		return false
 	}
-	payload := fmt.Sprintf("admin-session:%s:%s", parts[0], parts[1])
+	payload := fmt.Sprintf("%s:%s:%s", domain, parts[0], parts[1])
 	want := signCookie(secretB32, payload)
 	return subtle.ConstantTimeCompare([]byte(want), []byte(parts[2])) == 1
 }

@@ -64,8 +64,8 @@ milestone with a scheduled fix.
 
 - **The host cannot detect recording.** Projection is inherently
   recordable by the receiving end — REC adds nothing an OS-level screen
-  recorder would not. Operators with confidentiality needs must gate the
-  device password, not the recorder.
+  recorder would not. Operators with confidentiality needs must gate
+  view access (the admin token), not the recorder.
 - **WebM/VP8 quality ceiling.** MediaRecorder's codec set varies by
   browser; the fallback is plain "video/webm" without codec pinning.
   Fine for assistance clips; not a production screencast codec.
@@ -138,18 +138,18 @@ milestone with a scheduled fix.
   the operator audits new devices via the `device key registered (first
   use)` log line. A proper first-pairing token plus admin-plane key reset
   land with M3c.
-- **Password plaintext at rest on the host.** `<state>/password.json`
-  (0600) deliberately stores the plaintext so the operator can recover it
-  on restart; the file sits next to `agent.json`, which already holds the
-  Ed25519 seed — anyone able to read one owns the host anyway.
+- **Password plaintext at rest on the host.** Retired with ADR-012:
+  `<state>/password.json` and the `-password` flag are gone; view access
+  is the hub-issued admin token (2026-12-14).
 - **No online rate limiting yet.** Argon2id costs the host ~100 ms per
   offer; a hostile LAN peer could spam offers to burn CPU. Dedicated
   signaling + auth rate limits are M3b, together with TLS.
 - **Operator-set passwords.** `-password hunter2` defeats the entropy of
   the generated default; the README warns, the tool does not police.
+  Retired with ADR-012 (no password flag exists anymore).
 - **`-pin` alias.** Existing scripts keep working, but 6-digit passwords
   through argon2id are still weak secrets; the deprecation warning asks
-  operators to move to `-password`.
+  operators to move to `-password`. Retired with ADR-012.
 
 ## M2
 

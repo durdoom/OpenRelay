@@ -1,6 +1,6 @@
 # OpenRelay Development Roadmap
 
-Last updated: 2026-12-14 (session audit shipped; per-device view-session TOTP rejected by owner — admin TOTP is the second factor).
+Last updated: 2026-12-14 (controller access via admin-minted tokens — device password removed, ADR-012).
 
 This file is the working backlog. Items move to ADRs when a design
 decision is made, and to commits when shipped. Sizes: S (< day), M
@@ -83,10 +83,18 @@ the motivating ADR-010 case), relay transport:
 - [ ] **Preview thumbnails** in the device list: agent serves a tiny
   JPEG (240 px, q40) on request, polled only while the list is open;
   privacy toggle per device. Size: M.
-- [ ] **Pairing code**: the agent console shows a short one-time code;
-  the controller enters it instead of the device password; the agent
-  verifies and records the pairing. Needs a small ADR (ADR-011) —
-  password bootstrap is security-sensitive. Size: M.
+- [x] **Controller access: admin-minted token replaces the device
+  password** (ADR-012, owner decision — the per-device password was
+  inconvenient): one admin TOTP code per browser exchanges for a
+  30-day token (`POST /api/controller-auth`); the controller hello
+  carries it and the hub rejects tokenless controller hellos before
+  registration. The agent verifies no password anymore — argon2id
+  device passwords, password.json and the passcred package are
+  removed; offers from old cached bundles (with a password) are still
+  accepted. Sessions to not-yet-updated agents fail with
+  `bad-password` until the agent auto-updates (ADR-011).
+- [ ] ~~**Pairing code**~~ — superseded by the controller token
+  (ADR-012): there is no per-device secret left to bootstrap.
 - [ ] **Firewall rule installer** for the hub port (server flag or
   admin action; netsh on Windows). Size: S.
 - [ ] **Controller auto-reconnect**: on signaling drop, re-hello and

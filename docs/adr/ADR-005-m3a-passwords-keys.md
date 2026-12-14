@@ -1,7 +1,9 @@
 # ADR-005: M3a — device passwords and key-authenticated registration
 
 Date: 2026-12-10 (M3a)
-Status: accepted
+Status: partially superseded — the device **password** half was removed
+by ADR-012 (controller access via admin-minted tokens, owner decision
+2026-12-14); the **key-authenticated registration** half stands.
 
 ## Context
 

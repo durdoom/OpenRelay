@@ -73,6 +73,10 @@ type Hub struct {
 	// reports, when set, receives one parsed session report per finished
 	// agent-side session (session audit). Best-effort: errors only log.
 	reports func(SessionReportPayload)
+	// tokenVer, when set, gates controller hellos (ADR-012): the hello
+	// must carry a valid controller access token minted by the admin
+	// plane. Hosts authenticate via device keys and skip this.
+	tokenVer func(string) bool
 }
 
 // NewHub builds a hub. store and met may be nil (tests). A nil store
@@ -95,6 +99,13 @@ func NewHub(store HostRegistry, met *metrics.Metrics, log *slog.Logger) *Hub {
 // before HandleConn traffic; the sink must tolerate concurrent calls.
 func (h *Hub) SetReportSink(fn func(SessionReportPayload)) {
 	h.reports = fn
+}
+
+// SetControllerTokenVerifier installs the controller access gate
+// (ADR-012): controller hellos must carry a token the verifier accepts.
+// nil (tests, unit hubs) disables the gate.
+func (h *Hub) SetControllerTokenVerifier(fn func(string) bool) {
+	h.tokenVer = fn
 }
 
 // HandleConn runs the full lifecycle of one connection: hello handshake
@@ -162,6 +173,14 @@ func (h *Hub) handshake(ctx context.Context, conn Conn) (*session, error) {
 	if err := ValidateHello(&hp); err != nil {
 		h.reject(conn, env, CodeBadPayload, err.Error())
 		return nil, err
+	}
+	// Controller access (ADR-012): the hello must carry a valid
+	// controller token minted by the admin plane. Verified before any
+	// registration so a tokenless probe learns nothing beyond the
+	// rejection.
+	if hp.Role == RoleController && h.tokenVer != nil && !h.tokenVer(hp.Token) {
+		h.reject(conn, env, CodeBadAuth, "controller token required (log in with the admin code)")
+		return nil, errors.New("controller token rejected")
 	}
 	if h.met != nil {
 		h.met.Hello()

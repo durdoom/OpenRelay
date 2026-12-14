@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { listDevices, Signal, type Device, type Envelope } from "./signal";
+import { clearToken, controllerAuth, listDevices, storedToken, Signal, type Device, type Envelope } from "./signal";
 import { FrameReassembler, ortHeaderLen } from "./frames";
 import { FileTransfer, fmtBytes, initialFilesState, type FilesState } from "./files";
 import { TermSession, initialTermState, type TermState } from "./term";
@@ -36,7 +36,13 @@ export function App() {
   const [devices, setDevices] = useState<Device[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
-  const [pin, setPin] = useState("");
+  /** Controller access (ADR-012): the admin TOTP code entered once per
+   * browser (30-day token). Need-code shows the entry form. */
+  const [accessCode, setAccessCode] = useState("");
+  const [needCode, setNeedCode] = useState(false);
+  const [codeBusy, setCodeBusy] = useState(false);
+  /** Device waiting behind the access form (clicked View first). */
+  const [pendingDevice, setPendingDevice] = useState<Device | null>(null);
   const [streamNote, setStreamNote] = useState<string | null>(null);
   const [streamStats, setStreamStats] = useState<{ frames: number; bytes: number }>({
     frames: 0,
@@ -109,9 +115,17 @@ export function App() {
   // Close any active session on unmount.
   useEffect(() => () => sessionRef.current?.stop(), []);
 
-  const startSession = async (device: Device, pinValue: string) => {
+  const startSession = async (device: Device) => {
     setError(null);
     setStreamNote(null);
+    // Access gate first: without a token the hub rejects the hello, so
+    // surface the code form instead of a doomed connection.
+    if (!storedToken()) {
+      setPendingDevice(device);
+      setNeedCode(true);
+      setPhase({ kind: "idle" });
+      return;
+    }
     setPhase({ kind: "connecting", device });
 
     const sig = new Signal();
@@ -149,6 +163,12 @@ export function App() {
       session.onClipboardError = (error) => {
         setClipErr(error);
         setTimeout(() => setClipErr(null), 5000);
+      };
+      session.onAuthNeeded = () => {
+        setStreamNote("access expired — enter the admin code again");
+        setNeedCode(true);
+        setPendingDevice(device);
+        setPhase({ kind: "idle" });
       };
       const dc = pc.createDataChannel("or1", { ordered: true });
       session.attachDataChannel(dc);
@@ -202,13 +222,13 @@ export function App() {
       const forceRelay = new URLSearchParams(location.search).get("transport") === "relay";
       if (forceRelay) {
         session.switchToRelay();
-        sig.offer(device.id, "", pinValue, "relay");
+        sig.offer(device.id, "", "relay");
         return;
       }
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      sig.offer(device.id, pc.localDescription!.sdp, pinValue);
+      sig.offer(device.id, pc.localDescription!.sdp);
 
       // Relay fallback (ADR-010): if ICE cannot connect in time (VPN/NAT
       // topologies where host candidates do not route), retry the whole
@@ -220,7 +240,7 @@ export function App() {
         offered = true;
         session.switchToRelay();
         setStreamNote("p2p failed — retrying through the hub relay…");
-        sig.offer(device.id, "", pinValue, "relay");
+        sig.offer(device.id, "", "relay");
       }, 3500);
       const prevOnOpen = session.onOpen;
       session.onOpen = () => {
@@ -377,22 +397,64 @@ export function App() {
     };
   }, [phase.kind, controlOn]);
 
+  const submitAccessCode = async () => {
+    if (!accessCode || !pendingDevice) return;
+    setCodeBusy(true);
+    setError(null);
+    try {
+      await controllerAuth(accessCode);
+      setAccessCode("");
+      setNeedCode(false);
+      const dev = pendingDevice;
+      setPendingDevice(null);
+      void startSession(dev);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCodeBusy(false);
+    }
+  };
+
+  const accessForm = (
+    <form
+      class="connect"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submitAccessCode();
+      }}
+    >
+      <input
+        inputMode="numeric"
+        autoComplete="one-time-code"
+        placeholder="admin TOTP code"
+        maxlength={6}
+        value={accessCode}
+        onInput={(e) => setAccessCode((e.target as HTMLInputElement).value.trim())}
+        required
+      />
+      <button type="submit" disabled={codeBusy}>
+        {codeBusy ? "checking…" : "Unlock"}
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setNeedCode(false);
+          setPendingDevice(null);
+        }}
+      >
+        Cancel
+      </button>
+    </form>
+  );
+
   const connectForm = (device: Device) => (
     <form
       class="connect"
       onSubmit={(e) => {
         e.preventDefault();
-        void startSession(device, pin);
+        void startSession(device);
       }}
     >
-      <input
-        type="password"
-        autoComplete="off"
-        placeholder="device password (see agent log)"
-        value={pin}
-        onInput={(e) => setPin((e.target as HTMLInputElement).value)}
-        required
-      />
       <button type="submit">View</button>
       <button type="button" onClick={() => setPhase({ kind: "idle" })}>
         Cancel
@@ -406,6 +468,17 @@ export function App() {
       <p class="sub">self-hosted remote desktop · controller</p>
 
       {error && <p class="err">error: {error}</p>}
+
+      {needCode && (
+        <section>
+          <h2>Access</h2>
+          <p class="sub">
+            enter the admin TOTP code once — view access lasts 30 days on
+            this browser
+          </p>
+          {accessForm}
+        </section>
+      )}
 
       {phase.kind === "idle" && (
         <section>
@@ -737,8 +810,9 @@ export function App() {
       )}
 
       <footer>
-        M4d — view + input control + files + terminal + audio + recording. Managed hosts accept
-        control with the device password; assisted hosts need -allow-input at the agent. Files
+        M4d — view + input control + files + terminal + audio + recording. Access: one admin TOTP
+        code per browser (30-day token, ADR-012) — no per-device password. Managed hosts accept
+        control; assisted hosts need -allow-input at the agent. Files
         live in the agent's Transfers directory; the terminal runs the agent's -term shell; audio
         mirrors the host's playback; REC captures the view browser-side (ADR-009).
       </footer>
@@ -802,6 +876,9 @@ class ActiveSession {
   onCursor: ((x: number, y: number, emb: boolean) => void) | null = null;
   onClipboard: ((text: string) => void) | null = null;
   onClipboardError: ((error: string) => void) | null = null;
+  /** The hub rejected the hello: the controller token is missing or
+   * expired — the App shows the access-code form again (ADR-012). */
+  onAuthNeeded: (() => void) | null = null;
 
   /** Paste controller text into the host clipboard (control-grade). */
   sendClipboard(text: string): boolean {
@@ -1041,6 +1118,11 @@ class ActiveSession {
       }
       case "error": {
         const p = e.payload as { code: string; message?: string };
+        if ((p.message ?? "").includes("controller token")) {
+          clearToken();
+          this.onAuthNeeded?.();
+          break;
+        }
         this.note(`signaling error: ${p.code} ${p.message ?? ""}`);
         break;
       }

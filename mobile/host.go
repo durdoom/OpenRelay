@@ -13,7 +13,6 @@ import (
 
 	"openrelay/agent/client"
 	"openrelay/agent/identity"
-	"openrelay/agent/passcred"
 	"openrelay/agent/session"
 	"openrelay/internal/signaling"
 	"openrelay/internal/version"
@@ -63,9 +62,7 @@ type Host struct {
 	log       *slog.Logger
 	dialer    client.Dialer
 
-	id     *identity.Identity
-	pw     string
-	pwHash string
+	id *identity.Identity
 
 	fps     int32
 	quality int32
@@ -89,10 +86,11 @@ type Host struct {
 	running bool
 }
 
-// NewHost loads (or creates) the device identity and password under
-// stateDir and returns an unstarted host. stateDir must be app-private
-// (Android: context.getFilesDir()). The password is shown in the app and
-// must be entered by the controller to start a session (ADR-005).
+// NewHost loads (or creates) the device identity under stateDir and
+// returns an unstarted host. stateDir must be app-private (Android:
+// context.getFilesDir()). View access is gated by the hub: controllers
+// need an admin-minted token (ADR-012); the projection grant remains the
+// consent boundary (ADR-006 §2).
 func NewHost(serverURL, stateDir, name string) (*Host, error) {
 	return newHost(serverURL, stateDir, name, slog.Default(), nil)
 }
@@ -111,18 +109,12 @@ func newHost(serverURL, stateDir, name string, log *slog.Logger, dialer client.D
 	if err != nil {
 		return nil, fmt.Errorf("identity: %w", err)
 	}
-	pw, pwHash, _, err := passcred.LoadOrCreate(stateDir)
-	if err != nil {
-		return nil, fmt.Errorf("password: %w", err)
-	}
 	h := &Host{
 		serverURL: serverURL,
 		stateDir:  stateDir,
 		log:       log,
 		dialer:    dialer,
 		id:        id,
-		pw:        pw,
-		pwHash:    pwHash,
 		fps:       15,
 		quality:   70,
 		pending:   make(map[string]chan bool),
@@ -173,10 +165,6 @@ func (h *Host) DeviceID() string { return h.id.DeviceID }
 
 // DeviceName returns the human-readable device name.
 func (h *Host) DeviceName() string { return h.id.Name }
-
-// Password returns the device password the controller must enter
-// (ADR-005). The app displays it to the owner.
-func (h *Host) Password() string { return h.pw }
 
 // CoreVersion returns the shared Go core version.
 func (h *Host) CoreVersion() string { return version.String() }
@@ -354,7 +342,6 @@ func (h *Host) withListener(fn func(l EventListener)) {
 // the control service state at grant time). Mode is always assisted.
 func (h *Host) newManagerLocked() *session.Manager {
 	return session.NewManager(session.Config{
-		PasswordHash:  h.pwHash,
 		FPS:           int(h.fps),
 		Quality:       int(h.quality),
 		Log:           h.log,
