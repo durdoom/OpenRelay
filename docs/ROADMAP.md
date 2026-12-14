@@ -1,6 +1,6 @@
 # OpenRelay Development Roadmap
 
-Last updated: 2026-12-14 (after keyboard text typing and Wake-on-LAN shipped).
+Last updated: 2026-12-14 (session audit shipped; per-device view-session TOTP rejected by owner — admin TOTP is the second factor).
 
 This file is the working backlog. Items move to ADRs when a design
 decision is made, and to commits when shipped. Sizes: S (< day), M
@@ -203,8 +203,12 @@ the motivating ADR-010 case), relay transport:
   bypasses the relay, so `bytes_tx` is relay-only (-1 = unknown); the
   report is best-effort — a dead signaling connection at session close
   loses that row; pre-report agents produce no rows. Size: M.
-- [ ] **TOTP 2FA** for view sessions (optional per device; TOTPSecret
-  in the device record, verified next to the password). Size: M.
+- [x] **~~TOTP 2FA~~ for view sessions** — rejected by owner decision
+  (2026-12-14): TOTP is the admin-plane factor (ADR-008, where all
+  hosts are visible); devices keep the single argon2id device password
+  (ADR-005) and no per-device second factor. Adding one would mean
+  typing a code on every PC for every viewer — the owner explicitly
+  does not want that. Size: M → won't do.
 - [ ] **Session lifetime limits**: max duration / idle timeout,
   configurable per device; the agent ends the session at the limit
   with a `ctrl` notice. Size: S/M.
