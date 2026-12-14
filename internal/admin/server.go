@@ -151,6 +151,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/api/devices/{id}/kick", s.auth(s.handleKickDevice))
 	mux.HandleFunc("POST /admin/api/devices/{id}/wake", s.auth(s.handleWakeDevice))
 	mux.HandleFunc("POST /admin/api/deploy", s.auth(s.handleDeploy))
+	// Controller-token mint for the already-authenticated browser
+	// (ADR-015): the admin plane's own UI hands its session to the
+	// controller app, so View never asks for a second TOTP entry.
+	mux.HandleFunc("GET /admin/api/controller-token", s.auth(s.handleControllerToken))
 	mux.HandleFunc("GET /admin/api/audit", s.auth(s.handleAudit))
 	mux.HandleFunc("/admin", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/", http.StatusMovedPermanently)
@@ -184,6 +188,19 @@ func (s *Server) audit(ctx context.Context, actor, action, details string) {
 	if err := s.store.Audit(ctx, actor, action, details); err != nil {
 		s.log.Warn("audit write failed", "action", action, "err", err)
 	}
+}
+
+// handleControllerToken mints a view-session token for the current
+// admin session (ADR-015). Same token the TOTP exchange would produce —
+// 30 days, verified at hello — just without re-typing the code in a
+// browser that already proved possession of the secret.
+func (s *Server) handleControllerToken(w http.ResponseWriter, _ *http.Request) {
+	token, err := s.IssueControllerToken()
+	if err != nil {
+		http.Error(w, "token issue failed", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"token": token, "ttl_days": 30})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {

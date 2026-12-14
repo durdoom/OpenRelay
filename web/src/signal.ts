@@ -51,6 +51,25 @@ export async function controllerAuth(code: string): Promise<string> {
   return body.token;
 }
 
+/**
+ * Silent token mint (ADR-015): this browser already holds a valid admin
+ * session cookie, so no second TOTP entry is needed — the admin plane
+ * mints the view token directly. Resolves "" when there is no admin
+ * session (the caller falls back to the code form).
+ */
+export async function controllerAuthViaAdmin(): Promise<string> {
+  try {
+    const res = await fetch("/admin/api/controller-token", { credentials: "same-origin" });
+    if (!res.ok) return "";
+    const body = (await res.json().catch(() => ({}))) as { token?: string };
+    if (!body.token) return "";
+    saveToken(body.token);
+    return body.token;
+  } catch {
+    return "";
+  }
+}
+
 function randomDeviceID(): string {
   const b = new Uint8Array(16);
   crypto.getRandomValues(b);

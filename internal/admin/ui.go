@@ -395,7 +395,10 @@ function renderDevices() {
 
     const link = document.createElement('a');
     link.className = 'view' + (d.online ? '' : ' off');
-    link.href = '/';
+    // Deep-link into the controller app (ADR-015): the browser carries
+    // the admin session cookie, so the view token is minted silently
+    // and the session starts without a second TOTP entry.
+    link.href = '/?device=' + encodeURIComponent(d.id);
     link.textContent = '\u25b6 View';
     link.title = d.online ? 'Open the controller console' : 'Device is offline';
     link.onclick = (e) => { if (!d.online) e.preventDefault(); };

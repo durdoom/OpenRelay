@@ -1,6 +1,6 @@
 # OpenRelay Development Roadmap
 
-Last updated: 2026-12-14 (remote deploy from the admin UI: WinRM + WMI bootstrap, ADR-014).
+Last updated: 2026-12-14 (single admin entry: login → console → View → session, ADR-015).
 
 This file is the working backlog. Items move to ADRs when a design
 decision is made, and to commits when shipped. Sizes: S (< day), M
@@ -107,12 +107,20 @@ the motivating ADR-010 case), relay transport:
   controller-to-host activity, not attention.
 - [x] **Remote deploy from the admin UI** (ADR-014, owner ask — "winrm
   off? turn it on with the admin creds"): `POST /admin/api/deploy`
-  installs the agent over WinRM (NTLM, masterzen/winrm); on WinRM-less
-  targets it first enables WinRM via WMI/DCOM
-  (`Invoke-CimMethod` → `Enable-PSRemoting`) and retries. Credentials
-  are transient (never stored/logged/audited); the install runs the
-  same idempotent `/install.ps1` with the advertised hub URL baked in
-  (domain or LAN IP, never loopback); audit row `device.deploy`.
+  installs the agent over WinRM (the hub drives the target through its
+  own PowerShell client); on WinRM-less targets it first enables WinRM
+  via WMI/DCOM (`Invoke-CimMethod` → `Enable-PSRemoting`) and retries.
+  Credentials are transient (never stored/logged/audited); the install
+  runs the same idempotent `/install.ps1` with the advertised hub URL
+  baked in (domain or LAN IP, never loopback); audit row `device.deploy`.
+  Windows hub required (the runner and bootstrap shell out to
+  powershell.exe); live-tested end to end on a workgroup host.
+- [x] **Single admin entry** (ADR-015, owner ask — "login → admin
+  console → View → session, no second code"): the admin session mints
+  the view token silently (`GET /admin/api/controller-token`), the
+  controller app skips the TOTP form when the browser holds it, and the
+  admin View button deep-links `/?device=<id>` straight into the
+  session UI (HUD, control, files, terminal, audio, REC).
 - [ ] ~~**Pairing code**~~ — superseded by the controller token
   (ADR-012): there is no per-device secret left to bootstrap.
 - [ ] **Firewall rule installer** for the hub port (server flag or
