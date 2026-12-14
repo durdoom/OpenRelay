@@ -126,11 +126,19 @@ export class FileTransfer {
   attach(dc: Chan) {
     this.dc = dc;
     dc.binaryType = "arraybuffer";
-    dc.onopen = () => {
+    const opened = () => {
       this.st = { ...this.st, open: true };
       this.emit();
       this.refresh();
     };
+    // A relay-tunnel VirtualChan may already be open when attach lands
+    // (the hub opens it the moment the session is confirmed — before
+    // the panel binds): DataChannel.onopen never fires retroactively.
+    if (dc.readyState === "open") {
+      opened();
+    } else {
+      dc.onopen = opened;
+    }
     dc.onclose = () => {
       this.st = { ...this.st, open: false };
       this.emit();

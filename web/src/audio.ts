@@ -105,10 +105,17 @@ export class AudioSession {
       return;
     }
     dc.binaryType = "arraybuffer";
-    dc.onopen = () => {
+    const opened = () => {
       this.dc = dc;
       void this.beginPlayback();
     };
+    // A relay-tunnel VirtualChan can already be open when start() binds
+    // (the hub opens channels as soon as the session is confirmed).
+    if (dc.readyState === "open") {
+      opened();
+    } else {
+      dc.onopen = opened;
+    }
     dc.onmessage = (ev) => {
       if (typeof ev.data === "string") {
         // Host notice: audio-unsupported / audio-unavailable.

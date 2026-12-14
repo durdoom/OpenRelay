@@ -374,6 +374,60 @@ func TestHubBinaryRelayV2ToV2(t *testing.T) {
 	_ = ctrl.Close()
 }
 
+// TestHubChanRelayFlagsSurvive: a chan-flagged binary frame (ADR-010
+// amendment 3) must reach the receiver with flags=1 and the [tag][bytes]
+// payload untouched — the receiver demultiplexes tunnel data from media
+// on that flag.
+func TestHubChanRelayFlagsSurvive(t *testing.T) {
+	hub, _ := newTestHub(t)
+
+	host := newFakeConn()
+	host.queueEnvelope(helloEnv(RoleHost, testHostID))
+	ctrl := newFakeConn()
+	ctrl.queueEnvelope(helloEnv(RoleController, testCtrlID))
+	go hub.HandleConn(context.Background(), host)
+	go hub.HandleConn(context.Background(), ctrl)
+
+	recvEnvelope(t, host) // welcome
+	recvEnvelope(t, ctrl)
+	waitFor(t, func() bool {
+		return hub.lookup(testHostID) != nil && hub.lookup(testCtrlID) != nil
+	})
+
+	inner := append([]byte{ChanFiles[0]}, []byte("tunnel-chunk-bytes")...)
+	frame, err := EncodeChanRelay(testCtrlID, ChanFiles, inner[1:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	host.feed <- &Message{Binary: true, Data: frame}
+
+	var got []byte
+	select {
+	case got = <-ctrl.binOut:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for binary frame")
+	}
+	if len(got) < BinaryRelayHeader+1 || got[0] != BinaryRelayVersion {
+		t.Fatalf("malformed forwarded frame len=%d", len(got))
+	}
+	if got[1] != ChanFlag {
+		t.Fatalf("forwarded flags = %d, want %d — the tunnel marker died in transit", got[1], ChanFlag)
+	}
+	peer, chunk, err := DecodeBinaryRelay(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if peer != testHostID {
+		t.Fatalf("forwarded header carries %q, want %q", peer, testHostID)
+	}
+	if string(chunk) != string(inner) {
+		t.Fatal("chan payload must be forwarded verbatim")
+	}
+
+	_ = host.Close()
+	_ = ctrl.Close()
+}
+
 func TestHubBinaryRelayToV1Controller(t *testing.T) {
 	hub, _ := newTestHub(t)
 

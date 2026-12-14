@@ -423,9 +423,12 @@ func (h *Hub) routeBinary(s *session, frame []byte) {
 	var err error
 	if dst.proto >= 2 {
 		// Rewrite the header to carry the sender's id so the receiver
-		// knows its peer without an envelope.
+		// knows its peer without an envelope. The flags byte rides along
+		// unchanged: 0 media, 1 side-channel tunnel (amendment 3) — the
+		// receiver demultiplexes on it.
 		out := make([]byte, BinaryRelayHeader+len(payload))
 		out[0] = BinaryRelayVersion
+		out[1] = frame[1]
 		copy(out[2:], s.idHex())
 		copy(out[BinaryRelayHeader:], payload)
 		err = dst.conn.WriteBinary(out)
