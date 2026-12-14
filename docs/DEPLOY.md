@@ -1,0 +1,90 @@
+# Deploying agents
+
+Three paths, same destination: the agent runs as a system service, boots
+at startup, self-updates (ADR-011) and registers under its hostname
+(TOFU, audited). Pick per machine — they mix freely.
+
+## 0. Access model (ADR-012)
+
+There is nothing to pre-configure per device: view access is the admin
+TOTP token in the controller's browser. The deploy dialog's "GPO / fleet"
+tab and this page are about **installation**, not authorization.
+
+## 1. One-liner (one machine, you have its console)
+
+Admin → `+ Add device` → pick OS and arch → copy the command → run it on
+the target. Windows needs an elevated PowerShell; Linux/macOS use sudo.
+
+## 2. install.ps1 — the idempotent Windows installer
+
+The hub serves a single installer with the server's URLs baked in:
+
+    http://<server>:<port>/install.ps1
+
+- Downloads the matching agent binary from the hub's `/dl` (amd64/arm64
+  detected from the target CPU).
+- Installs the `OpenRelayAgent` service (auto-start, crash restart via
+  `sc.exe failure`), adds the inbound firewall rule, starts it.
+- **Idempotent**: if the service already exists it exits 0 without
+  changes. Safe to re-run at every boot — that is what makes GPO usable.
+- Uninstall: `powershell -File install.ps1 -Uninstall` (stops, deletes
+  the service and removes `C:\ProgramData\OpenRelay`).
+
+One-liner from any PowerShell on the target (needs network access to the
+hub — the same reachability the agent itself requires):
+
+    powershell -NoProfile -ExecutionPolicy Bypass -c "iex (iwr 'http://<server>:<port>/install.ps1' -UseBasicParsing).Content"
+
+### GPO (domain fleet)
+
+Computer Configuration → Windows Settings → Scripts (Startup) →
+PowerShell tab → add `install.ps1` (copy it to the netlogon share or any
+path reachable at boot). Every machine in the OU installs the agent at
+its next boot; already-installed machines no-op in a few milliseconds.
+
+Notes:
+- Startup scripts run as SYSTEM — no user interaction, logon not needed.
+- The target must reach `http://<server>:<port>/` at boot time; on
+  multiple subnets make sure the hub is routable.
+- Agents self-update from the hub afterwards; GPO never re-runs the
+  installer for updates.
+
+## 3. WinRM (a few machines, admin credentials in hand)
+
+From any admin workstation (or later, the hub's deploy endpoint):
+
+    $c = Get-Credential                       # target's local/domain admin
+    $s = New-PSSession -ComputerName PC-01 -Credential $c
+    Invoke-Command -Session $s -ScriptBlock {
+      powershell -NoProfile -ExecutionPolicy Bypass -c "iex (iwr 'http://<server>:<port>/install.ps1' -UseBasicParsing).Content"
+    }
+    Remove-PSSession $s
+
+WinRM prerequisites on the target:
+- Domain-joined machines usually have it on already (GPO-deployed
+  `Enable-PSRemoting`); workgroup machines need one local action:
+
+      winrm quickconfig            # elevated, on the TARGET
+
+- If the target's network profile is **Public** (typical for home LANs),
+  `Enable-PSRemoting -SkipNetworkProfileCheck` plus a profile-scoped
+  firewall rule is the minimal variant; `quickconfig` sets the Private
+  profile rules and refuses Public by design — that is a feature, not a
+  bug: enabling remote admin on a Public profile invites the internet café
+  next door.
+
+## Assisted hosts
+
+A host installed remotely still runs in `managed` mode (input allowed in
+sessions) by default. For machines where a human must stay in charge
+(relatives' PCs), install with `-Mode assisted` — the deploy dialog's
+Windows tab passes `-mode managed`; edit the generated line, or flip the
+mode later from the admin device menu. Assisted hosts ask their console
+operator (`-allow-input`) before input/files/terminal work.
+
+## See also
+
+- ADR-005: key-authenticated registration (TOFU + per-connection challenge)
+- ADR-011: agent self-update via the `/dl` manifest
+- ADR-012: controller access tokens (no per-device password)
+- docs/RISKS.md: residual risks around deployment and trust

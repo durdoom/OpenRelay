@@ -1,6 +1,6 @@
 # OpenRelay Development Roadmap
 
-Last updated: 2026-12-14 (controller access via admin-minted tokens — device password removed, ADR-012).
+Last updated: 2026-12-14 (fleet install path: /install.ps1 + GPO tab + docs/DEPLOY.md).
 
 This file is the working backlog. Items move to ADRs when a design
 decision is made, and to commits when shipped. Sizes: S (< day), M
@@ -93,6 +93,12 @@ the motivating ADR-010 case), relay transport:
   removed; offers from old cached bundles (with a password) are still
   accepted. Sessions to not-yet-updated agents fail with
   `bad-password` until the agent auto-updates (ADR-011).
+- [x] **Fleet install path**: the hub serves `/install.ps1` — an
+  idempotent Windows installer (download from `/dl`, service, firewall,
+  start; exits 0 when already installed) usable as a GPO startup
+  script, a WinRM remote command, or a local one-liner; deploy dialog
+  has a GPO/fleet tab; docs/DEPLOY.md walks through GPO, WinRM
+  prerequisites and assisted hosts.
 - [ ] ~~**Pairing code**~~ — superseded by the controller token
   (ADR-012): there is no per-device secret left to bootstrap.
 - [ ] **Firewall rule installer** for the hub port (server flag or
@@ -231,9 +237,9 @@ the motivating ADR-010 case), relay transport:
   Size: M.
 - [ ] **Load test**: N hosts × M controllers through one hub, envelope
   forwarding bench, relay fan-out; publish numbers. Size: M.
-- [ ] **Docs pass**: deployment guide (hub behind TLS, ports, service
-  install), agent flags reference, troubleshooting (the capture WARN
-  and its meanings). Size: M.
+- [ ] **Docs pass**: hub behind TLS, ports reference, agent flags
+  reference, troubleshooting (the capture WARN and its meanings) — the
+  deployment/installation half is done (docs/DEPLOY.md). Size: S.
 
 ## Parking lot (ideas without a slot yet)
 

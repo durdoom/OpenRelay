@@ -69,6 +69,7 @@ func NewRouter(d Deps) http.Handler {
 	r.Get("/stats", handleStats(d.Metrics))
 	r.Get("/api/devices", handleDevices(d.Registry, d.Hub))
 	r.Post("/api/controller-auth", handleControllerAuth(d.ControllerAuth, d.ControllerAuthLimit))
+	r.Get("/install.ps1", handleInstallScript())
 	r.Get("/dl", handleDistroIndex(d.Dist))
 	r.Get("/dl/manifest.json", handleDistroManifest(d.Dist))
 	r.Get("/dl/{name}", handleDistroFile(d.Dist))

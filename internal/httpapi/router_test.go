@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -33,6 +34,54 @@ func TestHealthz(t *testing.T) {
 	}
 	if body["status"] != "ok" {
 		t.Fatalf("body %v", body)
+	}
+}
+
+func TestInstallScript(t *testing.T) {
+	// Plain HTTP: ws:// scheme, host baked from the request.
+	srv := httptest.NewServer(NewRouter(Deps{}))
+	t.Cleanup(srv.Close)
+
+	resp, err := http.Get(srv.URL + "/install.ps1")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	s := string(body)
+	for _, want := range []string{
+		"ws://" + strings.TrimPrefix(srv.URL, "http://") + "/ws",
+		"__BASE__/dl/openrelay-agent-windows-", // replaced base, dl URL present
+		"OpenRelayAgent",
+		"-Uninstall",
+		"PROCESSOR_ARCHITECTURE",
+	} {
+		if want == "__BASE__/dl/openrelay-agent-windows-" {
+			// the token itself must be gone, the dl URL must remain
+			if strings.Contains(s, "__BASE__") || strings.Contains(s, "__WS__") {
+				t.Fatalf("unreplaced template token in script")
+			}
+			if !strings.Contains(s, srv.URL+"/dl/openrelay-agent-windows-") {
+				t.Fatalf("no baked /dl URL")
+			}
+			continue
+		}
+		if !strings.Contains(s, want) {
+			t.Fatalf("script missing %q", want)
+		}
+	}
+
+	// TLS request: the script switches to https/wss.
+	tlsReq := httptest.NewRequest(http.MethodGet, "https://relay.example.com/install.ps1", nil)
+	tlsReq.TLS = &tls.ConnectionState{} // any non-nil TLS state marks https
+	rec := httptest.NewRecorder()
+	handleInstallScript()(rec, tlsReq)
+	tlsBody := rec.Body.String()
+	if !strings.Contains(tlsBody, "wss://relay.example.com/ws") || !strings.Contains(tlsBody, "https://relay.example.com/dl/") {
+		t.Fatalf("TLS host not baked as wss/https: %s", tlsBody[:200])
 	}
 }
 

@@ -236,6 +236,7 @@ const uiHTML = `<!doctype html>
       <button class="tab on" data-os="windows" onclick="setOS('windows')">Windows</button>
       <button class="tab" data-os="linux" onclick="setOS('linux')">Linux</button>
       <button class="tab" data-os="macos" onclick="setOS('macos')">macOS</button>
+      <button class="tab" data-os="gpo" onclick="setOS('gpo')">GPO / fleet</button>
     </div>
     <div class="optrow">
       <label>arch
@@ -540,7 +541,18 @@ function renderCmd() {
   const file = 'openrelay-agent-' + goos + '-' + arch + (exe ? '.exe' : '');
   const url = base + '/dl/' + file;
   let cmd;
-  if (deployOS === 'windows') {
+  if (deployOS === 'gpo') {
+    // Fleet path: one idempotent installer served by this hub. Works as a
+    // GPO startup script (runs at every boot, no-ops once installed), via
+    // WinRM, or locally. See docs/DEPLOY.md.
+    cmd = 'powershell -NoProfile -ExecutionPolicy Bypass -c "iex (iwr \'' + base + '/install.ps1\' -UseBasicParsing).Content"\n' +
+      '\nGPO: Computer Configuration > Windows Settings > Scripts (Startup) >\n' +
+      '  PowerShell tab > add this script (browse to ' + base + '/install.ps1\n' +
+      '  copied to the netlogon share or any reachable path).\n' +
+      'The script is idempotent - re-running at every boot is a no-op once\n' +
+      'the OpenRelayAgent service exists. Agents self-update (ADR-011).\n' +
+      'Uninstall: download ' + base + '/install.ps1 and run it with -Uninstall.';
+  } else if (deployOS === 'windows') {
     cmd = '$dir = "$env:ProgramData\\OpenRelay"\n' +
       'New-Item -ItemType Directory -Force $dir | Out-Null\n' +
       'Invoke-WebRequest -UseBasicParsing "' + url + '" -OutFile "$dir\\openrelay-agent.exe"\n' +

@@ -171,6 +171,11 @@ under its own **hostname** (TOFU); rename or switch mode later from the
 device menu. View access is the admin TOTP token — nothing to
 pre-configure on the device.
 
+For fleets: the hub also serves a single idempotent Windows installer at
+`/install.ps1` — usable as a **GPO startup script**, a WinRM remote
+command, or a plain local one-liner (see
+[docs/DEPLOY.md](docs/DEPLOY.md)).
+
 ### HTTPS in one line (M3b)
 
 Point a DNS name at the server and give it ports 80/443 — certificates are
