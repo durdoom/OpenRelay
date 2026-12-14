@@ -69,6 +69,42 @@ Other platforms report "not implemented" from `input.NewInjector` (nil), and
 input stays disabled host-side regardless of flags. That is honest M2 scope:
 Windows is the platform the project is actually exercised on.
 
+Other platforms report "not implemented" from `input.NewInjector` (nil), and
+input stays disabled host-side regardless of flags. That is honest M2 scope:
+Windows is the platform the project is actually exercised on.
+
+### Keyboard characters — text on keydown, VK for the rest (2026-12-14)
+
+The original keyboard path forwarded `KeyboardEvent.code` and re-mapped it to
+VK codes on the host, so typing followed the HOST's active layout: a
+controller in EN typing into a RU-layout host produced Cyrillic. The
+controller now also sends the resolved character (`text`, the ADR-006 §1
+keydown-with-code-point field the Android host already used) on keydown when
+it is a single printable character without Ctrl/Alt/Meta. The Windows
+injector types it through `KEYEVENTF_UNICODE` (VK_PACKET): the exact code
+point lands in the focused app regardless of the host layout — Cyrillic,
+accents, CJK past the clipboard, any Unicode. Down+up go in one SendInput
+call (UTF-16 units, surrogate pairs included) so concurrent injections
+cannot interleave.
+
+Gating:
+
+- Ctrl or Alt down (checked host-side via `GetAsyncKeyState`, and never sent
+  web-side) keeps the keystroke on the VK path — shortcuts must stay
+  physical keys (Ctrl+S, Alt+Tab).
+- Dead keys and IME composition are skipped web-side: the composed character
+  arrives as its own keydown text, and forwarding the dead key itself would
+  arm the host's dead key too (double accent).
+- Held VK keys auto-repeat on the host OS; character repeats are forwarded
+  per keydown, because a Unicode injection has no held key to repeat.
+- Shift is irrelevant on the text path (the character already carries its
+  case); its VK still flows for held-modifier semantics of other keys.
+
+Known gaps: AltGr characters (Ctrl+Alt on European layouts) fall back to the
+physical-key path, so they follow the host layout; a legacy agent ignores
+`text` and falls back to the same behavior as before (old web → new host and
+new web → old host both degrade to the pre-existing VK mapping).
+
 ### Authorization — mode + explicit flag, audit logged
 
 The agent decides input enablement **locally** (the host is the thing being

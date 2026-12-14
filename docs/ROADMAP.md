@@ -153,9 +153,16 @@ the motivating ADR-010 case), relay transport:
   envelope-framed or-files/or-term/or-audio so a VPN session reaches
   feature parity. Order: clipboard (see quick wins) → files →
   terminal → audio. Size: L total.
-- [ ] **Keyboard quality pass**: RU layout / IME / dead keys matrix;
-  prefer `code`-based mapping with layout-aware fallback; document
-  known gaps. Size: M.
+- [x] **Keyboard quality pass**: printable keydowns travel as the
+  resolved character (`text`, the ADR-006 §1 field) and the Windows
+  injector types them via KEYEVENTF_UNICODE — the host types what the
+  controller's layout produced (Cyrillic, accents, any code point),
+  not a re-mapped physical key. Ctrl/Alt keep the VK path (shortcuts),
+  dead keys and IME composition are skipped web-side so the composed
+  character lands without a double accent, character repeats are
+  forwarded (a Unicode injection has no held key to auto-repeat).
+  Known gaps (ADR-004): AltGr characters follow the host layout; old
+  agents ignore `text` and degrade to the previous behavior. Size: M.
 - [x] **Agent auto-update** (ADR-011): gen-dist stamps the git hash as
   the version and writes `manifest.json` (per-file sha256); the hub
   serves it at `/dl/manifest.json`; the agent polls (first check 2-5

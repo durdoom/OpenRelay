@@ -39,9 +39,12 @@ type Event struct {
 	DY     int     `json:"dy,omitempty"`
 	Key    string  `json:"key,omitempty"`
 	// Text carries the resolved code point for keydown (ADR-006 §1
-	// keydown-with-code-point): the exact character the controller meant,
-	// including modifier state, for hosts with text input (the Android
-	// IME). Desktop injectors ignore it and map Key instead.
+	// keydown-with-code-point): the exact character the controller's
+	// layout produced, including modifier state. The Windows injector
+	// types it via KEYEVENTF_UNICODE — layout-independent, so Cyrillic,
+	// accents and any code point survive a controller/host layout
+	// mismatch — unless Ctrl or Alt is down (shortcuts stay VK-based).
+	// The Android host commits it through the OpenRelay IME.
 	Text string `json:"text,omitempty"`
 	// TS is the controller's monotonic send timestamp (ms). The host
 	// echoes it in the next cursor envelope so the controller can

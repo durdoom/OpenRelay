@@ -329,8 +329,27 @@ export function App() {
       e.preventDefault();
     };
     const onKey = (down: boolean) => (e: KeyboardEvent) => {
-      if (down && e.repeat) return; // host generates its own auto-repeat
-      sess.sendInput({ kind: down ? "keydown" : "keyup", key: e.code });
+      // Dead keys and IME composition: skip entirely — the composed
+      // character arrives as its own keydown, and forwarding the dead
+      // key would arm the host's dead key too (double accent).
+      if (e.isComposing || e.key === "Dead") return;
+      // Held VK keys auto-repeat on the host OS; printable characters
+      // are typed atomically per keydown, so only their repeats are
+      // forwarded.
+      const isChar =
+        down && !e.ctrlKey && !e.altKey && !e.metaKey && e.key.length === 1;
+      if (down && e.repeat && !isChar) return;
+      const ev: Record<string, unknown> = {
+        kind: down ? "keydown" : "keyup",
+        key: e.code,
+      };
+      // Character path (ADR-006 §1): a printable single character
+      // without Ctrl/Alt travels as text, so the host types exactly
+      // what this controller's layout produced (Cyrillic, accents,
+      // any layout) instead of re-mapping the physical key. Shortcuts
+      // keep the VK path.
+      if (isChar) ev.text = e.key;
+      sess.sendInput(ev);
       e.preventDefault();
       e.stopPropagation();
     };
