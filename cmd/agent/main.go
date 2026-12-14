@@ -104,7 +104,7 @@ func run() error {
 		svcLog := logging.New(*logLevel, filepath.Join(*stateDir, "service.log"))
 		svcLog.Info("supervisor starting", "version", version.String(), "server", *server)
 		err := runAsService(func(ctx context.Context) error {
-			e := supervise(ctx, effectiveLogFile(*logFile, *stateDir))
+			e := supervise(ctx, effectiveLogFile(*logFile, *stateDir), svcLog)
 			svcLog.Info("supervisor stopped", "reason", fmt.Sprint(e))
 			return e
 		})

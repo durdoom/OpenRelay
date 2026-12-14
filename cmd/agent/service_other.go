@@ -10,6 +10,7 @@ package main
 import (
 	"context"
 	"errors"
+	"log/slog"
 )
 
 func runningAsService() bool { return false }
@@ -18,6 +19,6 @@ func runAsService(func(ctx context.Context) error) error {
 	return errors.New("service mode is Windows-only")
 }
 
-func supervise(ctx context.Context, logFile string) error {
+func supervise(ctx context.Context, logFile string, log *slog.Logger) error {
 	return errors.New("supervise is Windows-only")
 }

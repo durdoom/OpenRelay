@@ -14,6 +14,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,7 +35,9 @@ const (
 // alive in the best available session. server/state/password and the rest
 // of the deployment flags come through args verbatim; logFile is the
 // resolved child log target appended when the deployment didn't set one.
-func supervise(ctx context.Context, logFile string) error {
+// log is the service log: every spawn failure lands here (a silent spawn
+// loop cost a whole debugging session — never again).
+func supervise(ctx context.Context, logFile string, log *slog.Logger) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve executable: %w", err)
@@ -120,15 +123,33 @@ func supervise(ctx context.Context, logFile string) error {
 				if wantUser {
 					userSession.close()
 				}
+				// An unrunnable sidecar (truncated copy, corrupt update)
+				// would fail forever: CreateProcess rejects it with
+				// ERROR_BAD_EXE_FORMAT before anything else can help.
+				// One such failure is enough to know the image is bad —
+				// rewrite it from this binary and try again.
+				if isBadExeError(err) {
+					log.Error("sidecar is not runnable; rewriting from the service image", "path", childExe)
+					rewriteChildExe(exe, childExe)
+				}
 				if backoff == 0 {
 					backoff = time.Second
+					log.Error("child spawn failed (will retry with backoff)", "err", err.Error(), "mode", modeName(wantUser))
 				} else {
 					backoff *= 2
 					if backoff > maxBackoff {
 						backoff = maxBackoff
 					}
+					if backoff == maxBackoff {
+						log.Error("child spawn still failing", "err", err.Error(), "backoff", backoff.String())
+					}
 				}
 				continue
+			}
+			if backoff > 0 {
+				log.Info("child spawned after backoff", "pid", c.pi.ProcessId, "mode", modeName(wantUser))
+			} else {
+				log.Info("child spawned", "pid", c.pi.ProcessId, "mode", modeName(wantUser))
 			}
 			backoff = 0
 			child = c
@@ -216,11 +237,26 @@ func ensureChildExe(self, childExe string) {
 	if okChildExe(childExe) {
 		return
 	}
+	rewriteChildExe(self, childExe)
+}
+
+// rewriteChildExe overwrites the sidecar from the service image. Used
+// on first run and as self-healing when the current sidecar cannot be
+// executed at all (a fresh file picks up the state dir's ACLs, so the
+// user-session spawn keeps its execute right).
+func rewriteChildExe(self, childExe string) {
 	data, err := os.ReadFile(self)
 	if err != nil {
 		return
 	}
 	_ = os.WriteFile(childExe, data, 0o755)
+}
+
+// isBadExeError reports whether the spawn error means the sidecar image
+// itself is not executable (Windows: ERROR_BAD_EXE_FORMAT "%1 is not a
+// valid Win32 application").
+func isBadExeError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "not a valid Win32 application")
 }
 
 // okChildExe reports whether the sidecar looks like a runnable binary.
@@ -347,14 +383,25 @@ func (c *childProc) pollExited() bool {
 }
 
 // grantUsersModify widens the state dir ACL so the user-session child can
-// keep writing files the service (SYSTEM) created. Best-effort: a fresh
-// deployment dir created by the admin usually already inherits enough.
+// keep writing files the service (SYSTEM) created. The (OI)(CI) grant
+// covers files created from now on; existing files keep their old ACL,
+// so they get an explicit grant too — a stale sidecar written by a
+// different account yesterday must stay executable by today's user
+// session. Best-effort: log nothing, the child logs what hurts.
 func grantUsersModify(dir string) {
 	if dir == "" {
 		return
 	}
-	cmd := exec.Command("icacls", dir, "/grant", "*S-1-5-32-545:(OI)(CI)M")
-	_ = cmd.Run() // failure is logged by the child if it matters
+	_ = exec.Command("icacls", dir, "/grant", "*S-1-5-32-545:(OI)(CI)M").Run()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			_ = exec.Command("icacls", filepath.Join(dir, e.Name()), "/grant", "*S-1-5-32-545:M").Run()
+		}
+	}
 }
 
 // jobObject wraps a kill-on-close job: assigned children are terminated
