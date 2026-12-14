@@ -105,6 +105,19 @@ type Config struct {
 	// into session-audit reports. Empty disables reporting (mobile host,
 	// tests).
 	DeviceID string
+	// MaxSessionDur hard-ends every session after this wall-clock span
+	// (ADR-013). 0 = unlimited (the historical behavior). The controller
+	// gets one "session-ended" ctrl event (reason max-duration) first.
+	MaxSessionDur time.Duration
+	// IdleTimeout ends a session that has seen no controller activity
+	// (input events, actions, clipboard) for this long (ADR-013). A
+	// passive viewer IS idle by definition — moving your mouse locally
+	// does not reach the host. 0 = off.
+	IdleTimeout time.Duration
+	// LimitTick is the limit-watcher's check interval (test hook; 0 =
+	// 15 s — the check compares wall-clock deadlines, so the tick only
+	// bounds detection latency).
+	LimitTick time.Duration
 }
 
 // DeviceActions routes ADR-006 §5 device-action envelopes to the host
@@ -161,6 +174,7 @@ func (m *Manager) SetReportSink(fn func(SessionReport) error) {
 
 type activeSession struct {
 	peerID     string
+	reply      Reply                              // ctrl envelopes back to this controller (limits, ADR-13)
 	pc         *webrtc.PeerConnection             // nil for relay-transport sessions (ADR-010)
 	dc         *webrtc.DataChannel                // set on controller-created or1; action replies
 	video      atomic.Pointer[webrtc.DataChannel] // lossy or-video frames channel (optional)
@@ -169,18 +183,23 @@ type activeSession struct {
 	startedAt  time.Time                          // accept time (session audit)
 	transport  string                             // "relay" or "p2p" (session audit)
 	relayBytes atomic.Int64                       // outbound media bytes on the relay path
-	cancelMu   sync.Mutex                         // guards cancel: written by stream (OnOpen), read by closeLocked
-	cancel     context.CancelFunc                 // stops the capture loop
-	done       chan struct{}                      // closed when the capture loop exited
-	remoteOK   bool
-	pending    []webrtc.ICECandidateInit
-	inputOK    bool // input control authorized for this session
-	events     atomic.Int64
-	bad        atomic.Int64 // malformed/injected-failed events
-	actions    atomic.Int64 // §5 action envelopes received
-	transfers  atomic.Int64 // completed file transfers (up+down, ADR-009)
-	terms      atomic.Int64 // terminal shells started (ADR-009 M4b)
-	audios     atomic.Int64 // audio capture sessions (ADR-009 M4c)
+	// lastActivity is the unix-nano stamp of the newest deliberate
+	// controller action (input event, action, clipboard) — the idle
+	// limit's clock (ADR-013). Stream keepalives (keyframes, perf) do
+	// not count: a passive viewer is idle by definition.
+	lastActivity atomic.Int64
+	cancelMu     sync.Mutex         // guards cancel: written by stream (OnOpen), read by closeLocked
+	cancel       context.CancelFunc // stops the capture loop
+	done         chan struct{}      // closed when the capture loop exited
+	remoteOK     bool
+	pending      []webrtc.ICECandidateInit
+	inputOK      bool // input control authorized for this session
+	events       atomic.Int64
+	bad          atomic.Int64 // malformed/injected-failed events
+	actions      atomic.Int64 // §5 action envelopes received
+	transfers    atomic.Int64 // completed file transfers (up+down, ADR-009)
+	terms        atomic.Int64 // terminal shells started (ADR-009 M4b)
+	audios       atomic.Int64 // audio capture sessions (ADR-009 M4c)
 	// lastTS is the newest echoed input timestamp (HUD round trip).
 	lastTS atomic.Int64
 	// lastInject is the agent-clock unix-milli stamp of the newest
@@ -301,12 +320,14 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 	// fails the writes and ends the session.
 	if op.Transport == signaling.TransportRelay {
 		act := &activeSession{
-			peerID: from, done: make(chan struct{}), relay: snd,
+			peerID: from, done: make(chan struct{}), relay: snd, reply: snd.Reply,
 			wake: make(chan struct{}, 1), startedAt: time.Now(), transport: "relay",
 		}
+		act.lastActivity.Store(time.Now().UnixNano())
 		act.inputOK = m.inputAllowed()
 		m.active = act
 		m.mu.Unlock()
+		m.limitWatch(act)
 		m.log.Info("relay session accepted", "from", from)
 		if act.inputOK {
 			m.log.Warn("INPUT CONTROL ENABLED: controller may move the mouse and type",
@@ -336,9 +357,10 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 	}
 
 	act := &activeSession{
-		peerID: from, pc: pc, done: make(chan struct{}),
+		peerID: from, pc: pc, done: make(chan struct{}), reply: reply,
 		wake: make(chan struct{}, 1), startedAt: time.Now(), transport: "p2p",
 	}
+	act.lastActivity.Store(time.Now().UnixNano())
 	act.inputOK = m.inputAllowed()
 	m.active = act
 
@@ -462,6 +484,7 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 	}
 	m.mu.Unlock()
 
+	m.limitWatch(act)
 	if err := reply(signaling.TypeAnswer, signaling.AnswerPayload{SDP: answer.SDP}); err != nil {
 		m.log.Warn("answer reply failed", "from", from, "err", err)
 		m.Drop(from)
@@ -752,6 +775,10 @@ func (m *Manager) handleInput(act *activeSession, data []byte) {
 		m.log.Debug("bad input event", "from", act.peerID, "err", err)
 		return
 	}
+	// A parsed input event is deliberate controller activity — it resets
+	// the idle-limit clock (ADR-013) even when the injection itself is
+	// denied: the controller is at the keyboard either way.
+	act.lastActivity.Store(time.Now().UnixNano())
 	if !act.inputOK {
 		act.bad.Add(1)
 		m.log.Warn("input event denied (input control disabled)", "from", act.peerID, "kind", ev.Kind)
@@ -813,6 +840,7 @@ func (act *activeSession) noteKeyframeReq(e *capture.Encoder) {
 // executor owns its policy (allowlists, system dialogs).
 func (m *Manager) handleAction(act *activeSession, data []byte) {
 	act.actions.Add(1)
+	act.lastActivity.Store(time.Now().UnixNano()) // deliberate controller action (ADR-013)
 	if len(data) > maxActionBytes {
 		act.bad.Add(1)
 		m.log.Warn("action envelope too large", "from", act.peerID, "bytes", len(data))
@@ -833,6 +861,7 @@ func (m *Manager) handleAction(act *activeSession, data []byte) {
 // text envelope). Audit: counted in actions, denials in bad.
 func (m *Manager) handleClipboard(act *activeSession, data []byte) {
 	act.actions.Add(1)
+	act.lastActivity.Store(time.Now().UnixNano()) // deliberate controller action (ADR-013)
 	if !act.inputOK {
 		act.bad.Add(1)
 		m.log.Warn("clipboard denied (input control disabled)", "from", act.peerID)
@@ -960,6 +989,57 @@ func (m *Manager) flushPendingLocked(act *activeSession) {
 		}
 	}
 	act.pending = nil
+}
+
+// limitWatch ends the session when it breaches its lifetime limits
+// (ADR-013): MaxSessionDur caps the wall-clock span; IdleTimeout caps the
+// span without deliberate controller activity (input events, actions,
+// clipboard — a passive viewer is idle by definition). The controller
+// gets one "session-ended" ctrl event with the reason before teardown.
+// The watcher exits as soon as the session is no longer the active one.
+func (m *Manager) limitWatch(act *activeSession) {
+	if m.cfg.MaxSessionDur <= 0 && m.cfg.IdleTimeout <= 0 {
+		return // limits off (the default)
+	}
+	tick := m.cfg.LimitTick
+	if tick <= 0 {
+		tick = 15 * time.Second
+	}
+	go func() {
+		t := time.NewTicker(tick)
+		defer t.Stop()
+		for range t.C {
+			m.mu.Lock()
+			if m.active != act {
+				m.mu.Unlock()
+				return
+			}
+			reason := ""
+			switch {
+			case m.cfg.MaxSessionDur > 0 && time.Since(act.startedAt) >= m.cfg.MaxSessionDur:
+				reason = "max-duration"
+			case m.cfg.IdleTimeout > 0 && time.Since(time.Unix(0, act.lastActivity.Load())) >= m.cfg.IdleTimeout:
+				reason = "idle"
+			}
+			if reason == "" {
+				m.mu.Unlock()
+				continue
+			}
+			m.log.Info("session limit reached; ending session", "from", act.peerID, "reason", reason)
+			m.mu.Unlock()
+			// Notify first (outside the lock), then tear down.
+			_ = act.reply(signaling.TypeCtrl, signaling.CtrlPayload{
+				Event:  signaling.CtrlEventSessionEnded,
+				Reason: reason,
+			})
+			m.mu.Lock()
+			if m.active == act {
+				m.closeLocked("session limit: " + reason)
+			}
+			m.mu.Unlock()
+			return
+		}
+	}()
 }
 
 // Drop ends the session with the given peer (idempotent, safe from any

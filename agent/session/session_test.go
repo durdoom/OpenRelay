@@ -1342,3 +1342,111 @@ func TestRelayIgnoredWithoutActiveSession(t *testing.T) {
 	// Nothing to assert beyond not crashing; a full assert would need an
 	// injector spy, but the guard is the same match check the streams use.
 }
+
+// acceptRelayOffer starts a relay session and waits for its answer.
+func acceptRelayOffer(t *testing.T, mgr *session.Manager, rec *recorder, id string) {
+	t.Helper()
+	go mgr.HandleOffer(id, signaling.OfferPayload{
+		Transport: signaling.TransportRelay,
+	}, session.Sender{Reply: rec.reply})
+	select {
+	case <-rec.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay answer")
+	}
+}
+
+// TestSessionMaxDuration: the hard cap ends the session and notifies the
+// controller with a "session-ended" ctrl event carrying max-duration
+// (ADR-013).
+func TestSessionMaxDuration(t *testing.T) {
+	mgr := session.NewManager(session.Config{
+		Source:        &stubSource{},
+		Mode:          signaling.ModeManaged,
+		MaxSessionDur: 80 * time.Millisecond,
+		LimitTick:     15 * time.Millisecond,
+	})
+	rec := newRecorder(t)
+	acceptRelayOffer(t, mgr, rec, "ctrl-max")
+
+	select {
+	case p := <-rec.ctrl:
+		if p.Event != signaling.CtrlEventSessionEnded || p.Reason != "max-duration" {
+			t.Fatalf("ctrl event %+v", p)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no session-ended ctrl event")
+	}
+	if _, ok := mgr.ActivePeer(); ok {
+		t.Fatal("session survived the max-duration limit")
+	}
+}
+
+// TestSessionIdleTimeout: no controller activity for IdleTimeout ends the
+// session (idle); one relay input event resets the clock and the session
+// survives past the would-be deadline (ADR-013).
+func TestSessionIdleTimeout(t *testing.T) {
+	mgr := session.NewManager(session.Config{
+		Source:      &stubSource{},
+		Mode:        signaling.ModeManaged,
+		IdleTimeout: 150 * time.Millisecond,
+		LimitTick:   25 * time.Millisecond,
+	})
+	rec := newRecorder(t)
+	acceptRelayOffer(t, mgr, rec, "ctrl-idle")
+
+	// Keep the session alive with periodic input events — twice the
+	// idle timeout in total.
+	keep := time.NewTicker(50 * time.Millisecond)
+	defer keep.Stop()
+	deadline := time.After(400 * time.Millisecond)
+alive:
+	for {
+		select {
+		case <-keep.C:
+			mgr.HandleRelay("ctrl-idle", signaling.RelayPayload{
+				Text: `{"kind":"mousemove","x":0.5,"y":0.5}`,
+			})
+		case <-deadline:
+			break alive
+		}
+	}
+	if _, ok := mgr.ActivePeer(); !ok {
+		t.Fatal("session died despite regular activity")
+	}
+
+	// Now stop feeding: the idle limit fires.
+	select {
+	case p := <-rec.ctrl:
+		if p.Event != signaling.CtrlEventSessionEnded || p.Reason != "idle" {
+			t.Fatalf("ctrl event %+v", p)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no idle session-ended ctrl event")
+	}
+	if _, ok := mgr.ActivePeer(); ok {
+		t.Fatal("session survived the idle limit")
+	}
+}
+
+// TestSessionNoLimitsByDefault: without limits configured the session
+// outlives several watcher ticks untouched (the default stays off).
+func TestSessionNoLimitsByDefault(t *testing.T) {
+	mgr := session.NewManager(session.Config{
+		Source:    &stubSource{},
+		Mode:      signaling.ModeManaged,
+		LimitTick: 20 * time.Millisecond,
+	})
+	rec := newRecorder(t)
+	acceptRelayOffer(t, mgr, rec, "ctrl-free")
+	time.Sleep(200 * time.Millisecond)
+	if _, ok := mgr.ActivePeer(); !ok {
+		t.Fatal("session ended without any configured limit")
+	}
+	select {
+	case p := <-rec.ctrl:
+		t.Fatalf("unexpected ctrl event %+v", p)
+	default:
+	}
+	mgr.Drop("ctrl-free")
+}

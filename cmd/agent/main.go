@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	"openrelay/agent/client"
 	"openrelay/agent/clipboard"
@@ -62,6 +63,8 @@ func run() error {
 		maxTransMB  = flag.Int("max-transfer-mb", 2048, "per-file transfer size cap in MiB")
 		termShell   = flag.String("term", "powershell.exe -NoProfile", "shell command line for the terminal channel, \"\" disables it (ADR-009)")
 		audioOn     = flag.Bool("audio", true, "serve the audio channel (loopback of the host's playback, ADR-009)")
+		maxSession  = flag.Float64("max-session-min", 0, "hard-end every view session after this many minutes (0 = unlimited, ADR-013)")
+		idleMin     = flag.Float64("idle-min", 0, "end sessions idle (no controller input/actions) for this many minutes (0 = off, ADR-013)")
 		showVer     = flag.Bool("version", false, "print version and exit")
 		supervised  = flag.Bool("supervised", false, "set by the service supervisor: a binary self-update may swap and exit, knowing we will be restarted")
 		updateDelay = flag.Duration("update-delay", 0, "override the auto-update initial delay (tests; default 2-5 min, then hourly)")
@@ -133,26 +136,29 @@ func run() error {
 		filesStore = files.NewStore(filepath.Join(*stateDir, "Transfers"), int64(*maxTransMB)<<20)
 	}
 	mgr := session.NewManager(session.Config{
-		FPS:        *fps,
-		Quality:    *quality,
-		MaxWidth:   *maxWidth,
-		Log:        log,
-		Injector:   injector,
-		Integrity:  integrityLevel(),
-		Files:      filesStore,
-		TermShell:  *termShell,
-		Mode:       *mode,
-		AllowInput: *allowInput,
-		Audio:      audioProvider(*audioOn),
-		Clipboard:  clipboard.New(),
-		DeviceID:   id.DeviceID,
+		FPS:           *fps,
+		Quality:       *quality,
+		MaxWidth:      *maxWidth,
+		Log:           log,
+		Injector:      injector,
+		Integrity:     integrityLevel(),
+		Files:         filesStore,
+		TermShell:     *termShell,
+		Mode:          *mode,
+		AllowInput:    *allowInput,
+		Audio:         audioProvider(*audioOn),
+		Clipboard:     clipboard.New(),
+		DeviceID:      id.DeviceID,
+		MaxSessionDur: time.Duration(*maxSession * float64(time.Minute)),
+		IdleTimeout:   time.Duration(*idleMin * float64(time.Minute)),
 	})
 
 	log.Info("agent starting",
 		"version", version.String(), "server", *server, "device", id.DeviceID, "name", id.Name,
 		"mode", *mode, "input", map[bool]string{true: "enabled", false: "disabled"}[inputEnabled],
 		"files", map[bool]string{true: filesStore.Dir(), false: "disabled"}[filesStore != nil],
-		"term", map[bool]string{true: "enabled", false: "disabled"}[*termShell != ""])
+		"term", map[bool]string{true: "enabled", false: "disabled"}[*termShell != ""],
+		"max-session-min", *maxSession, "idle-min", *idleMin)
 	// Integrity matters for input: UIPI silently drops SendInput into
 	// elevated targets from a medium-IL process.
 	log.Info("process integrity",

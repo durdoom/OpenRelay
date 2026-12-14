@@ -146,7 +146,9 @@ live in `<state>/Transfers`), `-max-transfer-mb` (per-file cap, default
 2048), `-term` (shell command line for the terminal channel, default
 `powershell.exe -NoProfile`; pass `""` to disable the terminal),
 `-audio` (serve the or-audio playback loopback, default on; `-audio=false`
-disables it — the channel is WASAPI/Windows-only).
+disables it — the channel is WASAPI/Windows-only), `-max-session-min` /
+`-idle-min` (session lifetime limits, ADR-013: hard cap on every session
+and an idle cutoff with no controller input/actions; 0 = off).
 
 Under Windows the deployed service is a supervisor: session 0 has no
 desktop, so the service keeps a child agent process running in the

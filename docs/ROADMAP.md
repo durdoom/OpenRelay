@@ -1,6 +1,6 @@
 # OpenRelay Development Roadmap
 
-Last updated: 2026-12-14 (fleet install path: /install.ps1 + GPO tab + docs/DEPLOY.md).
+Last updated: 2026-12-14 (session lifetime limits, ADR-013).
 
 This file is the working backlog. Items move to ADRs when a design
 decision is made, and to commits when shipped. Sizes: S (< day), M
@@ -99,6 +99,12 @@ the motivating ADR-010 case), relay transport:
   script, a WinRM remote command, or a local one-liner; deploy dialog
   has a GPO/fleet tab; docs/DEPLOY.md walks through GPO, WinRM
   prerequisites and assisted hosts.
+- [x] **Session lifetime limits** (ADR-013): agent-side opt-in
+  `-max-session-min` (hard cap) and `-idle-min` (no controller
+  input/actions — a passive viewer IS idle); the controller gets one
+  `session-ended` ctrl event (max-duration/idle) before teardown; web
+  stops cleanly with the reason. Default off; idle counts
+  controller-to-host activity, not attention.
 - [ ] ~~**Pairing code**~~ — superseded by the controller token
   (ADR-012): there is no per-device secret left to bootstrap.
 - [ ] **Firewall rule installer** for the hub port (server flag or

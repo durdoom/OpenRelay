@@ -170,6 +170,13 @@ export function App() {
         setPendingDevice(device);
         setPhase({ kind: "idle" });
       };
+      // The host enforced its lifetime limits (ADR-013): stop cleanly and
+      // return to the device list — the reason arrives with the event,
+      // and the note is set after stopSession (it clears streamNote).
+      session.onEnded = (reason) => {
+        stopSession();
+        setStreamNote(`host ended the session (${reason || "unknown"})`);
+      };
       const dc = pc.createDataChannel("or1", { ordered: true });
       session.attachDataChannel(dc);
 
@@ -879,6 +886,9 @@ class ActiveSession {
   /** The hub rejected the hello: the controller token is missing or
    * expired — the App shows the access-code form again (ADR-012). */
   onAuthNeeded: (() => void) | null = null;
+  /** The host ended the session itself (lifetime limits, ADR-013:
+   * max-duration / idle) — the App stops the controller UI cleanly. */
+  onEnded: ((reason: string) => void) | null = null;
 
   /** Paste controller text into the host clipboard (control-grade). */
   sendClipboard(text: string): boolean {
@@ -1113,6 +1123,10 @@ class ActiveSession {
         const p = e.payload as { event: string; reason?: string };
         if (p.event === "session-denied") {
           this.note(`session denied: ${p.reason ?? "unknown"}`);
+        }
+        if (p.event === "session-ended") {
+          this.note(`host ended the session (${p.reason ?? "unknown"})`);
+          this.onEnded?.(p.reason ?? "");
         }
         break;
       }
