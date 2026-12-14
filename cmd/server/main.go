@@ -162,7 +162,14 @@ func run() error {
 		log.Info("admin plane enabled", "addr", cfg.AdminAddr, "ui", "http://"+cfg.AdminAddr+"/admin/")
 	}
 
-	handler := httpapi.NewRouter(httpapi.Deps{Hub: hub, Metrics: met, Registry: st, WSLimit: wsLimit, Dist: dist.FS()})
+	handler := httpapi.NewRouter(httpapi.Deps{
+		Hub:            hub,
+		Metrics:        met,
+		Registry:       st,
+		ControllerAuth: adminSrv, // the admin secret mints controller tokens (ADR-012)
+		WSLimit:        wsLimit,
+		Dist:           dist.FS(),
+	})
 	root := http.NewServeMux()
 	root.Handle("/admin", adminSrv.Handler())
 	root.Handle("/admin/", adminSrv.Handler())
