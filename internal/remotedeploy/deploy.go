@@ -1,22 +1,22 @@
 // Package remotedeploy installs the OpenRelay agent service on a remote
-// Windows host over WinRM (ADR-014). When the target has WinRM disabled,
-// the deployer bootstraps it first through the operator's admin
-// credentials over WMI/DCOM (a local PowerShell Invoke-CimMethod from
-// the hub — a Windows hub, since it shells out to powershell.exe). The
-// installer itself is the same idempotent /install.ps1 script the hub
-// serves: download from /dl, service, firewall, start.
+// Windows host over WinRM (ADR-014). The hub drives the target through
+// ITS OWN Windows PowerShell client (New-PSSession/Invoke-Command) —
+// battle-tested NTLM/Negotiate, no third-party auth code in the loop;
+// this makes deploy a Windows-hub feature, same as the WMI bootstrap
+// that enables WinRM on targets where the service is off. The installer
+// itself is the same idempotent /install.ps1 script the hub serves:
+// download from /dl, service, firewall, start.
 package remotedeploy
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os/exec"
 	"runtime"
 	"strings"
 	"time"
-
-	"github.com/masterzen/winrm"
 )
 
 // Runner executes one PowerShell script on the remote host.
@@ -64,12 +64,12 @@ type Deployer struct {
 	probes     int // WinRM retries after bootstrap
 }
 
-// New builds the production deployer: masterzen/winrm NTLM client and
-// the local-PowerShell WMI bootstrapper.
+// New builds the production deployer: the hub's own PowerShell client
+// (WinRM remoting) and the local-PowerShell WMI bootstrapper.
 func New() *Deployer {
 	return &Deployer{
 		newRunner: func(host, user, pass string) Runner {
-			return &winrmRunner{host: host, user: user, pass: pass}
+			return &psRunner{host: host, user: user, pass: pass}
 		},
 		bootstrap:  powershellBootstrap{},
 		retryPause: 4 * time.Second,
@@ -113,7 +113,8 @@ func (d *Deployer) Deploy(p Params) []Step {
 	// 3. Install: the same idempotent /install.ps1 the hub serves.
 	stdout, stderr, exit, err := runner.RunPS(p.InstallScript)
 	if err != nil || exit != 0 {
-		return fail("install", fmt.Sprintf("exit %d err=%v stderr=%s", exit, err, tail(stderr, 300)))
+		return fail("install", fmt.Sprintf("exit %d err=%v stderr=%s stdout=%s",
+			exit, err, tail(strings.TrimSpace(stderr), 300), tail(strings.TrimSpace(stdout), 300)))
 	}
 	steps = append(steps, Step{Name: "install", OK: true, Detail: tail(strings.TrimSpace(stdout), 200)})
 
@@ -128,11 +129,14 @@ func (d *Deployer) Deploy(p Params) []Step {
 // tryWinRM probes the endpoint; a nil runner means unreachable.
 func (d *Deployer) tryWinRM(p Params) (Runner, string) {
 	runner := d.newRunner(p.Host, p.User, p.Pass)
-	_, _, exit, err := runner.RunPS(`Write-Output ok`)
+	_, stderr, exit, err := runner.RunPS(`Write-Output ok`)
 	if err != nil {
 		return nil, tail(strings.TrimSpace(err.Error()), 200)
 	}
 	if exit != 0 {
+		if msg := tail(strings.TrimSpace(stderr), 200); msg != "" {
+			return nil, fmt.Sprintf("probe exit %d: %s", exit, msg)
+		}
 		return nil, fmt.Sprintf("probe exit %d", exit)
 	}
 	return runner, "reachable"
@@ -161,25 +165,99 @@ func validate(p Params) error {
 	return nil
 }
 
-// winrmRunner adapts masterzen/winrm: RunPSWithContext encodes each
-// script as an -EncodedCommand (base64 UTF-16LE), so no quoting layer
-// can mangle the installer. HTTP listener (5985) with NTLM auth; the
-// dial timeout bounds reachability, the per-operation WSMan timeout
-// bounds each poll, and the context bounds the whole command.
-type winrmRunner struct {
+// psRunner executes PowerShell scripts on the target through the hub's
+// own PowerShell remoting client (New-PSSession/Invoke-Command):
+// authentication is Windows' own (Negotiate/NTLM/Kerberos), and the
+// payload runs in a SEPARATE powershell.exe child process on the target
+// (-EncodedCommand, base64 UTF-16LE). The child process matters twice:
+// its real exit code survives in $LASTEXITCODE (Invoke-Command has no
+// exit-code channel), and a script-level `exit` inside the payload
+// cannot kill the remote pipeline the way it would under
+// Invoke-Expression. Each RunPS is one powershell child on the hub and
+// one on the target; a fresh session per call keeps state out of the
+// orchestrator. Non-Windows hubs return a clear error: deploy is a
+// Windows-hub feature (ADR-014); the Linux hub builds and serves fine
+// without it.
+type psRunner struct {
 	host, user, pass string
 }
 
-func (w *winrmRunner) RunPS(script string) (string, string, int, error) {
-	ep := winrm.NewEndpoint(w.host, 5985, false, false, nil, nil, nil, 15*time.Second)
-	params := winrm.NewParameters("PT120S", "en-US", 153600)
-	client, err := winrm.NewClientWithParameters(ep, w.user, w.pass, params)
-	if err != nil {
-		return "", "", 0, err
+func (w *psRunner) RunPS(script string) (string, string, int, error) {
+	if runtime.GOOS != "windows" {
+		return "", "", 0, errNoWindowsHub
 	}
+	// The payload rides as a single-quoted literal (validate() already
+	// rejected control characters); it must be UTF-16LE base64 because
+	// the target child consumes it via -EncodedCommand.
+	enc := base64.StdEncoding.EncodeToString(utf16LE(script))
+	outer := `
+$ErrorActionPreference = 'Continue'
+$pw = ConvertTo-SecureString ` + psSingleQuote(w.pass) + ` -AsPlainText -Force
+$cred = New-Object System.Management.Automation.PSCredential(` + psSingleQuote(w.user) + `, $pw)
+$s = New-PSSession -ComputerName ` + psSingleQuote(w.host) + ` -Credential $cred -ErrorAction Stop
+Invoke-Command -Session $s -ScriptBlock { param($e)
+  $out = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $e 2>&1
+  "ORRC=$LASTEXITCODE"
+  $out | ForEach-Object { "$_" }
+} -ArgumentList ` + psSingleQuote(enc) + `
+Remove-PSSession $s
+`
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	return client.RunPSWithContext(ctx, script)
+	// The outer script itself goes as -EncodedCommand: no argv parsing,
+	// no quoting surprises between Go and powershell.exe.
+	outerEnc := base64.StdEncoding.EncodeToString(utf16LE(outer))
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", outerEnc)
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err != nil {
+		// powershell.exe itself failed (target unreachable, auth denied).
+		return stdout.String(), stderr.String(), 1, err
+	}
+	out := stdout.String()
+	code := 1
+	if i := strings.Index(out, "ORRC="); i >= 0 {
+		if c, conv := atoiSafe(out[i+len("ORRC="):]); conv {
+			code = c
+		}
+		lineEnd := strings.IndexByte(out[i:], '\n')
+		if lineEnd >= 0 {
+			out = strings.TrimSpace(out[:i] + out[i+lineEnd+1:])
+		} else {
+			out = strings.TrimSpace(out[:i])
+		}
+	}
+	return out, stderr.String(), code, nil
+}
+
+// utf16LE encodes s the way -EncodedCommand demands (base64 rides on
+// top of this).
+func utf16LE(s string) []byte {
+	runes := []rune(s)
+	b := make([]byte, 0, len(runes)*2+2)
+	for _, r := range runes {
+		b = append(b, byte(r), byte(r>>8))
+	}
+	return b
+}
+
+// atoiSafe parses a leading integer (the ORRC marker payload).
+func atoiSafe(s string) (int, bool) {
+	s = strings.TrimSpace(s)
+	end := 0
+	for end < len(s) && s[end] >= '0' && s[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < end; i++ {
+		n = n*10 + int(s[i]-'0')
+	}
+	return n, true
 }
 
 // powershellBootstrap enables WinRM on the target through WMI/DCOM: the
@@ -199,9 +277,16 @@ func (powershellBootstrap) EnableWinRM(host, user, pass string) error {
 $ErrorActionPreference = 'Stop'
 $pw = ConvertTo-SecureString ` + psSingleQuote(pass) + ` -AsPlainText -Force
 $cred = New-Object System.Management.Automation.PSCredential(` + psSingleQuote(user) + `, $pw)
-$null = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -ComputerName ` + psSingleQuote(host) + ` -Credential $cred -ErrorAction Stop
+# The whole point is a target WITHOUT WinRM: force the DCOM protocol
+# (RPC 135) — a plain New-CimSession would dial WSMan 5985 and refuse to
+# connect. Invoke-CimMethod has no -Credential on Windows PowerShell 5.1,
+# so the session carries the credentials either way.
+$opt = New-CimSessionOption -Protocol DCOM
+$s = New-CimSession -ComputerName ` + psSingleQuote(host) + ` -Credential $cred -SessionOption $opt -ErrorAction Stop
+$null = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -CimSession $s -ErrorAction Stop
 Start-Sleep -Seconds 2
-$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -ComputerName ` + psSingleQuote(host) + ` -Credential $cred -Arguments @{CommandLine = 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Enable-PSRemoting -Force -SkipNetworkProfileCheck"'} -ErrorAction Stop
+$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -CimSession $s -Arguments @{CommandLine = 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Enable-PSRemoting -Force -SkipNetworkProfileCheck"'} -ErrorAction Stop
+Remove-CimSession $s
 if ($r.ReturnValue -ne 0) { throw ("WMI create failed with return code " + $r.ReturnValue) }
 `
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

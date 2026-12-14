@@ -38,7 +38,7 @@ if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { $arch = 'arm64' }
 New-Item -ItemType Directory -Force $dir | Out-Null
 $exe = Join-Path $dir 'openrelay-agent.exe'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-Invoke-WebRequest -UseBasicParsing '__BASE__/dl/openrelay-agent-windows-' + $arch + '.exe' -OutFile $exe
+Invoke-WebRequest -UseBasicParsing ('__BASE__/dl/openrelay-agent-windows-' + $arch + '.exe') -OutFile $exe
 New-Service -Name $svc -DisplayName 'OpenRelay Agent' -StartupType Automatic -BinaryPathName "$exe -server __WS__ -state $dir\state -mode $Mode"
 New-NetFirewallRule -DisplayName 'OpenRelay Agent' -Direction Inbound -Program $exe -Action Allow -ErrorAction SilentlyContinue | Out-Null
 & sc.exe failure $svc reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null

@@ -52,13 +52,16 @@ Notes:
 ## 3. WinRM (a few machines, admin credentials in hand)
 
 **From the admin UI (ADR-014)**: `+ Add device` → bottom of the dialog →
-host, admin user, password → **Deploy**. The hub probes WinRM (NTLM,
-5985); if the target has it disabled, the hub first enables it through
-WMI/DCOM with the same credentials (`Enable-PSRemoting` via
-`Invoke-CimMethod`, needs RPC 135 reachable and a Windows hub), then
-installs `/install.ps1` and verifies the service. The per-step log
-comes back with the response; credentials are used for that request
-only — nothing is stored, logged, or audited beyond host+user+result.
+host, admin user, password → **Deploy**. The hub drives the target with
+its own PowerShell remoting client (`New-PSSession` — Negotiate/NTLM,
+5985); if the target has WinRM disabled, the hub first enables it
+through WMI/DCOM with the same credentials (`Enable-PSRemoting` via
+`Invoke-CimMethod`, needs RPC 135 reachable), then installs
+`/install.ps1` and verifies the service. The per-step log comes back
+with the response; credentials are used for that request only — nothing
+is stored, logged, or audited beyond host+user+result. **Deploying from
+the hub UI requires a Windows hub** (it runs powershell.exe locally);
+Linux hubs report the missing capability in the step log.
 
 Manually, the same thing from any admin workstation:
 
@@ -86,6 +89,19 @@ WinRM prerequisites on the target:
   on the target — open on domain networks and typical home LANs;
   locked-down firewalls that block RPC leave the manual `quickconfig`
   route as the fallback.
+- **Workgroup + local account caveat (UAC)**: by default Windows gives
+  remote logon sessions of *local* accounts a filtered (non-elevated)
+  token, so a bootstrap that succeeded at the WMI level may still fail
+  to actually enable WinRM (the enable runs without admin rights,
+  silently). Domain accounts are unaffected. To allow local-account
+  remote admin on the target, set on it:
+
+      Set-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System `
+        -Name LocalAccountTokenFilterPolicy -Value 1
+
+  (or use a domain account). The deploy step log shows this case as
+  `bootstrap ok` followed by `winrm still unreachable` — that is this
+  filter talking.
 
 ## Assisted hosts
 

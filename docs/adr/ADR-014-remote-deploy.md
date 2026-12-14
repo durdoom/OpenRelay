@@ -26,12 +26,18 @@ follows.
 ## Decision
 
 1. The admin plane gains `POST /admin/api/deploy {host, user, pass}`:
-   the hub connects to the target over WinRM (NTLM, port 5985, the
-   masterzen/winrm library — pure Go, the cross-build stays intact)
-   and runs the **same idempotent `/install.ps1`** the hub serves,
-   executed as an `-EncodedCommand` (base64 UTF-16LE — no quoting
-   layer can mangle it). Steps: probe → install → verify (service
-   Running). The response carries the per-step log.
+   the hub connects to the target **through its own Windows PowerShell
+   client** (`New-PSSession`/`Invoke-Command` over WinRM — Windows'
+   battle-tested Negotiate/NTLM/Kerberos, no third-party auth code in
+   the trust path) and runs the **same idempotent `/install.ps1`** the
+   hub serves, executed base64-wrapped inside the script block (no
+   quoting layer can mangle it). Steps: probe → install → verify
+   (service Running). The response carries the per-step log. A pure-Go
+   WinRM client was evaluated first and rejected: against current
+   Windows builds its NTLM exchange was rejected with 401 while the
+   OS's own client worked — keeping third-party auth code out of the
+   loop is worth the Windows-hub requirement (which the bootstrap
+   already had).
 2. When WinRM is unreachable, the hub **bootstraps it through WMI**:
    a local PowerShell on the hub (`Invoke-CimMethod` with the entered
    credentials) creates a process on the target that runs
@@ -52,6 +58,11 @@ follows.
    push through WinRM.
 
 ## Consequences
+
+- **Deploy is a Windows-hub feature end to end** (the runner and the
+  bootstrap both shell out to powershell.exe); Linux hubs build, run,
+  and serve everything else, and the endpoint reports the missing
+  capability in the step log instead of failing obscurely.
 
 - The hub becomes a **pivot**: whoever holds the admin TOTP can aim
   domain-admin credentials at arbitrary hosts. This is the accepted

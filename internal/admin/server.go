@@ -87,6 +87,9 @@ func New(ctx context.Context, d Deps) (*Server, bool, error) {
 	if s.wake == nil {
 		s.wake = wol.SendAll
 	}
+	if s.deploy == nil {
+		s.deploy = remotedeploy.New()
+	}
 	if s.limit == nil {
 		s.limit = ratelimit.New(5, 5, nil)
 	}
