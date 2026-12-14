@@ -48,8 +48,11 @@ the motivating ADR-010 case), relay transport:
   `gofmt -l` output is empty. Size: S.
 - [ ] **Release v0.1**: tag, goreleaser artifacts (server + 6 agent
   targets), checksums. Size: S after CI.
-- [ ] **Hub relay integration test over real WebSocket pair** (relay
-  forwarding, peer-offline `To` correlation). Size: S.
+- [x] **Hub relay integration test over real WebSocket pair**: offer
+  forwarding verbatim with `from` set, binary relay frames (protocol 2)
+  end to end, peer-offline error with the `To` correlation. Shipped
+  with the binary framing track (`TestWSBinaryRelayEndToEnd`,
+  `TestWSSignalingEndToEnd`). Size: S.
 
 ## Quick wins (S, each < a day)
 

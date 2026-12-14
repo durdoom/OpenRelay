@@ -150,6 +150,9 @@ func TestWSSignalingEndToEnd(t *testing.T) {
 	if err := signaling.DecodePayload(errEnv, &ep); err != nil || ep.Code != signaling.CodePeerOffline {
 		t.Fatalf("expected peer-offline, got %+v (err %v)", ep, err)
 	}
+	if ep.To != testID("c") {
+		t.Fatalf("peer-offline must mirror the rejected To, got %q", ep.To)
+	}
 
 	// unknown type → structured error
 	mustWrite(t, host, &signaling.Envelope{V: signaling.ProtoVersion, Type: "nonsense"})
