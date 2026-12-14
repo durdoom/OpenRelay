@@ -104,6 +104,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/api/logout", s.auth(s.handleLogout))
 	mux.HandleFunc("GET /admin/api/session", s.auth(s.handleSessionProbe))
 	mux.HandleFunc("GET /admin/api/devices", s.auth(s.handleDevices))
+	mux.HandleFunc("GET /admin/api/sessions", s.auth(s.handleSessions))
 	mux.HandleFunc("PATCH /admin/api/devices/{id}", s.auth(s.handlePatchDevice))
 	mux.HandleFunc("DELETE /admin/api/devices/{id}", s.auth(s.handleDeleteDevice))
 	mux.HandleFunc("POST /admin/api/devices/{id}/reset-key", s.auth(s.handleResetKey))
@@ -244,6 +245,52 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, rows)
+}
+
+// sessionRow is the admin view of one finished session. Controller ids
+// are resolved to names client-side from the devices listing (both call
+// the same authed API).
+type sessionRow struct {
+	ID          int64  `json:"id"`
+	Device      string `json:"device"`
+	Controller  string `json:"controller"`
+	Transport   string `json:"transport,omitempty"`
+	StartedAt   int64  `json:"started_at"`
+	EndedAt     int64  `json:"ended_at"`
+	DurationMS  int64  `json:"duration_ms"`
+	BytesTX     int64  `json:"bytes_tx"` // -1 = unknown (p2p)
+	InputEvents int64  `json:"input_events"`
+	InputBad    int64  `json:"input_bad"`
+	Actions     int64  `json:"actions"`
+	Transfers   int64  `json:"transfers"`
+	Terms       int64  `json:"terms"`
+	Audios      int64  `json:"audios"`
+}
+
+func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
+	limit := 200
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 500 {
+			limit = n
+		}
+	}
+	rows, err := s.store.ListSessions(r.Context(), limit, r.URL.Query().Get("device"))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "list sessions failed"})
+		return
+	}
+	out := make([]sessionRow, 0, len(rows))
+	for _, sr := range rows {
+		out = append(out, sessionRow{
+			ID: sr.ID, Device: sr.DeviceID, Controller: sr.Controller,
+			Transport: sr.Transport, StartedAt: sr.StartedAt, EndedAt: sr.EndedAt,
+			DurationMS: sr.DurationMS, BytesTX: sr.BytesTX,
+			InputEvents: sr.InputEvents, InputBad: sr.InputBad,
+			Actions: sr.Actions, Transfers: sr.Transfers,
+			Terms: sr.Terms, Audios: sr.Audios,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handlePatchDevice(w http.ResponseWriter, r *http.Request) {

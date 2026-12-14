@@ -296,3 +296,114 @@ func TestJitterStaysInBounds(t *testing.T) {
 		}
 	}
 }
+
+// TestClientSessionReportCapability: with the welcome "reports"
+// capability set, a finished relay session comes back as a "report"
+// envelope addressed to nobody; without it the manager's report is
+// swallowed (an old hub would drop the connection on an unknown type).
+func TestClientSessionReportCapability(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		capability bool
+		wantReport bool
+	}{
+		{"hub reports", true, true},
+		{"legacy hub", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id, err := identity.Generate("report-host")
+			if err != nil {
+				t.Fatal(err)
+			}
+			hash, err := passcred.Hash("pw")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgr := session.NewManager(session.Config{
+				PasswordHash: hash,
+				Source:       &imgSource{},
+				Mode:         signaling.ModeManaged,
+				DeviceID:     id.DeviceID,
+			})
+			agent, server := newPipe()
+			c := New(Options{ServerURL: "ws://unused/ws", Identity: id, Dialer: stubDialer{conn: agent}, Manager: mgr})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			errCh := make(chan error, 1)
+			go func() { errCh <- c.session(ctx) }()
+
+			_ = mustRecv(t, server.in).Env // hello
+			if err := server.WriteEnvelope(&signaling.Envelope{
+				V:    signaling.ProtoVersion,
+				Type: signaling.TypeWelcome,
+				Payload: signaling.MustPayload(signaling.WelcomePayload{
+					DeviceID: id.DeviceID, Proto: 2, Server: "openrelay/test",
+					ICE: []signaling.ICEServer{}, Reports: tc.capability,
+				}),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			ctrlID := "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+			if err := server.WriteEnvelope(&signaling.Envelope{
+				V:    signaling.ProtoVersion,
+				Type: signaling.TypeOffer,
+				From: ctrlID,
+				Payload: signaling.MustPayload(signaling.OfferPayload{
+					Password: "pw", Transport: signaling.TransportRelay,
+				}),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Wait for the answer (session is now active), then end it —
+			// the report fires on close.
+			deadline := time.After(10 * time.Second)
+			for {
+				m := <-server.in
+				if !m.Binary && m.Env.Type == signaling.TypeAnswer {
+					break
+				}
+				if m.Binary {
+					continue
+				}
+			}
+			_ = deadline
+			mgr.Drop(ctrlID)
+
+			if !tc.wantReport {
+				// No report may arrive; give the async path a beat.
+				select {
+				case m := <-server.in:
+					if !m.Binary && m.Env.Type == signaling.TypeReport {
+						t.Fatal("report sent to a hub without the capability")
+					}
+				case <-time.After(500 * time.Millisecond):
+				}
+				return
+			}
+			for {
+				var m *signaling.Message
+				select {
+				case m = <-server.in:
+				case <-time.After(3 * time.Second):
+					t.Fatal("no report envelope")
+				}
+				if m.Binary {
+					continue // media frames still flowing
+				}
+				if m.Env.Type == signaling.TypeReport {
+					var rp signaling.SessionReportPayload
+					if err := signaling.DecodePayload(m.Env, &rp); err != nil {
+						t.Fatalf("bad report payload: %v", err)
+					}
+					if rp.Kind != signaling.ReportKind || rp.Device != id.DeviceID ||
+						rp.Controller != ctrlID || rp.Transport != signaling.TransportRelay {
+						t.Fatalf("report mismatch: %+v", rp)
+					}
+					return
+				}
+			}
+		})
+	}
+}

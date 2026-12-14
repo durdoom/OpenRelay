@@ -809,3 +809,134 @@ func TestValidateHelloWoLMAC(t *testing.T) {
 		}
 	}
 }
+
+func reportEnv(device, controller string, mutate func(*SessionReportPayload)) *Envelope {
+	rp := SessionReportPayload{
+		Kind:       ReportKind,
+		Device:     device,
+		Controller: controller,
+		Transport:  TransportRelay,
+		StartedAt:  1000,
+		EndedAt:    1065,
+		DurationMS: 65000,
+		BytesTX:    4096,
+	}
+	if mutate != nil {
+		mutate(&rp)
+	}
+	return &Envelope{V: ProtoVersion, Type: TypeReport, Payload: MustPayload(rp)}
+}
+
+// TestHubAcceptsSessionReport drives a registered host through the
+// handshake, then sends a report and expects the sink to receive the
+// clamped, parsed record.
+func TestHubAcceptsSessionReport(t *testing.T) {
+	reg := newFakeRegistry()
+	hub, _ := newTestHub(t)
+	hub.store = reg
+	var got SessionReportPayload
+	done := make(chan struct{})
+	hub.SetReportSink(func(rp SessionReportPayload) {
+		got = rp
+		close(done)
+	})
+	fc := newFakeConn()
+	fc.queueEnvelope(helloEnv(RoleHost, testHostID))
+	go hub.HandleConn(context.Background(), fc)
+	_ = recvEnvelope(t, fc) // welcome
+
+	fc.feed <- &Message{Env: reportEnv(testHostID, testPeerID, nil)}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sink never called")
+	}
+	if got.Device != testHostID || got.Controller != testPeerID ||
+		got.Transport != TransportRelay || got.BytesTX != 4096 || got.DurationMS != 65000 {
+		t.Fatalf("report mismatch: %+v", got)
+	}
+	_ = fc.Close()
+}
+
+// TestHubRejectsSessionReport covers the identity and sanity gates: a
+// controller cannot report, a host cannot vouch for another device, and
+// garbage payloads never reach the sink.
+func TestHubRejectsSessionReport(t *testing.T) {
+	send := func(t *testing.T, role, id string, env *Envelope) *ErrorPayload {
+		t.Helper()
+		hub, _ := newTestHub(t)
+		// A fresh registry per call: every hello goes through the TOFU
+		// first-use path (no challenge), so the report lands on a hub
+		// that is ready for it.
+		hub.store = newFakeRegistry()
+		calls := 0
+		hub.SetReportSink(func(SessionReportPayload) { calls++ })
+		fc := newFakeConn()
+		fc.queueEnvelope(helloEnv(role, id))
+		go hub.HandleConn(context.Background(), fc)
+		_ = recvEnvelope(t, fc) // welcome
+		fc.feed <- &Message{Env: env}
+		e := recvEnvelope(t, fc)
+		if e.Type != TypeError {
+			t.Fatalf("%s: expected error, got %q", env.Payload, e.Type)
+		}
+		var ep ErrorPayload
+		if err := DecodePayload(e, &ep); err != nil || ep.Code != CodeBadPayload {
+			t.Fatalf("expected bad-payload, got %+v (%v)", ep, err)
+		}
+		if calls != 0 {
+			t.Fatal("rejected report must not reach the sink")
+		}
+		_ = fc.Close()
+		return &ep
+	}
+
+	// Controller: not your business.
+	send(t, RoleController, testPeerID, reportEnv(testPeerID, testHostID, nil))
+	// Host vouching for a different device: spoof, rejected.
+	send(t, RoleHost, testHostID, reportEnv(testPeerID, testPeerID, nil))
+	// Controller id not a device id.
+	send(t, RoleHost, testHostID, reportEnv(testHostID, "not-a-device-id", nil))
+	// Inverted timestamps.
+	send(t, RoleHost, testHostID, reportEnv(testHostID, testPeerID, func(rp *SessionReportPayload) {
+		rp.EndedAt = 500
+	}))
+	// Wrong kind marker.
+	send(t, RoleHost, testHostID, reportEnv(testHostID, testPeerID, func(rp *SessionReportPayload) {
+		rp.Kind = "other"
+	}))
+}
+
+// TestHubClampsSessionReport: negative counters are floored, oversized
+// durations capped.
+func TestHubClampsSessionReport(t *testing.T) {
+	hub, _ := newTestHub(t)
+	var got SessionReportPayload
+	done := make(chan struct{})
+	hub.SetReportSink(func(rp SessionReportPayload) {
+		got = rp
+		close(done)
+	})
+	reg := newFakeRegistry()
+	hub.store = reg
+	fc := newFakeConn()
+	fc.queueEnvelope(helloEnv(RoleHost, testHostID))
+	go hub.HandleConn(context.Background(), fc)
+	_ = recvEnvelope(t, fc) // welcome
+
+	rp := SessionReportPayload{
+		Kind: ReportKind, Device: testHostID, Controller: testPeerID,
+		StartedAt: 1000, EndedAt: 1065,
+		DurationMS: 1 << 40, BytesTX: -99, InputEvents: -5,
+	}
+	fc.feed <- &Message{Env: &Envelope{V: ProtoVersion, Type: TypeReport, Payload: MustPayload(rp)}}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sink never called")
+	}
+	if got.DurationMS != 7*24*3600*1000 || got.BytesTX != -1 || got.InputEvents != 0 {
+		t.Fatalf("clamping wrong: %+v", got)
+	}
+	_ = fc.Close()
+}

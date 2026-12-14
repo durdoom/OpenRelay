@@ -169,6 +169,7 @@ func run() error {
 		AllowInput:   *allowInput,
 		Audio:        audioProvider(*audioOn),
 		Clipboard:    clipboard.New(),
+		DeviceID:     id.DeviceID,
 	})
 
 	log.Info("agent starting",

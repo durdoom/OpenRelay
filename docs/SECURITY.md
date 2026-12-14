@@ -246,3 +246,25 @@ setups) must forward WoL themselves — the hub does not proxy beyond its
 LAN; a spoofed MAC stored by a compromised *device* could wake a machine
 it claims — bounded because MACs are only stored from key-authenticated
 hellos.
+
+## STRIDE-lite review — Session audit (agent-reported sessions)
+
+Scope: the agent's `report` envelope (hub-consumed, welcome-gated
+capability), the hub's clamp/identity gates, the `sessions` table
+(migration v4), and the admin plane's `GET /admin/api/sessions` +
+Sessions section.
+
+| Category | Current state | Disposition |
+| --- | --- | --- |
+| Spoofing | only key-authenticated hosts may report, and only about themselves (`Device` must equal the authenticated connection id); controllers are rejected; capability comes from the hub's own welcome, so nothing client-supplied turns reporting on | OK |
+| Tampering | counters are clamped (floors at 0/−1, duration capped at a week), timestamps must be ordered; the report supplements but never replaces server-side facts (registrations, logins, admin actions) | accepted: an agent could still lie upward within the clamps — the reporter is the device owner's own machine, and the trust anchor (device key) already governs everything the device does |
+| Repudiation | sessions now leave a durable trail keyed by device+controller+time; the report is one row per finished session, appended (no update/delete path) | OK |
+| Information disclosure | the admin API gains session history: which controller viewed which device, when, how long, how much media, how much input — same trust tier as the rest of the admin plane (TOTP-gated); the wire payload crosses only the agent↔hub TLS/signaling channel | OK |
+| Denial of service | reports are one small envelope per session close (not per frame); identity checks and clamping run before the sink; a report flood is bounded by the offer rate the agent itself enforces (ADR-007) | OK |
+| Elevation of privilege | none: read-only surface inside the existing admin plane; no new writes beyond the audit table | OK |
+
+Session-audit accepted risks: best-effort delivery — a session that ends
+because the signaling connection died loses its report row (under-
+reporting, never over-reporting); p2p media bytes are invisible to the
+relay path (`bytes_tx` = −1); devices on pre-report agents leave no rows
+until they upgrade.

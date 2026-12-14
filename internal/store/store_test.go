@@ -265,3 +265,56 @@ func TestWoLMACUpsert(t *testing.T) {
 		t.Fatalf("fresh device mac = %q, want empty", d.WoLMAC)
 	}
 }
+
+func TestSessionRecords(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+
+	recs := []SessionRecord{
+		{DeviceID: "d1", Controller: "c1", Transport: "relay",
+			StartedAt: 1000, EndedAt: 1065, DurationMS: 65000,
+			BytesTX: 1 << 20, InputEvents: 42, InputBad: 1, Actions: 2, Transfers: 1, Terms: 1, Audios: 1},
+		{DeviceID: "d1", Controller: "c2", Transport: "p2p",
+			StartedAt: 2000, EndedAt: 2010, DurationMS: 10000, BytesTX: -1},
+		{DeviceID: "d2", Controller: "c1",
+			StartedAt: 3000, EndedAt: 3005, DurationMS: 5000, BytesTX: 512},
+	}
+	for _, r := range recs {
+		if err := s.InsertSession(ctx, r); err != nil {
+			t.Fatalf("insert %+v: %v", r, err)
+		}
+	}
+
+	all, err := s.ListSessions(ctx, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 3 {
+		t.Fatalf("got %d rows, want 3", len(all))
+	}
+	// Newest first.
+	if all[0].DeviceID != "d2" || all[2].Controller != "c1" {
+		t.Fatalf("order wrong: %+v", all)
+	}
+	r := all[2]
+	if r.Transport != "relay" || r.DurationMS != 65000 || r.BytesTX != 1<<20 ||
+		r.InputEvents != 42 || r.InputBad != 1 || r.Actions != 2 ||
+		r.Transfers != 1 || r.Terms != 1 || r.Audios != 1 {
+		t.Fatalf("round-trip mismatch: %+v", r)
+	}
+
+	one, err := s.ListSessions(ctx, 0, "d1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(one) != 2 || one[0].Controller != "c2" || one[1].Controller != "c1" {
+		t.Fatalf("device filter wrong: %+v", one)
+	}
+	if none, _ := s.ListSessions(ctx, 0, "zzz"); len(none) != 0 {
+		t.Fatal("unknown device must yield nothing")
+	}
+	// Limit is honored.
+	if few, _ := s.ListSessions(ctx, 1, ""); len(few) != 1 {
+		t.Fatal("limit ignored")
+	}
+}

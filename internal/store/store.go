@@ -227,6 +227,26 @@ var migrations = []string{
 	)`,
 	// v3: Wake-on-LAN MAC advertised by the agent at registration.
 	`ALTER TABLE devices ADD COLUMN wol_mac TEXT NOT NULL DEFAULT ''`,
+	// v4: session audit (ADR-008 follow-up). One row per finished
+	// agent-reported session; bytes_tx -1 = unknown (p2p media bypasses
+	// the hub and is not counted agent-side).
+	`CREATE TABLE IF NOT EXISTS sessions (
+		id           INTEGER PRIMARY KEY AUTOINCREMENT,
+		device_id    TEXT NOT NULL,
+		controller   TEXT NOT NULL,
+		transport    TEXT NOT NULL DEFAULT '',
+		started_at   INTEGER NOT NULL,
+		ended_at     INTEGER NOT NULL,
+		duration_ms  INTEGER NOT NULL,
+		bytes_tx     INTEGER NOT NULL DEFAULT -1,
+		input_events INTEGER NOT NULL DEFAULT 0,
+		input_bad    INTEGER NOT NULL DEFAULT 0,
+		actions      INTEGER NOT NULL DEFAULT 0,
+		transfers    INTEGER NOT NULL DEFAULT 0,
+		terms        INTEGER NOT NULL DEFAULT 0,
+		audios       INTEGER NOT NULL DEFAULT 0
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_sessions_device ON sessions(device_id, id)`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -394,6 +414,76 @@ func (s *Store) ListDevices(ctx context.Context) ([]Device, error) {
 			return nil, fmt.Errorf("scan device: %w", err)
 		}
 		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// SessionRecord is one finished session (agent-reported, session audit).
+// Row identity is the autoincrement id; (device, started_at) is not
+// unique — two sessions cannot overlap, but restarted agents may report
+// coarse timestamps.
+type SessionRecord struct {
+	ID          int64
+	DeviceID    string
+	Controller  string
+	Transport   string // "" / "p2p" / "relay"
+	StartedAt   int64  // unix seconds
+	EndedAt     int64  // unix seconds
+	DurationMS  int64
+	BytesTX     int64 // -1 = unknown (p2p media is not counted)
+	InputEvents int64
+	InputBad    int64
+	Actions     int64
+	Transfers   int64
+	Terms       int64
+	Audios      int64
+}
+
+// InsertSession persists one session report.
+func (s *Store) InsertSession(ctx context.Context, r SessionRecord) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO sessions (device_id, controller, transport, started_at, ended_at,
+			duration_ms, bytes_tx, input_events, input_bad, actions, transfers, terms, audios)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.DeviceID, r.Controller, r.Transport, r.StartedAt, r.EndedAt,
+		r.DurationMS, r.BytesTX, r.InputEvents, r.InputBad, r.Actions,
+		r.Transfers, r.Terms, r.Audios)
+	if err != nil {
+		return fmt.Errorf("insert session: %w", err)
+	}
+	return nil
+}
+
+// ListSessions returns up to limit newest sessions, optionally filtered
+// to one device ("": all).
+func (s *Store) ListSessions(ctx context.Context, limit int, device string) ([]SessionRecord, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	q := `SELECT id, device_id, controller, transport, started_at, ended_at,
+		duration_ms, bytes_tx, input_events, input_bad, actions, transfers, terms, audios
+		FROM sessions`
+	args := []any{}
+	if device != "" {
+		q += ` WHERE device_id = ?`
+		args = append(args, device)
+	}
+	q += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list sessions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []SessionRecord
+	for rows.Next() {
+		var r SessionRecord
+		if err := rows.Scan(&r.ID, &r.DeviceID, &r.Controller, &r.Transport,
+			&r.StartedAt, &r.EndedAt, &r.DurationMS, &r.BytesTX,
+			&r.InputEvents, &r.InputBad, &r.Actions, &r.Transfers, &r.Terms, &r.Audios); err != nil {
+			return nil, fmt.Errorf("scan session: %w", err)
+		}
+		out = append(out, r)
 	}
 	return out, rows.Err()
 }

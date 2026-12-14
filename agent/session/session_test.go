@@ -872,6 +872,108 @@ func TestRelaySessionStreamsAndAcceptsInput(t *testing.T) {
 	mgr.Drop("ctrl-r2")
 }
 
+// TestSessionReportOnClose: a relay session that ends hands the audit
+// sink one report with the device/controller pair, transport, duration,
+// and counted relay bytes; without a configured device id nothing is
+// sent (mobile host, tests).
+func TestSessionReportOnClose(t *testing.T) {
+	hash, err := passcred.Hash("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reports := make(chan session.SessionReport, 4)
+	mgr := session.NewManager(session.Config{
+		PasswordHash: hash,
+		Source:       &stubSource{},
+		Mode:         signaling.ModeManaged,
+		DeviceID:     "d-test-32-hex-placeholderxxxxxxxxx",
+	})
+	mgr.SetReportSink(func(rep session.SessionReport) error {
+		reports <- rep
+		return nil
+	})
+
+	rec := newRecorder(t)
+	go mgr.HandleOffer("ctrl-rep", signaling.OfferPayload{
+		Password:  "pw",
+		Transport: signaling.TransportRelay,
+	}, session.Sender{Reply: rec.reply})
+	select {
+	case <-rec.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay answer")
+	}
+	// One streamed frame so bytes_tx is non-zero.
+	deadline := time.After(15 * time.Second)
+	for {
+		var rp signaling.RelayPayload
+		select {
+		case rp = <-rec.relay:
+		case <-deadline:
+			t.Fatal("no relay frame received")
+		}
+		if rp.Data != "" {
+			break
+		}
+	}
+	mgr.Drop("ctrl-rep")
+
+	select {
+	case rep := <-reports:
+		if rep.Kind != signaling.ReportKind {
+			t.Fatalf("kind %q", rep.Kind)
+		}
+		if rep.Device != "d-test-32-hex-placeholderxxxxxxxxx" || rep.Controller != "ctrl-rep" {
+			t.Fatalf("identity pair wrong: %+v", rep)
+		}
+		if rep.Transport != "relay" {
+			t.Fatalf("transport %q", rep.Transport)
+		}
+		if rep.BytesTX <= 0 {
+			t.Fatalf("relay bytes not counted: %d", rep.BytesTX)
+		}
+		if rep.DurationMS < 0 || rep.EndedAt < rep.StartedAt {
+			t.Fatalf("timeline wrong: %+v", rep)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no session report delivered")
+	}
+}
+
+// TestSessionReportRequiresDeviceID: no DeviceID in the config → no
+// report (the sink must stay untouched).
+func TestSessionReportRequiresDeviceID(t *testing.T) {
+	hash, err := passcred.Hash("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	mgr := session.NewManager(session.Config{
+		PasswordHash: hash,
+		Source:       &stubSource{},
+		Mode:         signaling.ModeManaged,
+	})
+	mgr.SetReportSink(func(session.SessionReport) error {
+		called = true
+		return nil
+	})
+	rec := newRecorder(t)
+	go mgr.HandleOffer("ctrl-nodevid", signaling.OfferPayload{
+		Password:  "pw",
+		Transport: signaling.TransportRelay,
+	}, session.Sender{Reply: rec.reply})
+	select {
+	case <-rec.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay answer")
+	}
+	mgr.Drop("ctrl-nodevid")
+	time.Sleep(200 * time.Millisecond) // async delivery window
+	if called {
+		t.Fatal("report sent without a device id")
+	}
+}
+
 // TestRelayBinaryFraming: when the hub negotiated protocol 2 the session
 // sends media chunks through Sender.ReplyBinary — raw chunk bytes with no
 // base64 and no JSON envelope. Reassembling the raw chunks must yield a

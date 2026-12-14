@@ -191,8 +191,18 @@ the motivating ADR-010 case), relay transport:
 
 ## Security and operations
 
-- [ ] **Session audit page**: history (who, when, how long, bytes,
-  input events) in the store; admin table + per-device view. Size: M.
+- [x] **Session audit page**: the agent reports each finished session
+  (controller, transport, started/ended, duration, relay bytes,
+  input/action/transfer/term/audio counters) in a `report` envelope —
+  a hub-consumed type gated by the welcome `reports` capability, so
+  old hubs never see it and old agents simply never report. The hub
+  clamps and identity-checks (reporter must vouch for itself), then
+  persists to the `sessions` table (migration v4). Admin plane gains
+  `GET /admin/api/sessions?device=&limit=` and a Sessions section
+  (device filter, names resolved client-side). Known limits: p2p media
+  bypasses the relay, so `bytes_tx` is relay-only (-1 = unknown); the
+  report is best-effort — a dead signaling connection at session close
+  loses that row; pre-report agents produce no rows. Size: M.
 - [ ] **TOTP 2FA** for view sessions (optional per device; TOTPSecret
   in the device record, verified next to the password). Size: M.
 - [ ] **Session lifetime limits**: max duration / idle timeout,

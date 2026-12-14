@@ -347,3 +347,65 @@ func TestWakeDeviceWakerFailure(t *testing.T) {
 		t.Fatalf("failed wake must not be audit-logged: %+v", audit)
 	}
 }
+
+func TestSessionsEndpoint(t *testing.T) {
+	hub := &fakeHub{online: map[string]bool{}}
+	ts, st, base := newTestServer(t, hub)
+	ctx := context.Background()
+	recs := []store.SessionRecord{
+		{DeviceID: "d1", Controller: "c1", Transport: "relay",
+			StartedAt: 1000, EndedAt: 1065, DurationMS: 65000,
+			BytesTX: 1 << 20, InputEvents: 7},
+		{DeviceID: "d2", Controller: "c2",
+			StartedAt: 2000, EndedAt: 2004, DurationMS: 4000, BytesTX: -1},
+	}
+	for _, r := range recs {
+		if err := st.InsertSession(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	get := func(path string, want int) string {
+		t.Helper()
+		req, err := http.NewRequest("GET", ts.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range base.Cookies() {
+			req.AddCookie(c)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != want {
+			t.Fatalf("%s: status %d body %s", path, resp.StatusCode, b)
+		}
+		return string(b)
+	}
+
+	all := get("/admin/api/sessions", 200)
+	if !strings.Contains(all, `"device":"d1"`) || !strings.Contains(all, `"controller":"c1"`) ||
+		!strings.Contains(all, `"bytes_tx":1048576`) || !strings.Contains(all, `"input_events":7`) {
+		t.Fatalf("sessions listing incomplete: %s", all)
+	}
+	filtered := get("/admin/api/sessions?device=d2", 200)
+	if strings.Contains(filtered, `"device":"d1"`) || !strings.Contains(filtered, `"device":"d2"`) {
+		t.Fatalf("device filter broken: %s", filtered)
+	}
+	if !strings.Contains(filtered, `"bytes_tx":-1`) {
+		t.Fatalf("p2p bytes marker lost: %s", filtered)
+	}
+
+	// Without the admin cookie: 401.
+	resp, err := http.Get(ts.URL + "/admin/api/sessions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthed sessions: %d", resp.StatusCode)
+	}
+}

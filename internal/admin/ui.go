@@ -155,7 +155,7 @@ const uiHTML = `<!doctype html>
     <div class="logo">OR</div>
     <button class="nav on" id="nav-devices" title="Devices" onclick="section('devices')">
       <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></button>
-    <button class="nav soon" title="Sessions — coming soon" disabled>
+    <button class="nav" id="nav-sessions" title="Sessions" onclick="section('sessions')">
       <svg viewBox="0 0 24 24"><path d="M4 13a8 8 0 0 1 16 0"/><rect x="2" y="13" width="5" height="7" rx="2"/><rect x="17" y="13" width="5" height="7" rx="2"/></svg></button>
     <button class="nav soon" title="Access — coming soon" disabled>
       <svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12 21 3M17 6l3 3"/></svg></button>
@@ -186,6 +186,20 @@ const uiHTML = `<!doctype html>
         <table id="devices"><thead><tr>
           <th>Device</th><th>Status</th><th>Mode</th><th>Key fingerprint</th>
           <th>First seen</th><th>Last seen</th><th style="width:130px"></th>
+        </tr></thead><tbody></tbody></table>
+      </div>
+      <!-- sessions -->
+      <div id="sec-sessions" hidden>
+        <div class="bar">
+          <label>device</label>
+          <select id="f-device"><option value="">all</option></select>
+          <select id="f-slimit"><option>50</option><option selected>200</option><option>500</option></select>
+          <button class="act" onclick="loadSessions()">Apply</button>
+          <span id="msg3" style="color:var(--mut);font-size:12.5px"></span>
+        </div>
+        <table id="sessions"><thead><tr>
+          <th>Device</th><th>Controller</th><th>Started</th><th>Duration</th>
+          <th>Transport</th><th>Sent</th><th>Input</th><th>Actions</th><th>Files</th><th>Term</th><th>Audio</th>
         </tr></thead><tbody></tbody></table>
       </div>
       <!-- audit -->
@@ -248,7 +262,7 @@ const uiHTML = `<!doctype html>
 
 <script>
 const $ = (id) => document.getElementById(id);
-const SECTION_TITLES = { devices: 'All machines ', audit: 'Audit log ' };
+const SECTION_TITLES = { devices: 'All machines ', sessions: 'Session history ', audit: 'Audit log ' };
 let cur = 'devices', devs = [], group = 'all';
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, (ch) => ({
@@ -284,14 +298,17 @@ async function boot() {
 function section(name) {
   cur = name;
   $('nav-devices').className = 'nav' + (name === 'devices' ? ' on' : '');
+  $('nav-sessions').className = 'nav' + (name === 'sessions' ? ' on' : '');
   $('nav-audit').className = 'nav' + (name === 'audit' ? ' on' : '');
   $('side').hidden = name !== 'devices';
   $('app').style.gridTemplateColumns = name === 'devices' ? '64px 248px 1fr' : '64px 1fr';
   $('q').hidden = name !== 'devices';
   $('sec-devices').hidden = name !== 'devices';
+  $('sec-sessions').hidden = name !== 'sessions';
   $('sec-audit').hidden = name !== 'audit';
   $('title').innerHTML = SECTION_TITLES[name] + '<span id="cnt"></span>';
   if (name === 'devices') { renderGroups(); renderDevices(); }
+  if (name === 'sessions') loadSessions();
   if (name === 'audit') loadAudit();
 }
 
@@ -301,6 +318,7 @@ async function load() {
     if (cur === 'devices') { renderGroups(); renderDevices(); }
   } catch (e) { toast(e.message, true); }
   if (cur === 'audit') await loadAudit();
+  if (cur === 'sessions') await loadSessions();
 }
 
 /* ---- devices ---- */
@@ -426,6 +444,63 @@ async function patchDevice(id, body) {
     await api('devices/' + id, {method: 'PATCH', body: JSON.stringify(body)});
     toast('saved'); load();
   } catch (e) { toast(e.message, true); }
+}
+
+/* ---- sessions ---- */
+function deviceName(id) {
+  for (const d of devs) if (d.id === id) return d.name;
+  return id.slice(0, 8) + '\u2026';
+}
+function fmtBytes(n) {
+  if (n < 0) return '\u2014';
+  if (n > 1 << 20) return (n / (1 << 20)).toFixed(1) + ' MB';
+  if (n > 1 << 10) return (n / (1 << 10)).toFixed(0) + ' KB';
+  return n + ' B';
+}
+function fmtDur(ms) {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return s + ' s';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + ' min ' + (s % 60) + ' s';
+  return Math.floor(m / 60) + ' h ' + (m % 60) + ' min';
+}
+async function loadSessions() {
+  const q = new URLSearchParams();
+  if ($('f-device').value) q.set('device', $('f-device').value);
+  q.set('limit', $('f-slimit').value);
+  let rows;
+  try { rows = await api('sessions?' + q.toString()); }
+  catch (e) { if (e.message !== 'unauthorized') toast(e.message, true); return; }
+  // Keep the device filter populated with every known device.
+  const sel = $('f-device');
+  const want = sel.value;
+  const ids = [...new Set(devs.map((d) => d.id))];
+  sel.innerHTML = '<option value="">all</option>' + ids.map((i) => '<option value="' + i + '">' + esc(deviceName(i)) + '</option>').join('');
+  sel.value = want;
+  const tb = $('sessions').tBodies[0]; tb.innerHTML = '';
+  if (!rows.length) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td class="empty" colspan="11">No finished sessions reported yet. Agents record one row per ended view session (needs the current agent build on the device).</td>';
+    tb.append(tr); return;
+  }
+  for (const r of rows) {
+    const tr = document.createElement('tr');
+    const cells = [
+      deviceName(r.device),
+      deviceName(r.controller),
+      fmt(r.started_at),
+      fmtDur(r.duration_ms),
+      r.transport || 'p2p',
+      fmtBytes(r.bytes_tx),
+      (r.input_events || 0) + ((r.input_bad || 0) ? ' (' + r.input_bad + ' bad)' : ''),
+      r.actions || 0, r.transfers || 0, r.terms || 0, r.audios || 0,
+    ];
+    for (const v of cells) {
+      const td = document.createElement('td'); td.textContent = v; tr.append(td);
+    }
+    tb.append(tr);
+  }
+  const c = $('cnt'); if (c) c.textContent = '\u00b7 ' + rows.length;
 }
 
 /* ---- audit ---- */

@@ -109,6 +109,28 @@ func run() error {
 
 	met := metrics.New()
 	hub := signaling.NewHub(st, met, log)
+	// Session audit (ADR-008 follow-up): agent-reported finished sessions
+	// land in the store. A lost report (agent offline mid-close, old
+	// agent) only under-reports the trail; nothing blocks the media path.
+	hub.SetReportSink(func(rp signaling.SessionReportPayload) {
+		if err := st.InsertSession(context.Background(), store.SessionRecord{
+			DeviceID:    rp.Device,
+			Controller:  rp.Controller,
+			Transport:   rp.Transport,
+			StartedAt:   rp.StartedAt,
+			EndedAt:     rp.EndedAt,
+			DurationMS:  rp.DurationMS,
+			BytesTX:     rp.BytesTX,
+			InputEvents: rp.InputEvents,
+			InputBad:    rp.InputBad,
+			Actions:     rp.Actions,
+			Transfers:   rp.Transfers,
+			Terms:       rp.Terms,
+			Audios:      rp.Audios,
+		}); err != nil {
+			log.Warn("session audit insert failed", "device", rp.Device, "err", err)
+		}
+	})
 
 	// Admin plane (ADR-008): the TOTP secret is resolved on every start —
 	// created (with a QR enrollment sheet printed exactly once) on first

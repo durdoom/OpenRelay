@@ -98,7 +98,14 @@ const (
 	TypeCtrl    = "ctrl"
 	TypeRelay   = "relay"
 	TypeError   = "error"
+	// TypeReport is hub-consumed (never relayed): the agent reports a
+	// finished session for the audit trail. Gated by the welcome
+	// "reports" capability so an old hub never sees the type at all.
+	TypeReport = "report"
 )
+
+// ReportKind is the payload kind marker of a session report.
+const ReportKind = "session-report"
 
 // Session transports (ADR-010). The default ("", "p2p") is peer-to-peer
 // WebRTC with host candidates (M1 is LAN-only); "relay" pulls the media
@@ -175,11 +182,42 @@ type WelcomePayload struct {
 	Server    string      `json:"server"`
 	ICE       []ICEServer `json:"ice"`
 	Challenge string      `json:"challenge,omitempty"` // hex, sign me
+	// Reports is the session-audit capability (ADR-008 follow-up): when
+	// true the hub consumes "report" envelopes, and the agent may send
+	// one per finished session. Old hubs leave it false; agents then
+	// stay silent (unknown types would drop the connection).
+	Reports bool `json:"reports,omitempty"`
 }
 
 // authPrefix domain-separates device-authentication signatures so they can
 // never be replayed into another protocol.
 const authPrefix = "openrelay/auth\x00"
+
+// SessionReportPayload is the agent's account of one finished session,
+// sent hub-ward as a "report" envelope when the welcome announced the
+// capability. The agent is the single writer: it knows duration, input
+// counts, and relay bytes; the hub only persists what it receives.
+// Identity is enforced server-side: Device must equal the reporter's
+// authenticated device id.
+type SessionReportPayload struct {
+	Kind       string `json:"kind"` // always ReportKind ("session-report")
+	Device     string `json:"device"`
+	Controller string `json:"controller"`
+	Transport  string `json:"transport,omitempty"` // "" / "p2p" / "relay"
+	StartedAt  int64  `json:"started_at"`          // unix seconds
+	EndedAt    int64  `json:"ended_at"`            // unix seconds
+	DurationMS int64  `json:"duration_ms"`
+	// BytesTX is outbound media bytes; -1 (or 0 with no relay) means
+	// unknown — p2p media bypasses the hub and the agent does not
+	// count it.
+	BytesTX     int64 `json:"bytes_tx"`
+	InputEvents int64 `json:"input_events"`
+	InputBad    int64 `json:"input_bad"`
+	Actions     int64 `json:"actions"`
+	Transfers   int64 `json:"transfers"`
+	Terms       int64 `json:"terms"`
+	Audios      int64 `json:"audios"`
+}
 
 // AuthMessage builds the exact byte string hosts sign for a challenge.
 func AuthMessage(deviceID, nonceHex string) []byte {

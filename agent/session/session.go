@@ -105,6 +105,10 @@ type Config struct {
 	// AllowInput explicitly enables input on an assisted host (the
 	// operator's informed consent at the console).
 	AllowInput bool
+	// DeviceID is this agent's device id (sha256(pubkey)[:16]); it goes
+	// into session-audit reports. Empty disables reporting (mobile host,
+	// tests).
+	DeviceID string
 }
 
 // DeviceActions routes ADR-006 §5 device-action envelopes to the host
@@ -139,27 +143,48 @@ type Manager struct {
 	active      *activeSession
 	offers      *ratelimit.Limiter // per-controller offer budget (ADR-007)
 	rateLimited atomic.Int64
+
+	// reportSink delivers the session-audit record when a session ends
+	// (session.Client wires it to a "report" envelope, gated on the
+	// hub's welcome capability). Guarded by reportMu; best-effort.
+	reportMu   sync.Mutex
+	reportSink func(SessionReport) error
+}
+
+// SessionReport is the agent's account of one finished session; it goes
+// on the wire as-is (signaling.SessionReportPayload).
+type SessionReport = signaling.SessionReportPayload
+
+// SetReportSink installs the audit sink; nil disables reporting. Safe
+// for concurrent use; callers may swap it between signaling reconnects.
+func (m *Manager) SetReportSink(fn func(SessionReport) error) {
+	m.reportMu.Lock()
+	m.reportSink = fn
+	m.reportMu.Unlock()
 }
 
 type activeSession struct {
-	peerID    string
-	pc        *webrtc.PeerConnection             // nil for relay-transport sessions (ADR-010)
-	dc        *webrtc.DataChannel                // set on controller-created or1; action replies
-	video     atomic.Pointer[webrtc.DataChannel] // lossy or-video frames channel (optional)
-	relay     Sender                             // hub-relay transport: persistent outbound path (ADR-010)
-	enc       atomic.Pointer[capture.Encoder]    // this session's stream encoder (keyframe requests)
-	cancelMu  sync.Mutex                         // guards cancel: written by stream (OnOpen), read by closeLocked
-	cancel    context.CancelFunc                 // stops the capture loop
-	done      chan struct{}                      // closed when the capture loop exited
-	remoteOK  bool
-	pending   []webrtc.ICECandidateInit
-	inputOK   bool // input control authorized for this session
-	events    atomic.Int64
-	bad       atomic.Int64 // malformed/injected-failed events
-	actions   atomic.Int64 // §5 action envelopes received
-	transfers atomic.Int64 // completed file transfers (up+down, ADR-009)
-	terms     atomic.Int64 // terminal shells started (ADR-009 M4b)
-	audios    atomic.Int64 // audio capture sessions (ADR-009 M4c)
+	peerID     string
+	pc         *webrtc.PeerConnection             // nil for relay-transport sessions (ADR-010)
+	dc         *webrtc.DataChannel                // set on controller-created or1; action replies
+	video      atomic.Pointer[webrtc.DataChannel] // lossy or-video frames channel (optional)
+	relay      Sender                             // hub-relay transport: persistent outbound path (ADR-010)
+	enc        atomic.Pointer[capture.Encoder]    // this session's stream encoder (keyframe requests)
+	startedAt  time.Time                          // accept time (session audit)
+	transport  string                             // "relay" or "p2p" (session audit)
+	relayBytes atomic.Int64                       // outbound media bytes on the relay path
+	cancelMu   sync.Mutex                         // guards cancel: written by stream (OnOpen), read by closeLocked
+	cancel     context.CancelFunc                 // stops the capture loop
+	done       chan struct{}                      // closed when the capture loop exited
+	remoteOK   bool
+	pending    []webrtc.ICECandidateInit
+	inputOK    bool // input control authorized for this session
+	events     atomic.Int64
+	bad        atomic.Int64 // malformed/injected-failed events
+	actions    atomic.Int64 // §5 action envelopes received
+	transfers  atomic.Int64 // completed file transfers (up+down, ADR-009)
+	terms      atomic.Int64 // terminal shells started (ADR-009 M4b)
+	audios     atomic.Int64 // audio capture sessions (ADR-009 M4c)
 	// lastTS is the newest echoed input timestamp (HUD round trip).
 	lastTS atomic.Int64
 	// lastInject is the agent-clock unix-milli stamp of the newest
@@ -286,7 +311,10 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 	// connection, so the capture loop streams through it; a dead socket
 	// fails the writes and ends the session.
 	if op.Transport == signaling.TransportRelay {
-		act := &activeSession{peerID: from, done: make(chan struct{}), relay: snd, wake: make(chan struct{}, 1)}
+		act := &activeSession{
+			peerID: from, done: make(chan struct{}), relay: snd,
+			wake: make(chan struct{}, 1), startedAt: time.Now(), transport: "relay",
+		}
 		act.inputOK = m.inputAllowed()
 		m.active = act
 		m.mu.Unlock()
@@ -303,7 +331,7 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 			m.Drop(from)
 			return
 		}
-		m.stream(act, relaySink{snd})
+		m.stream(act, relaySink{snd, &act.relayBytes})
 		return
 	}
 
@@ -318,7 +346,10 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 		return
 	}
 
-	act := &activeSession{peerID: from, pc: pc, done: make(chan struct{}), wake: make(chan struct{}, 1)}
+	act := &activeSession{
+		peerID: from, pc: pc, done: make(chan struct{}),
+		wake: make(chan struct{}, 1), startedAt: time.Now(), transport: "p2p",
+	}
 	act.inputOK = m.inputAllowed()
 	m.active = act
 
@@ -470,10 +501,17 @@ func (s dcSink) BufferedAmount() uint64  { return s.dc.BufferedAmount() }
 // text travel as relay envelopes through the hub (ADR-010). Binary chunks
 // use ReplyBinary when the hub negotiated protocol 2 — no JSON, no base64
 // on the hottest path; the JSON envelope remains the fallback for older
-// hubs.
-type relaySink struct{ snd Sender }
+// hubs. bytes counts outbound media for the session audit; nil skips
+// counting (tests).
+type relaySink struct {
+	snd   Sender
+	bytes *atomic.Int64
+}
 
 func (s relaySink) Send(b []byte) error {
+	if s.bytes != nil {
+		s.bytes.Add(int64(len(b)))
+	}
 	if s.snd.ReplyBinary != nil {
 		return s.snd.ReplyBinary(b)
 	}
@@ -498,7 +536,7 @@ const videoQueueLimit = 512 * 1024
 // It also returns the congestion limit that applies to that path.
 func (act *activeSession) frameSink(defaultSink mediaSink, defaultLimit uint64) (mediaSink, uint64) {
 	if act.relay.Reply != nil {
-		return relaySink{act.relay}, defaultLimit
+		return relaySink{act.relay, &act.relayBytes}, defaultLimit
 	}
 	if v := act.video.Load(); v != nil && v.ReadyState() == webrtc.DataChannelStateOpen {
 		return dcSink{v}, videoQueueLimit
@@ -876,7 +914,7 @@ func (m *Manager) replyAction(act *activeSession, result []byte) {
 		return
 	}
 	if act.relay.Reply != nil {
-		sink := relaySink{act.relay}
+		sink := relaySink{act.relay, &act.relayBytes}
 		if err := sink.SendText(string(result)); err != nil {
 			m.log.Debug("action relay reply failed", "from", act.peerID, "err", err)
 		}
@@ -1032,6 +1070,11 @@ func (m *Manager) closeLocked(reason string) {
 		"actions", act.actions.Load(), "transfers", act.transfers.Load(),
 		"term_sessions", act.terms.Load(), "audio_sessions", act.audios.Load(),
 		"offers_rate_limited_total", m.rateLimited.Load())
+	// Session audit (ADR-008 follow-up): hand the finished session to
+	// the sink, which sends one "report" envelope hub-ward when the hub
+	// advertised the capability. Async: a slow socket must not hold mu,
+	// and a lost report (dead connection) only under-reports the audit.
+	m.reportSession(act)
 	// Relay sessions have no peer connection to close (ADR-010); the
 	// capture loop is already stopped above via cancel.
 	if act.pc != nil {
@@ -1039,4 +1082,45 @@ func (m *Manager) closeLocked(reason string) {
 			_ = pc.Close()
 		}(act.pc)
 	}
+}
+
+// reportSession snapshots one finished session and delivers it to the
+// audit sink off the manager lock. No sink, no device id, or no start
+// stamp (tests, mobile host, pre-config agents) → nothing is sent.
+func (m *Manager) reportSession(act *activeSession) {
+	if m.cfg.DeviceID == "" || act.startedAt.IsZero() {
+		return
+	}
+	m.reportMu.Lock()
+	sink := m.reportSink
+	m.reportMu.Unlock()
+	if sink == nil {
+		return
+	}
+	ended := time.Now()
+	rep := SessionReport{
+		Kind:        signaling.ReportKind,
+		Device:      m.cfg.DeviceID,
+		Controller:  act.peerID,
+		Transport:   act.transport,
+		StartedAt:   act.startedAt.Unix(),
+		EndedAt:     ended.Unix(),
+		DurationMS:  ended.Sub(act.startedAt).Milliseconds(),
+		InputEvents: act.events.Load(),
+		InputBad:    act.bad.Load(),
+		Actions:     act.actions.Load(),
+		Transfers:   act.transfers.Load(),
+		Terms:       act.terms.Load(),
+		Audios:      act.audios.Load(),
+	}
+	if act.relay.Reply != nil {
+		rep.BytesTX = act.relayBytes.Load()
+	} else {
+		rep.BytesTX = -1 // p2p media bypasses us; unknown
+	}
+	go func() {
+		if err := sink(rep); err != nil {
+			m.log.Debug("session report not delivered", "controller", rep.Controller, "err", err)
+		}
+	}()
 }

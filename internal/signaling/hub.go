@@ -70,6 +70,9 @@ type Hub struct {
 	store HostRegistry
 	met   *metrics.Metrics
 	log   *slog.Logger
+	// reports, when set, receives one parsed session report per finished
+	// agent-side session (session audit). Best-effort: errors only log.
+	reports func(SessionReportPayload)
 }
 
 // NewHub builds a hub. store and met may be nil (tests). A nil store
@@ -86,6 +89,12 @@ func NewHub(store HostRegistry, met *metrics.Metrics, log *slog.Logger) *Hub {
 		met:         met,
 		log:         log,
 	}
+}
+
+// SetReportSink installs the session-audit sink (the store). Call once
+// before HandleConn traffic; the sink must tolerate concurrent calls.
+func (h *Hub) SetReportSink(fn func(SessionReportPayload)) {
+	h.reports = fn
 }
 
 // HandleConn runs the full lifecycle of one connection: hello handshake
@@ -201,6 +210,7 @@ func (h *Hub) handshake(ctx context.Context, conn Conn) (*session, error) {
 			Server:    "openrelay/" + version.String(),
 			ICE:       []ICEServer{},
 			Challenge: challenge,
+			Reports:   true,
 		}),
 	}
 	if err := conn.WriteEnvelope(welcome); err != nil {
@@ -426,6 +436,10 @@ func (h *Hub) routeBinary(s *session, frame []byte) {
 
 // route dispatches one envelope from a registered session.
 func (h *Hub) route(s *session, env *Envelope) {
+	if env.Type == TypeReport {
+		h.handleReport(s, env)
+		return
+	}
 	if !relayedTypes[env.Type] {
 		if env.Type == TypeHello {
 			h.reject(s.conn, env, CodeBadPayload, "already registered")
@@ -465,6 +479,65 @@ func (h *Hub) route(s *session, env *Envelope) {
 	if h.met != nil {
 		h.met.Relayed()
 	}
+}
+
+// handleReport consumes one agent session report (session audit). The
+// reporter must be a host vouching for itself: Device must equal its
+// authenticated connection id, controllers are rejected outright.
+// Everything else is clamped to sane bounds — the payload is audit
+// input, not trusted state.
+func (h *Hub) handleReport(s *session, env *Envelope) {
+	if s.role != RoleHost {
+		h.reject(s.conn, env, CodeBadPayload, "only hosts report sessions")
+		return
+	}
+	var rp SessionReportPayload
+	if err := DecodePayload(env, &rp); err != nil {
+		h.reject(s.conn, env, CodeBadPayload, "bad report payload")
+		return
+	}
+	if rp.Kind != ReportKind {
+		h.reject(s.conn, env, CodeBadPayload, "report kind must be "+ReportKind)
+		return
+	}
+	if rp.Device != s.id || !deviceIDRe.MatchString(rp.Controller) {
+		h.reject(s.conn, env, CodeBadPayload, "report identity mismatch")
+		return
+	}
+	// Clamp: negative counters lie; absurd durations are capped at a
+	// week (a crashed agent that never closed a session would only
+	// under-report, never over-report, so this is just sanity).
+	if rp.StartedAt <= 0 || rp.EndedAt < rp.StartedAt {
+		h.reject(s.conn, env, CodeBadPayload, "report timestamps inverted")
+		return
+	}
+	rp.DurationMS = min64(rp.DurationMS, 7*24*3600*1000)
+	rp.BytesTX = max64(rp.BytesTX, -1)
+	rp.InputEvents = max64(rp.InputEvents, 0)
+	rp.InputBad = max64(rp.InputBad, 0)
+	rp.Actions = max64(rp.Actions, 0)
+	rp.Transfers = max64(rp.Transfers, 0)
+	rp.Terms = max64(rp.Terms, 0)
+	rp.Audios = max64(rp.Audios, 0)
+	if h.reports == nil {
+		return // no sink wired (tests): accepted and dropped
+	}
+	h.reports(rp)
+}
+
+// min64/max64 keep the report clamping readable.
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func (h *Hub) lookup(id string) *session {

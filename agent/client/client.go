@@ -67,6 +67,10 @@ type Client struct {
 	// connection (welcome Proto): relay media then goes out as raw
 	// binary frames instead of base64 JSON envelopes. Reset per session.
 	relayBinary bool
+	// reports mirrors the welcome "reports" capability of the CURRENT
+	// connection: session-audit envelopes are only sent to hubs that
+	// announced them (an unknown type would end an old hub's connection).
+	reports bool
 }
 
 // New builds a client, filling in defaults for nil fields.
@@ -209,6 +213,13 @@ func (c *Client) session(ctx context.Context) error {
 			// built before the welcome, so refresh its flag too.
 			c.relayBinary = wp.Proto >= 2
 			sender.relayBinary = c.relayBinary
+			// Session-audit capability (ADR-008 follow-up): only hubs
+			// that announced "reports" get report envelopes. The sink
+			// is refreshed per connection — the Manager outlives them.
+			c.reports = wp.Reports
+			if c.opts.Manager != nil {
+				c.opts.Manager.SetReportSink(c.sessionReportSink(sender))
+			}
 			// Device authentication (ADR-005): sign the challenge.
 			if wp.Challenge != "" {
 				msg := signaling.AuthMessage(wp.DeviceID, wp.Challenge)
@@ -255,6 +266,23 @@ func helloError(env *signaling.Envelope) error {
 		return fmt.Errorf("server rejected hello")
 	}
 	return fmt.Errorf("server rejected hello: %s %s", ep.Code, ep.Message)
+}
+
+// sessionReportSink binds one connection's sender into the Manager's
+// audit hook: finished sessions go out as "report" envelopes on that
+// connection, silently skipped when the hub did not announce the
+// capability (or the write fails — best-effort audit).
+func (c *Client) sessionReportSink(sender *lockedSender) func(session.SessionReport) error {
+	return func(rep session.SessionReport) error {
+		if !c.reports {
+			return nil
+		}
+		return sender.send(&signaling.Envelope{
+			V:       signaling.ProtoVersion,
+			Type:    signaling.TypeReport,
+			Payload: signaling.MustPayload(rep),
+		})
+	}
 }
 
 // handle processes one post-welcome envelope.
