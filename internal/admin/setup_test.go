@@ -251,6 +251,9 @@ func TestLegacyGateKeepsCodeLogin(t *testing.T) {
 	if code != http.StatusOK || m["mode"] != "legacy" {
 		t.Fatalf("bootstrap: %d %v", code, m)
 	}
+	if _, authed := m["authed"]; authed {
+		t.Fatal("unauthenticated bootstrap must not claim authed")
+	}
 	// The wizard is closed on a legacy dir.
 	if r, _ := postJSON(t, ts, "/admin/api/setup", `{"username":"admin","password":"test-password-1"}`); r.StatusCode != http.StatusConflict {
 		t.Fatalf("setup on legacy dir: %d", r.StatusCode)
@@ -259,6 +262,21 @@ func TestLegacyGateKeepsCodeLogin(t *testing.T) {
 	r, _ := postJSON(t, ts, "/admin/api/login", `{"code":"`+codeFor(t, secret, time.Now())+`"}`)
 	if r.StatusCode != http.StatusOK {
 		t.Fatalf("legacy login: %d", r.StatusCode)
+	}
+	// The wizard's session: bootstrap now reports authed (any mode).
+	authReq, _ := http.NewRequest("GET", ts.URL+"/admin/api/bootstrap", nil)
+	for _, c := range r.Cookies() {
+		authReq.AddCookie(c)
+	}
+	authed, err := http.DefaultClient.Do(authReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var am map[string]any
+	_ = json.NewDecoder(authed.Body).Decode(&am)
+	_ = authed.Body.Close()
+	if am["authed"] != true {
+		t.Fatalf("bootstrap with cookie: %v, want authed", am)
 	}
 	req, _ := http.NewRequest("GET", ts.URL+"/admin/api/session", nil)
 	for _, c := range r.Cookies() {

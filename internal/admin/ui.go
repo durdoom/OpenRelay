@@ -383,27 +383,30 @@ async function logout() { try { await api('logout', {method: 'POST'}); } catch (
 
 async function boot() {
   // Which gate? setup (fresh dir), legacy (code-only data dir), or the
-  // password login — then try the session cookie.
+  // password login - unless a valid session already exists (any mode).
   let b = null;
   try { b = await api('bootstrap'); } catch (e) { return gate('pw'); }
-  if (b.mode === 'setup') {
-    // An interrupted enrollment (server restarted mid-wizard) resumes
-    // at the QR step.
-    let pending = false;
-    try { await api('setup/enroll'); pending = true; } catch (e) {}
-    if (pending) await setupQR();
-    else gate('su1');
-    $('hint-setup').hidden = false;
+  if (!b.authed) {
+    if (b.mode === 'setup') {
+      // An interrupted enrollment (server restarted mid-wizard) resumes
+      // at the QR step.
+      let pending = false;
+      try { await api('setup/enroll'); pending = true; } catch (e) {}
+      if (pending) await setupQR();
+      else gate('su1');
+      $('hint-setup').hidden = false;
+      return;
+    }
+    if (b.mode === 'legacy') {
+      gate('lg');
+      $('hint-legacy').hidden = false;
+      return;
+    }
+    gate('pw');
     return;
   }
-  if (b.mode === 'legacy') {
-    gate('lg');
-    $('hint-legacy').hidden = false;
-    return;
-  }
-  gate('pw');
-  try { var s = await api('session'); } catch (e) { return; }
   $('login').hidden = true; $('app').hidden = false;
+  try { var s = await api('session'); } catch (e) { return; }
   $('foot-controllers').innerHTML = s.controllers != null
     ? '<b>' + s.controllers + ' controller(s) connected</b>' : '';
   await load();

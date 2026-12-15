@@ -400,15 +400,14 @@ func (s *Server) userSnapshot() *store.AdminUser {
 	return &u
 }
 
-// bootstrap tells the login page which gate to render. Safe to expose:
-// it reveals only whether the hub is fresh, plus the account username
-// ONCE an authenticated cookie is present (the profile line).
+// bootstrap tells the login page which gate to render and whether a
+// valid session is already present (any mode). Safe to expose: an
+// unauthenticated response carries only the mode, never the username.
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
-	mode := s.authMode()
-	out := map[string]string{"mode": mode}
-	// Unauthenticated responses never carry the username.
+	out := map[string]any{"mode": s.authMode()}
 	if key := s.signingKey(); key != "" {
 		if c, err := r.Cookie("or_admin"); err == nil && ValidSessionCookie(key, c.Value, time.Now()) {
+			out["authed"] = true
 			if u := s.userSnapshot(); u != nil {
 				out["user"] = u.Username
 			}
