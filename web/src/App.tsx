@@ -79,6 +79,9 @@ export function App() {
   const termHostRef = useRef<HTMLDivElement>(null);
   const audioRef = useRef<AudioSession | null>(null);
   const recRef = useRef<Recorder | null>(null);
+  /** Session generation: every startSession/stopSession bumps it; dial
+   * attempts and the retry loop bail out when theirs is stale. */
+  const sessionGen = useRef(0);
 
   // Server status + device list poll.
   useEffect(() => {
@@ -180,171 +183,260 @@ export function App() {
     }
     setPhase({ kind: "connecting", device });
 
-    const sig = new Signal();
-    const pc = new RTCPeerConnection({ iceServers: [] });
-    // The canvas mounts after the phase switch below, so resolve it lazily.
-    const session = new ActiveSession(
-      sig,
-      pc,
-      device.id,
-      () => canvasRef.current,
-      setStreamNote,
-    );
-    sessionRef.current = session;
+    // Session generation: bumped by stopSession and by a fresh
+    // startSession — in-flight dial attempts and the retry loop check it
+    // and bail out instead of resurrecting a session the user killed.
+    const gen = ++sessionGen.current;
+    let endedReason = "";
+    /** Did any attempt of this session ever open? Wording and backoff
+     * depend on it (dead session vs never-established). */
+    let openedOnce = false;
 
-    // Side-channel tunnel (ADR-010 amendment 3): in relay mode files/
-    // term/audio ride the signaling WebSocket through virtual channels.
-    // Envelopes tagged with ch belong to the tunnel, everything else to
-    // the media session.
-    const chanHub = new ChanHub(
-      sig,
-      () => device.id,
-      () => session.relayReady,
-    );
-    chanHubRef.current = chanHub;
-    sig.onEnvelope = (e) => {
-      if (e.type === "relay") {
-        const p = e.payload as { ch?: string; text?: string; data?: string };
-        if (p.ch) {
-          if (p.text !== undefined) chanHub.dispatchText(p.ch, p.text);
-          else if (p.data) chanHub.dispatchB64(p.ch, p.data);
-          return;
-        }
-      }
-      session.onEnvelope(e);
+    // dial builds one full attempt (signaling + peer connection + side
+    // panels), sends the offer and stays pending while the attempt
+    // lives; it resolves with the death reason. A signaling drop, an
+    // offer that never gets an answer, host-initiated end and an
+    // expired token are the exits. `relayOnly` skips the p2p attempt.
+    const dial = (relayOnly: boolean) => {
+      type Death = "closed" | "timeout" | "auth" | "ended";
+      return new Promise<Death>((resolve) => {
+        const sig = new Signal();
+        const pc = new RTCPeerConnection({ iceServers: [] });
+        // The canvas mounts after the phase switch below, so resolve it lazily.
+        const session = new ActiveSession(
+          sig,
+          pc,
+          device.id,
+          () => canvasRef.current,
+          setStreamNote,
+        );
+        sessionRef.current = session;
+
+        // Side-channel tunnel (ADR-010 amendment 3): in relay mode files/
+        // term/audio ride the signaling WebSocket through virtual channels.
+        // Envelopes tagged with ch belong to the tunnel, everything else to
+        // the media session.
+        const chanHub = new ChanHub(
+          sig,
+          () => device.id,
+          () => session.relayReady,
+        );
+        chanHubRef.current = chanHub;
+        sig.onEnvelope = (e) => {
+          if (e.type === "relay") {
+            const p = e.payload as { ch?: string; text?: string; data?: string };
+            if (p.ch) {
+              if (p.text !== undefined) chanHub.dispatchText(p.ch, p.text);
+              else if (p.data) chanHub.dispatchB64(p.ch, p.data);
+              return;
+            }
+          }
+          session.onEnvelope(e);
+        };
+        sig.onBinaryRelay = (data) => session.onBinaryRelay(data);
+        sig.onChanRelay = (tag, data) => chanHub.dispatchBinary(tag, data);
+
+        // Watchdog: an offer that never opens (device offline, hub
+        // restarting) resolves as a timeout so the retry loop redials.
+        let openedWatch: number | null = null;
+        const armWatch = (ms: number) => {
+          openedWatch = window.setTimeout(() => {
+            if (!session.opened) resolve("timeout");
+          }, ms);
+        };
+
+        sig.onClose = () => resolve("closed");
+
+        void (async () => {
+          try {
+            await sig.connect();
+            session.onIce = (c) => sig.ice(device.id, c);
+            session.onOpen = () => {
+              if (openedWatch !== null) window.clearTimeout(openedWatch);
+              openedOnce = true;
+              setPhase({ kind: "streaming", device });
+              // No setStreamNote(null) here: ActiveSession has just set
+              // its own streaming note, which must replace the
+              // reconnecting one — clearing would wipe it instead.
+            };
+            session.onStat = (frames, bytes) => setStreamStats({ frames, bytes });
+            session.onCursor = (x, y, emb) => setCursor({ x, y, emb });
+            session.onClipboard = async (text) => {
+              setClipErr(null);
+              try {
+                await navigator.clipboard.writeText(text);
+                setClipText(null);
+              } catch {
+                // Insecure context (plain http on a LAN IP) or denied
+                // permission: show the text so the user can copy manually.
+                setClipText(text);
+              }
+            };
+            session.onClipboardError = (error) => {
+              setClipErr(error);
+              setTimeout(() => setClipErr(null), 5000);
+            };
+            session.onAuthNeeded = () => resolve("auth");
+            // The host enforced its lifetime limits (ADR-013): the loop
+            // stops the controller UI cleanly; the reason arrives with
+            // the event.
+            session.onEnded = (reason) => {
+              endedReason = reason;
+              resolve("ended");
+            };
+            const dc = pc.createDataChannel("or1", { ordered: true });
+            session.attachDataChannel(dc);
+
+            // Video frames ride a lossy channel (ADR-003): unordered, no
+            // retransmits — congestion drops stale frames instead of
+            // queueing them behind fresher ones. Agents without support
+            // never use it (they keep sending frames over or1); a dropped
+            // chunk just skips one frame, and the reassembler resyncs on
+            // the next frame head.
+            const video = pc.createDataChannel("or-video", { ordered: false, maxRetransmits: 0 });
+            session.attachVideoChannel(video);
+
+            // File transfer runs on its own channel (ADR-009 M4a); a host
+            // without the service simply never answers (10 s timeout
+            // surfaces that in the panel).
+            const ft = new FileTransfer();
+            ft.onState = (s) => setFiles(s);
+            ft.attach(pc.createDataChannel("or-files", { ordered: true }));
+            ftRef.current = ft;
+
+            // Terminal (ADR-009 M4b) is lazy: the channel is only created
+            // when the operator opens the panel, because the host starts a
+            // real shell the moment the channel opens.
+            const ts = new TermSession();
+            ts.onState = (s) => setTerm(s);
+            ts.factory = () => {
+              if (pc.connectionState === "closed") return null;
+              return pc.createDataChannel("or-term", { ordered: true });
+            };
+            termRef.current = ts;
+
+            // Audio (ADR-009 M4c) is explicit and lazy: the or-audio
+            // channel is only created when the operator clicks Start audio
+            // (browsers also require a gesture before any sound).
+            const au = new AudioSession();
+            au.onState = (s) => setAudio(s);
+            au.factory = () => {
+              if (pc.connectionState === "closed") return null;
+              return pc.createDataChannel("or-audio", { ordered: true });
+            };
+            audioRef.current = au;
+
+            // Relay sessions (ADR-010 amendment 3): once the host confirms
+            // the relay transport, rebind the side panels onto the tunnel —
+            // the p2p DataChannels above never open there.
+            session.onRelayReady = () => {
+              ft.attach(chanHub.make(TAG_FILES));
+              ts.factory = () => (session.relayReady ? chanHub.make(TAG_TERM) : null);
+              au.factory = () => (session.relayReady ? chanHub.make(TAG_AUDIO) : null);
+            };
+
+            if (relayOnly) {
+              session.switchToRelay();
+              sig.offer(device.id, "", "relay");
+              armWatch(8000);
+              return;
+            }
+
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            sig.offer(device.id, pc.localDescription!.sdp);
+
+            // Relay fallback (ADR-010): if ICE cannot connect in time
+            // (VPN/NAT topologies where host candidates do not route),
+            // retry the whole handshake with transport "relay" and pull
+            // the media through the hub — the same fallback RustDesk
+            // performs with its relay servers.
+            let offered = false;
+            const fallback = window.setTimeout(() => {
+              if (session.opened || offered || session.transport === "relay") return;
+              offered = true;
+              session.switchToRelay();
+              setStreamNote("p2p failed — retrying through the hub relay…");
+              sig.offer(device.id, "", "relay");
+              armWatch(8000);
+            }, 3500);
+            const prevOnOpen = session.onOpen;
+            session.onOpen = () => {
+              window.clearTimeout(fallback);
+              prevOnOpen?.();
+            };
+            armWatch(14000);
+          } catch {
+            // connect() failed (server down / ws refused): a normal death —
+            // the retry loop redials with backoff.
+            resolve("closed");
+          }
+        })();
+      });
     };
-    sig.onBinaryRelay = (data) => session.onBinaryRelay(data);
-    sig.onChanRelay = (tag, data) => chanHub.dispatchBinary(tag, data);
 
-    try {
-      await sig.connect();
-      session.onIce = (c) => sig.ice(device.id, c);
-      session.onOpen = () => setPhase({ kind: "streaming", device });
-      session.onStat = (frames, bytes) => setStreamStats({ frames, bytes });
-      session.onCursor = (x, y, emb) => setCursor({ x, y, emb });
-      session.onClipboard = async (text) => {
-        setClipErr(null);
-        try {
-          await navigator.clipboard.writeText(text);
-          setClipText(null);
-        } catch {
-          // Insecure context (plain http on a LAN IP) or denied
-          // permission: show the text so the user can copy manually.
-          setClipText(text);
-        }
-      };
-      session.onClipboardError = (error) => {
-        setClipErr(error);
-        setTimeout(() => setClipErr(null), 5000);
-      };
-      session.onAuthNeeded = () => {
+    // Retry loop (the roadmap auto-reconnect item): a dead signaling
+    // socket or a never-opened offer redials with a capped backoff,
+    // preferring the transport that worked last. The session object,
+    // peer connection and side panels are rebuilt per attempt; the
+    // recorder and the canvas survive across attempts.
+    let relayOnly = new URLSearchParams(location.search).get("transport") === "relay";
+    let delay = 1000;
+    for (;;) {
+      if (gen !== sessionGen.current) return;
+      // Recorder (ADR-009 M4d) captures the canvas locally — one
+      // instance spans reconnects so an in-progress clip survives.
+      if (!recRef.current) {
+        const rc = new Recorder();
+        rc.onState = (s) => setRec(s);
+        recRef.current = rc;
+      }
+      const reason = await dial(relayOnly);
+      if (gen !== sessionGen.current) return; // user stopped / superseded
+      if (reason === "auth") {
+        stopSession();
         setStreamNote("access expired — enter the admin code again");
         setNeedCode(true);
         setPendingDevice(device);
-        setPhase({ kind: "idle" });
-      };
-      // The host enforced its lifetime limits (ADR-013): stop cleanly and
-      // return to the device list — the reason arrives with the event,
-      // and the note is set after stopSession (it clears streamNote).
-      session.onEnded = (reason) => {
-        stopSession();
-        setStreamNote(`host ended the session (${reason || "unknown"})`);
-      };
-      const dc = pc.createDataChannel("or1", { ordered: true });
-      session.attachDataChannel(dc);
-
-      // Video frames ride a lossy channel (ADR-003): unordered, no
-      // retransmits — congestion drops stale frames instead of queueing
-      // them behind fresher ones. Agents without support never use it
-      // (they keep sending frames over or1); a dropped chunk just skips
-      // one frame, and the reassembler resyncs on the next frame head.
-      const video = pc.createDataChannel("or-video", { ordered: false, maxRetransmits: 0 });
-      session.attachVideoChannel(video);
-
-      // File transfer runs on its own channel (ADR-009 M4a); a host
-      // without the service simply never answers (10 s timeout surfaces
-      // that in the panel).
-      const ft = new FileTransfer();
-      ft.onState = (s) => setFiles(s);
-      ft.attach(pc.createDataChannel("or-files", { ordered: true }));
-      ftRef.current = ft;
-
-      // Terminal (ADR-009 M4b) is lazy: the channel is only created when
-      // the operator opens the panel, because the host starts a real
-      // shell the moment the channel opens.
-      const ts = new TermSession();
-      ts.onState = (s) => setTerm(s);
-      ts.factory = () => {
-        if (pc.connectionState === "closed") return null;
-        return pc.createDataChannel("or-term", { ordered: true });
-      };
-      termRef.current = ts;
-
-      // Audio (ADR-009 M4c) is explicit and lazy: the or-audio channel
-      // is only created when the operator clicks Start audio (browsers
-      // also require a gesture before any sound).
-      const au = new AudioSession();
-      au.onState = (s) => setAudio(s);
-      au.factory = () => {
-        if (pc.connectionState === "closed") return null;
-        return pc.createDataChannel("or-audio", { ordered: true });
-      };
-      audioRef.current = au;
-
-      // Recording (ADR-009 M4d) captures the canvas locally; the host
-      // never learns about it.
-      const rc = new Recorder();
-      rc.onState = (s) => setRec(s);
-      recRef.current = rc;
-
-      // Relay sessions (ADR-010 amendment 3): once the host confirms the
-      // relay transport, rebind the side panels onto the tunnel — the
-      // p2p DataChannels above never open there.
-      session.onRelayReady = () => {
-        ft.attach(chanHub.make(TAG_FILES));
-        ts.factory = () => (session.relayReady ? chanHub.make(TAG_TERM) : null);
-        au.factory = () => (session.relayReady ? chanHub.make(TAG_AUDIO) : null);
-      };
-
-      // ?transport=relay skips the p2p attempt entirely (known-broken
-      // ICE, or diagnosing the relay path): no WebRTC offer is sent.
-      const forceRelay = new URLSearchParams(location.search).get("transport") === "relay";
-      if (forceRelay) {
-        session.switchToRelay();
-        sig.offer(device.id, "", "relay");
         return;
       }
-
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      sig.offer(device.id, pc.localDescription!.sdp);
-
-      // Relay fallback (ADR-010): if ICE cannot connect in time (VPN/NAT
-      // topologies where host candidates do not route), retry the whole
-      // handshake with transport "relay" and pull the media through the
-      // hub — the same fallback RustDesk performs with its relay servers.
-      let offered = false;
-      const fallback = window.setTimeout(() => {
-        if (session.opened || offered || session.transport === "relay") return;
-        offered = true;
-        session.switchToRelay();
-        setStreamNote("p2p failed — retrying through the hub relay…");
-        sig.offer(device.id, "", "relay");
-      }, 3500);
-      const prevOnOpen = session.onOpen;
-      session.onOpen = () => {
-        window.clearTimeout(fallback);
-        prevOnOpen?.();
-      };
-    } catch (e) {
-      session.stop();
+      if (reason === "ended") {
+        stopSession();
+        setStreamNote(`host ended the session (${endedReason || "unknown"})`);
+        return;
+      }
+      // Died mid-session (or never opened): prefer whichever transport
+      // was live — a relay session reconnects straight through the hub
+      // without burning 3.5 s on hopeless ICE.
+      if (sessionRef.current?.transport === "relay") relayOnly = true;
+      setStreamNote(
+        openedOnce ? "connection lost — reconnecting…" : "host unreachable — retrying…",
+      );
+      setControlOn(false);
+      setCursor(null);
+      setFiles(initialFilesState());
+      setTerm(initialTermState());
+      setAudio(initialAudioState());
       sessionRef.current = null;
-      setPhase({ kind: "idle" });
-      setError(e instanceof Error ? e.message : String(e));
+      chanHubRef.current = null;
+      ftRef.current = null;
+      termRef.current = null;
+      audioRef.current = null;
+      await new Promise((r) => setTimeout(r, delay));
+      if (gen !== sessionGen.current) return;
+      // A session that actually lived gets a fresh backoff: the next
+      // drop is a new incident, not a continuation of the last one.
+      if (openedOnce) {
+        delay = 1000;
+        openedOnce = false;
+      } else {
+        delay = Math.min(delay * 2, 5000);
+      }
     }
   };
 
   const stopSession = () => {
+    sessionGen.current++; // invalidate dial attempts and the retry loop
     sessionRef.current?.stop();
     sessionRef.current = null;
     chanHubRef.current?.closeAll();
