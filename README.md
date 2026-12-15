@@ -92,6 +92,11 @@ M6 stretch → M7 Android host agent ([ADR-006](docs/adr/ADR-006-m7-android.md))
   enumeration, cursor and capture share physical pixels on scaled
   Windows rigs, with a strict DXGI match guarding the fast path and
   GDI fallback otherwise.
+- **Device-list previews**: the admin panel's device rows show a live
+  thumbnail (a 240 px q40 JPEG the agent captures on request, one
+  in-flight request per device), polled only while the list is open and
+  the tab is visible. Per-device toggle in the row menu; the agent's
+  `-previews` flag is the hard kill switch.
 - **Signaling protocol v1** (ADR-001): JSON envelopes over WebSocket,
   `hello/welcome/offer/answer/ice/bye/ctrl/error`, opaque relay of SDP/ICE,
   reconnect-replaces-session semantics.

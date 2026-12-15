@@ -86,9 +86,12 @@ the motivating ADR-010 case), relay transport:
   session-ended notice with the reason and the agent stays connected.
   Device kick remains the revocation flow (drops the whole
   connection). Size: M.
-- [ ] **Preview thumbnails** in the device list: agent serves a tiny
+- [x] **Preview thumbnails** in the device list: agent serves a tiny
   JPEG (240 px, q40) on request, polled only while the list is open;
-  privacy toggle per device. Size: M.
+  privacy toggle per device (hub-side per-device switch in the row
+  menu, agent-side `-previews` flag as the hard kill switch; one
+  in-flight request per device, 1 s client-side rate limit, no-store
+  responses). Size: M.
 - [x] **Controller access: admin-minted token replaces the device
   password** (ADR-012, owner decision — the per-device password was
   inconvenient): one admin TOTP code per browser exchanges for a

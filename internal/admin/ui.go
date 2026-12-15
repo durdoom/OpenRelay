@@ -67,6 +67,7 @@ const uiHTML = `<!doctype html>
   .empty{color:var(--mut);padding:26px 14px !important;white-space:normal !important}
   .dev{display:flex;align-items:center;gap:11px;font-weight:600}
   .os{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;font-weight:800;font-size:14px;flex:none}
+  img.thumb{width:84px;height:48px;object-fit:cover;border-radius:7px;border:1px solid #14293a;flex:none;background:#0a121c}
   .os.w{background:#123a5c;color:#7cc4ff}.os.a{background:#0f3d2e;color:#5fe0a8}
   .os.l{background:#3d340f;color:#ffd66b}.os.m{background:#2e2e36;color:#d6d8e0}
   .os.x{background:#1a3848;color:#9fc2cf}
@@ -487,9 +488,12 @@ function renderDevices() {
   }
   for (const d of rows) {
     const tr = document.createElement('tr');
+    tr.dataset.dev = d.id;
     const letter = (d.platform || '?').charAt(0).toUpperCase();
     tr.innerHTML =
-      '<td><div class="dev"><div class="os ' + osClass(d.platform) + '">' + letter + '</div>' +
+      '<td><div class="dev">' +
+      '<img class="thumb" alt="" hidden>' +
+      '<div class="os ' + osClass(d.platform) + '">' + letter + '</div>' +
       '<div>' + esc(d.name) + '<small>' + esc(d.platform || '\u2014') + '</small></div></div></td>' +
       '<td>' + (d.online ? '<span class="chip on"><i></i>Online</span>' : '<span class="chip off"><i></i>Offline</span>') +
       (d.session ? ' <span class="chip live" title="View session started ' + esc(new Date(d.session.started).toLocaleString()) + '"><i></i>live \u00b7 ' + esc(d.session.transport) + '</span>' : '') +
@@ -522,6 +526,9 @@ function renderDevices() {
       item('Switch to ' + (d.mode === 'managed' ? 'assisted' : 'managed'), false, async () => {
         await patchDevice(d.id, {mode: d.mode === 'managed' ? 'assisted' : 'managed'});
       }),
+      item((d.previews ? 'Hide previews' : 'Show previews'), !d.online && !d.previews, async () => {
+        await patchDevice(d.id, {previews: !d.previews});
+      }, false, d.previews ? 'stop polling screenshots for this device' : 'poll small screenshots while the list is open'),
       item('Reset key\u2026', false, async () => {
         if (!confirm('Reset the device key? The device must re-register on next connect.')) return;
         try { await api('devices/' + d.id + '/reset-key', {method: 'POST'}); toast('key reset for ' + d.name); load(); }
@@ -769,6 +776,29 @@ setInterval(() => {
   if ($('app').hidden || document.visibilityState !== 'visible') return;
   load();
 }, 15000);
+
+/* ---- device-list preview thumbnails (roadmap) ----
+ * Polled only while the devices list is open and the tab is visible;
+ * one request per device per tick, skipped for offline devices or
+ * those with previews disabled (the toggle lives in the row menu). */
+async function refreshPreviews() {
+  if ($('app').hidden || cur !== 'devices' || document.visibilityState !== 'visible') return;
+  const live = devs.filter((d) => d.online && d.previews);
+  for (const d of live) {
+    const img = document.querySelector('tr[data-dev="' + d.id + '"] img.thumb');
+    if (!img) continue;
+    try {
+      const r = await fetch('/admin/api/devices/' + d.id + '/preview.jpg?t=' + Date.now(), {cache: 'no-store'});
+      if (!r.ok) { img.hidden = true; continue; }
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      img.onload = () => { if (img.dataset.url) URL.revokeObjectURL(img.dataset.url); img.dataset.url = url; };
+      img.src = url;
+      img.hidden = false;
+    } catch (e) { img.hidden = true; }
+  }
+}
+setInterval(() => { refreshPreviews().catch(() => {}); }, 5000);
 
 boot();
 </script>
