@@ -9,7 +9,9 @@ import (
 )
 
 // waitSent drains the host connection until a preview request envelope
-// arrives (the hub's request carries a fresh request id).
+// arrives (the hub's request carries a fresh request id). The budget is
+// generous: the full test suite saturates the box and scheduling can
+// stall individual goroutines for seconds.
 func waitSent(t *testing.T, host *fakeConn) *Envelope {
 	t.Helper()
 	for i := 0; i < 200; i++ {
@@ -18,7 +20,7 @@ func waitSent(t *testing.T, host *fakeConn) *Envelope {
 			if env.Type == TypePreview {
 				return env
 			}
-		case <-time.After(20 * time.Millisecond):
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
 	t.Fatal("no preview request reached the host")
@@ -111,10 +113,13 @@ func TestHubPreviewTimeoutAndDisconnect(t *testing.T) {
 	host, ctrl := registerPair(t, hub)
 	defer func() { _ = ctrl.Close() }()
 
-	// Timeout releases the slot.
+	// Timeout releases the slot. The request itself still lands in the
+	// conn buffer — consume it so the disconnect phase correlates
+	// against the fresh request only.
 	if _, err := hub.Preview(testHostID, 80*time.Millisecond); err != ErrPreviewTimedOut {
 		t.Fatalf("timeout: %v", err)
 	}
+	_ = waitSent(t, host)
 	hub.mu.RLock()
 	pending := hub.previews[testHostID] != nil
 	hub.mu.RUnlock()
