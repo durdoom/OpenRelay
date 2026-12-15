@@ -53,6 +53,7 @@ const (
 	slotRelease          = 2
 	dxgiDeviceGetAdapter = 7  // IDXGIDevice derives from IDXGIObject directly!
 	dxgiAdapterEnumOut   = 7  // Object 3-6
+	dxgiOutGetDesc       = 7  // IDXGIOutput::GetDesc (Object 3-6)
 	dxgiOut1Duplicate    = 22 // Output 7-18, Output1: +3 (modes1, find1, surfdata1)
 	duplAcquireNextFrame = 8  // Object 3-6, GetDesc 7
 	duplGetDirtyRects    = 9
@@ -195,7 +196,17 @@ type d3d11Mapped struct {
 	depthPitch uint32
 }
 
-// dxgiSource captures the console desktop through Desktop Duplication.
+// dxgiOutputDesc mirrors DXGI_OUTPUT_DESC (x64): DeviceName[32] WCHAR,
+// AttachedToDesktop UINT, Rotation, DesktopCoordinates RECT, Monitor.
+type dxgiOutputDesc struct {
+	deviceName [32]uint16
+	attached   uint32
+	rotation   uint32
+	coords     dxgiRect
+	monitor    uintptr
+}
+
+// dxgiSource captures one desktop output through Desktop Duplication.
 // Some drivers (MPO/panel-self-refresh on AMD iGPUs) do not keep the
 // full duplicated texture valid — only the dirty-rect regions carry
 // fresh content and the rest reads black. So the source never trusts a
@@ -205,7 +216,9 @@ type d3d11Mapped struct {
 // cooldown, then retries. Frames are cursor-free: the pointer position
 // rides along as session cursor messages.
 type dxgiSource struct {
-	ScreenSource // CursorPos inherited; rawFrame = GDI base capture
+	// gdi is the GDI fallback and base-capture source, pinned to the
+	// same display (CursorPos normalization + rebase() reuse it).
+	gdi ScreenSource
 
 	// mu serializes the COM state machine: the source is shared across
 	// sessions (Manager-level), and one session's teardown can overlap
@@ -217,6 +230,7 @@ type dxgiSource struct {
 	output  unsafe.Pointer // IDXGIOutput1
 	dupl    unsafe.Pointer // IDXGIOutputDuplication
 	staging unsafe.Pointer // ID3D11Texture2D (CPU-readable)
+	outIdx  int            // requested enumeration index (recreate path)
 
 	clean      *image.RGBA // desktop (base + deltas), what Frame returns
 	firstFrame bool
@@ -225,16 +239,49 @@ type dxgiSource struct {
 	gdiUntil   time.Time // failover window after persistent DXGI errors
 }
 
-// newDXGISource builds a duplication capture for the primary output or
-// reports why it is unavailable (no console session, RDP, headless,
-// old Windows).
-func newDXGISource() (*dxgiSource, error) {
-	s := &dxgiSource{firstFrame: true, needBase: true}
+// newDXGISourceAt builds a duplication capture for display index (the
+// capture.Displays enumeration). On adapters where the DXGI output
+// geometry disagrees with the capture path's physical bounds — or the
+// desktop coordinates don't line up — it fails and the caller falls
+// back to GDI for that display rather than capture the wrong screen.
+func newDXGISourceAt(index int) (*dxgiSource, error) {
+	if _, ok := displayByIndex(index); !ok {
+		return nil, errNoDisplay{}
+	}
+	s := &dxgiSource{
+		gdi:        ScreenSource{Display: index},
+		outIdx:     index,
+		firstFrame: true,
+		needBase:   true,
+	}
 	if err := s.ensureDupl(); err != nil {
 		s.destroy()
 		return nil, err
 	}
+	// The duplication must show the requested display's pixels: an
+	// output whose desktop coordinates don't match the capture bounds
+	// means the enumerations disagree. DXGI stays only on an exact
+	// match — GDI is always correct.
+	if got := s.outputRect(); got != captureBounds(index) {
+		s.destroy()
+		return nil, fmt.Errorf("output %d covers %v, capture bounds are %v", s.outIdx, got, captureBounds(index))
+	}
 	return s, nil
+}
+
+// outputRect reads the current output's desktop coordinates (zero when
+// the output is gone).
+func (s *dxgiSource) outputRect() image.Rectangle {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.output == nil {
+		return image.Rectangle{}
+	}
+	var desc dxgiOutputDesc
+	if hr := comCall(s.output, dxgiOutGetDesc, uintptr(unsafe.Pointer(&desc))); hr != 0 {
+		return image.Rectangle{}
+	}
+	return image.Rect(int(desc.coords.left), int(desc.coords.top), int(desc.coords.right), int(desc.coords.bottom))
 }
 
 // ensureDupl creates the duplication (and, upstream, device + output)
@@ -279,8 +326,8 @@ func (s *dxgiSource) createDevice() error {
 	defer comRelease(adapter)
 
 	var output unsafe.Pointer
-	if hr := comCall(adapter, dxgiAdapterEnumOut, 0, uintptr(unsafe.Pointer(&output))); hr != 0 {
-		return fmt.Errorf("IDXGIAdapter.EnumOutputs(0): 0x%08x", hr)
+	if hr := comCall(adapter, dxgiAdapterEnumOut, uintptr(s.outIdx), uintptr(unsafe.Pointer(&output))); hr != 0 {
+		return fmt.Errorf("IDXGIAdapter.EnumOutputs(%d): 0x%08x", s.outIdx, hr)
 	}
 	// Re-query as IDXGIOutput1 and keep only that pointer.
 	var output1 unsafe.Pointer
@@ -323,7 +370,7 @@ func (s *dxgiSource) Frame() (image.Image, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if time.Now().Before(s.gdiUntil) {
-		return s.ScreenSource.Frame()
+		return s.gdi.Frame()
 	}
 	if err := s.ensureDupl(); err != nil {
 		s.failAfterError()
@@ -357,7 +404,7 @@ const gdiFailoverCooldown = time.Minute
 
 // rebase reseeds clean from a GDI capture (a full correct desktop).
 func (s *dxgiSource) rebase() {
-	img, err := s.rawFrame()
+	img, err := s.gdi.rawFrame()
 	if err != nil || img.Rect.Dx() != s.clean.Rect.Dx() || img.Rect.Dy() != s.clean.Rect.Dy() {
 		return // keep previous content; sizes reconciled on next makeStaging
 	}

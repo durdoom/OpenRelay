@@ -6,6 +6,7 @@
 package capture
 
 import (
+	"image"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -19,23 +20,31 @@ var (
 
 type cursorPoint struct{ X, Y int32 }
 
-// CursorPos returns the pointer position normalized to the primary
-// display (0..1), ok=false when it cannot be read. Both the position and
-// the screen metrics come from the same (virtualized for a DPI-unaware
-// process) coordinate space, so the fraction is exact.
-func (ScreenSource) CursorPos() (x, y float64, ok bool) {
+// CursorPos returns the pointer position normalized to this source's
+// display (0..1), ok=false when it cannot be read. Both the position
+// and the display bounds come from the process's DPI-virtualized
+// desktop space (Displays / GetCursorPos), so the fraction is exact —
+// including on non-primary displays of a multi-monitor setup.
+func (s ScreenSource) CursorPos() (x, y float64, ok bool) {
 	var pt cursorPoint
 	r1, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	if r1 == 0 {
 		return 0, 0, false
 	}
-	w, _, _ := procGetSysMetrix.Call(0) // SM_CXSCREEN
-	h, _, _ := procGetSysMetrix.Call(1) // SM_CYSCREEN
+	d := s.displayIndex()
+	b := image.Rectangle{}
+	for _, disp := range Displays() {
+		if disp.Index == d {
+			b = disp.Rect()
+			break
+		}
+	}
+	w, h := b.Dx(), b.Dy()
 	if w == 0 || h == 0 {
 		return 0, 0, false
 	}
-	x = float64(pt.X) / float64(w)
-	y = float64(pt.Y) / float64(h)
+	x = float64(pt.X-int32(b.Min.X)) / float64(w)
+	y = float64(pt.Y-int32(b.Min.Y)) / float64(h)
 	if x < 0 {
 		x = 0
 	}

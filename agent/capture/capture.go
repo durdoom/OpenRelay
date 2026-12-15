@@ -25,18 +25,36 @@ type Source interface {
 	Frame() (image.Image, error)
 }
 
-// ScreenSource captures the primary display via the OS. Frames do not
-// contain the pointer: its position rides along as cursor messages and
-// the browser renders (and locally echoes) the pointer itself.
-type ScreenSource struct{}
+// ScreenSource captures one display via the OS (the first display when
+// Display is left zero, the historical default). Frames do not contain
+// the pointer: its position rides along as cursor messages and the
+// browser renders (and locally echoes) the pointer itself.
+type ScreenSource struct {
+	// Display is the index into the platform display enumeration
+	// (capture.Displays); out-of-range values fall back to 0.
+	Display int
+}
 
 // Frame implements Source: one cursor-free capture of the display.
-func (ScreenSource) Frame() (image.Image, error) {
-	n := screenshot.NumActiveDisplays()
-	if n <= 0 {
+func (s ScreenSource) Frame() (image.Image, error) {
+	img, err := s.rawFrame()
+	if err != nil {
+		return nil, err
+	}
+	return img, nil
+}
+
+// rawFrame is Frame with the concrete type, for sources (DXGI) that
+// composite their own buffers from captures.
+func (s ScreenSource) rawFrame() (*image.RGBA, error) {
+	d := s.displayIndex()
+	if _, ok := displayByIndex(d); !ok && d != 0 {
+		d = 0
+	}
+	b := captureBounds(d)
+	if b.Empty() {
 		return nil, fmt.Errorf("no active display")
 	}
-	b := screenshot.GetDisplayBounds(0)
 	img, err := screenshot.CaptureRect(b)
 	if err != nil {
 		return nil, fmt.Errorf("capture: %w", err)
@@ -44,19 +62,13 @@ func (ScreenSource) Frame() (image.Image, error) {
 	return img, nil
 }
 
-// rawFrame is Frame with the concrete type, for sources (DXGI) that
-// composite their own buffers from captures.
-func (ScreenSource) rawFrame() (*image.RGBA, error) {
-	n := screenshot.NumActiveDisplays()
-	if n <= 0 {
-		return nil, fmt.Errorf("no active display")
+// displayIndex is the display this source captures, with the zero
+// fallback to the first display.
+func (s ScreenSource) displayIndex() int {
+	if s.Display < 0 {
+		return 0
 	}
-	b := screenshot.GetDisplayBounds(0)
-	img, err := screenshot.CaptureRect(b)
-	if err != nil {
-		return nil, fmt.Errorf("capture: %w", err)
-	}
-	return img, nil
+	return s.Display
 }
 
 // Encoder turns frames into JPEG bytes.

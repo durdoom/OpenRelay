@@ -24,6 +24,7 @@ const (
 	mouseMiddleDn  = 0x0020
 	mouseMiddleUp  = 0x0040
 	mouseWheel     = 0x0800
+	mouseVirtual   = 0x4000
 	mouseAbsolute  = 0x8000
 )
 
@@ -168,12 +169,16 @@ func (winInjector) Inject(ev Event) error {
 	var in winInput
 	switch ev.Kind {
 	case KindMouseMove:
-		// Normalized 0..1 → absolute 0..65535 over the primary monitor,
-		// the same space M1 captures (MOUSEEVENTF_ABSOLUTE without
-		// VIRTUALDESK).
+		// Normalized 0..1 → absolute 0..65535 over the WHOLE virtual
+		// desktop (MOUSEEVENTF_VIRTUALDESK): the session remaps a
+		// display-relative fraction into virtual-desktop space before
+		// dispatching, which is what makes multi-monitor sessions point
+		// at the captured display instead of the primary one. The remap
+		// is the identity on single-display hosts, so behavior there is
+		// byte-identical to the old primary-only mapping.
 		x := clamp01(ev.X) * 65535
 		y := clamp01(ev.Y) * 65535
-		in.setMouse(int32(x+0.5), int32(y+0.5), 0, mouseMove|mouseAbsolute)
+		in.setMouse(int32(x+0.5), int32(y+0.5), 0, mouseMove|mouseAbsolute|mouseVirtual)
 	case KindMouseDown, KindMouseUp:
 		down := ev.Kind == KindMouseDown
 		switch ev.Button {

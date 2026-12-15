@@ -225,6 +225,14 @@ type activeSession struct {
 	// show the reaction immediately instead of waiting for the next
 	// idle tick (capacity 1, non-blocking send — coalesced).
 	wake chan struct{}
+	// Multi-monitor (roadmap): sw is the display-switchable capture
+	// source the stream loop reads (built at offer time); geo remaps
+	// mouse input from the shown display's fractions into the
+	// virtual-desktop injection space; dispIdx mirrors the display the
+	// host currently captures (switch echoes).
+	sw      *switchSource
+	geo     atomic.Pointer[dispGeo]
+	dispIdx atomic.Int64
 	// kfMu guards kfTimes: recent keyframe-request stamps. Requests
 	// piling up inside lossWindow mean the link drops frames, so the
 	// encoder's keyframe floor is shortened for lossBoostFor — recovery
@@ -323,6 +331,21 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 		return
 	}
 
+	// Multi-monitor (roadmap): the offer names the display to capture.
+	// An out-of-range request denies the session instead of silently
+	// streaming a different screen than the selector promised.
+	ch, derr := pickDisplay(m.src, op.Display)
+	if derr != nil {
+		m.mu.Unlock()
+		m.log.Warn("offer denied: bad display", "from", from, "display", op.Display, "err", derr)
+		_ = reply(signaling.TypeCtrl, signaling.CtrlPayload{
+			Event:   signaling.CtrlEventSessionDenied,
+			Reason:  "no-display",
+			Display: op.Display,
+		})
+		return
+	}
+
 	// Relay transport (ADR-010): the controller asked to skip WebRTC and
 	// pull the media through the hub — for VPN/NAT topologies where ICE
 	// cannot connect. The Reply lives as long as the signaling
@@ -332,13 +355,18 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 		act := &activeSession{
 			peerID: from, done: make(chan struct{}), relay: snd, reply: snd.Reply,
 			wake: make(chan struct{}, 1), startedAt: time.Now(), transport: "relay",
+			sw: &switchSource{cur: ch.src},
 		}
 		act.lastActivity.Store(time.Now().UnixNano())
 		act.inputOK = m.inputAllowed()
+		if ch.geo != nil {
+			act.geo.Store(ch.geo)
+		}
+		act.dispIdx.Store(int64(ch.idx))
 		m.active = act
 		m.mu.Unlock()
 		m.limitWatch(act)
-		m.log.Info("relay session accepted", "from", from)
+		m.log.Info("relay session accepted", "from", from, "display", ch.idx)
 		if act.inputOK {
 			m.log.Warn("INPUT CONTROL ENABLED: controller may move the mouse and type",
 				"from", from, "mode", m.cfg.Mode,
@@ -346,6 +374,8 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 		}
 		if err := reply(signaling.TypeAnswer, signaling.AnswerPayload{
 			Transport: signaling.TransportRelay,
+			Display:   ch.idx,
+			Displays:  ch.displays,
 		}); err != nil {
 			m.log.Warn("relay answer failed", "from", from, "err", err)
 			m.Drop(from)
@@ -382,9 +412,14 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 	act := &activeSession{
 		peerID: from, pc: pc, done: make(chan struct{}), reply: reply,
 		wake: make(chan struct{}, 1), startedAt: time.Now(), transport: "p2p",
+		sw: &switchSource{cur: ch.src},
 	}
 	act.lastActivity.Store(time.Now().UnixNano())
 	act.inputOK = m.inputAllowed()
+	if ch.geo != nil {
+		act.geo.Store(ch.geo)
+	}
+	act.dispIdx.Store(int64(ch.idx))
 	m.active = act
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
@@ -506,7 +541,11 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 	m.mu.Unlock()
 
 	m.limitWatch(act)
-	if err := reply(signaling.TypeAnswer, signaling.AnswerPayload{SDP: answer.SDP}); err != nil {
+	if err := reply(signaling.TypeAnswer, signaling.AnswerPayload{
+		SDP:      answer.SDP,
+		Display:  ch.idx,
+		Displays: ch.displays,
+	}); err != nil {
 		m.log.Warn("answer reply failed", "from", from, "err", err)
 		m.Drop(from)
 	}
@@ -627,11 +666,9 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 	// message whenever it moves (best-effort; browsers without support
 	// ignore text frames). Frames are cursor-free, so the browser draws
 	// the pointer from these messages — and echoes it locally while
-	// controlling.
-	type cursorSource interface {
-		CursorPos() (float64, float64, bool)
-	}
-	cs, hasCursor := m.src.(cursorSource)
+	// controlling. The session's switchable source mirrors the live
+	// delegate's cursor (no support reads as "no cursor").
+	cs := act.sw
 	var lastCX, lastCY float64 = -1, -1
 	// Perf-envelope window: per-leg latency numbers (capture, encode,
 	// input→frame) plus window fps and drops, sent every ~2 s so the
@@ -641,7 +678,7 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 
 	go func() {
 		defer close(act.done)
-		_ = capture.Loop(ctx, m.src, m.cfg.FPS, enc, act.wake, func(jpeg []byte) {
+		_ = capture.Loop(ctx, cs, m.cfg.FPS, enc, act.wake, func(jpeg []byte) {
 			// Tile deltas activate once the controller announces
 			// support (races are fine: the first Tiles encode without
 			// a baseline ships a full frame, so the stream stays valid).
@@ -666,7 +703,7 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 				lastDropped = dropped
 				enc.Quality = q
 			}
-			if hasCursor {
+			if cs != nil {
 				if cx, cy, cok := cs.CursorPos(); cok && (cx != lastCX || cy != lastCY) {
 					lastCX, lastCY = cx, cy
 					cursor := `{"v":1,"type":"cursor","x":` +
@@ -829,6 +866,13 @@ func (m *Manager) handleInput(act *activeSession, data []byte) {
 		}
 		return
 	}
+	// Display switch (multi-monitor): a view-level stream control like
+	// keyframe requests — what the operator watches changes, but nothing
+	// on the host is touched, so no input consent is involved.
+	if kind, ok := peekKind(data); ok && kind == "switch-display" {
+		m.handleSwitchDisplay(act, data)
+		return
+	}
 	// Clipboard sync (set/fetch): control-grade, like input injection —
 	// pasting into the host mutates it, reading it exfiltrates it.
 	if kind, ok := peekKind(data); ok && (kind == "clipboard" || kind == "clipboard-fetch") {
@@ -854,6 +898,15 @@ func (m *Manager) handleInput(act *activeSession, data []byte) {
 	if ev.TS > 0 {
 		act.lastTS.Store(ev.TS) // echoed in the next cursor envelope (HUD)
 	}
+	// Mouse moves carry the shown display's fractions; remap them into
+	// the virtual-desktop space the injector writes (identity on
+	// single-display hosts — see dispGeo).
+	if ev.Kind == input.KindMouseMove {
+		if g := act.geo.Load(); g != nil {
+			ev.X = clampUnit(remapToVirtual(ev.X, g.disp.Min.X, g.disp.Dx(), g.virt.Min.X, g.virt.Dx()))
+			ev.Y = clampUnit(remapToVirtual(ev.Y, g.disp.Min.Y, g.disp.Dy(), g.virt.Min.Y, g.virt.Dy()))
+		}
+	}
 	if err := m.cfg.Injector.Inject(ev); err != nil {
 		act.bad.Add(1)
 		m.log.Debug("inject failed", "from", act.peerID, "kind", ev.Kind, "err", err)
@@ -864,6 +917,59 @@ func (m *Manager) handleInput(act *activeSession, data []byte) {
 	// the controller sees the reaction instead of waiting out the idle
 	// tick (the dominant latency share on slow-capture hosts).
 	act.wakeInput()
+}
+
+// handleSwitchDisplay swaps the session's capture source to another
+// display (multi-monitor roadmap item): the stream loop keeps running,
+// the encoder is invalidated so the next frame is a full keyframe of
+// the new display, and a "display" ctrl event tells the controller the
+// authoritative state (echo on success, "no-display" on a stale
+// selector). View-level, like keyframe requests — deliberate activity,
+// but not input control and not audited as an action.
+func (m *Manager) handleSwitchDisplay(act *activeSession, data []byte) {
+	var req struct {
+		Display int `json:"display"`
+	}
+	if err := json.Unmarshal(data, &req); err != nil {
+		act.bad.Add(1)
+		m.log.Debug("bad switch-display envelope", "from", act.peerID, "err", err)
+		return
+	}
+	act.lastActivity.Store(time.Now().UnixNano()) // deliberate controller action (ADR-013)
+	if req.Display == int(act.dispIdx.Load()) {
+		// No-op switch: echo the authoritative state without touching
+		// the source.
+		_ = act.reply(signaling.TypeCtrl, signaling.CtrlPayload{
+			Event: signaling.CtrlEventDisplay, Display: req.Display,
+		})
+		return
+	}
+	ch, err := pickDisplay(m.src, req.Display)
+	if err != nil {
+		m.log.Warn("display switch denied", "from", act.peerID, "display", req.Display, "err", err)
+		_ = act.reply(signaling.TypeCtrl, signaling.CtrlPayload{
+			Event:   signaling.CtrlEventDisplay,
+			Reason:  "no-display",
+			Display: req.Display,
+		})
+		return
+	}
+	if act.sw != nil {
+		act.sw.set(ch.src)
+	}
+	if ch.geo != nil {
+		act.geo.Store(ch.geo)
+	}
+	act.dispIdx.Store(int64(ch.idx))
+	if e := act.enc.Load(); e != nil {
+		e.Invalidate()      // new geometry: the tile baseline is stale now
+		e.RequestKeyframe() // full frame of the new display as soon as possible
+	}
+	m.log.Info("display switched", "from", act.peerID, "display", ch.idx)
+	act.wakeInput()
+	_ = act.reply(signaling.TypeCtrl, signaling.CtrlPayload{
+		Event: signaling.CtrlEventDisplay, Display: ch.idx,
+	})
 }
 
 // Keyframe-burst detection windows: two or more requests inside

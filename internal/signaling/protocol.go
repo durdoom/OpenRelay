@@ -285,14 +285,33 @@ type OfferPayload struct {
 	SDP       string `json:"sdp"`
 	Password  string `json:"password,omitempty"`
 	Transport string `json:"transport,omitempty"`
+	// Display selects which host display to capture (0 = first/primary,
+	// the historical default). Out-of-range values deny the session.
+	Display int `json:"display,omitempty"`
+}
+
+// DisplayInfo describes one host display for the controller's display
+// selector: enumeration index plus desktop-coordinate bounds (the
+// aspect follows the stream frames anyway).
+type DisplayInfo struct {
+	Index   int  `json:"i"`
+	X       int  `json:"x,omitempty"`
+	Y       int  `json:"y,omitempty"`
+	W       int  `json:"w"`
+	H       int  `json:"h"`
+	Primary bool `json:"primary,omitempty"`
 }
 
 // AnswerPayload is the host's reply to a valid offer. For a relay offer
 // (ADR-010) SDP is empty and Transport is "relay"; the frames follow as
-// relay envelopes.
+// relay envelopes. Displays lists the host's monitors (selector data)
+// and Display echoes the display actually captured — the authoritative
+// answer to a selector choice.
 type AnswerPayload struct {
-	SDP       string `json:"sdp"`
-	Transport string `json:"transport,omitempty"`
+	SDP       string        `json:"sdp"`
+	Transport string        `json:"transport,omitempty"`
+	Display   int           `json:"display,omitempty"`
+	Displays  []DisplayInfo `json:"displays,omitempty"`
 }
 
 // RelayPayload carries one media message through the hub for relay
@@ -336,6 +355,11 @@ type ICESignalPayload struct {
 type CtrlPayload struct {
 	Event  string `json:"event"`
 	Reason string `json:"reason,omitempty"`
+	// Display rides the "display" event: the display the host now
+	// captures (a switch request was accepted), or -1 semantics are
+	// avoided — a failed request does NOT send the event, the denial
+	// goes to Reason ("no-display") with the requested Display.
+	Display int `json:"display,omitempty"`
 }
 
 // Control event names.
@@ -343,6 +367,7 @@ const (
 	CtrlEventSessionDenied = "session-denied"
 	CtrlEventSessionEnded  = "session-ended"
 	CtrlEventKickSession   = "kick-session"
+	CtrlEventDisplay       = "display"
 )
 
 var deviceIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
