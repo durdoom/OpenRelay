@@ -20,6 +20,7 @@ import (
 	"openrelay/internal/autotls"
 	"openrelay/internal/config"
 	"openrelay/internal/dist"
+	"openrelay/internal/firewall"
 	"openrelay/internal/httpapi"
 	"openrelay/internal/logging"
 	"openrelay/internal/metrics"
@@ -39,14 +40,15 @@ func main() {
 
 func run() error {
 	var (
-		cfgPath   = flag.String("config", "", "path to openrelay.yaml (optional; OR_* env vars also apply)")
-		listen    = flag.String("listen", "", "override listen address (host:port)")
-		dataDir   = flag.String("data", "", "override data directory")
-		domain    = flag.String("domain", "", "enable TLS via Let's Encrypt for this domain (comma-separated list allowed)")
-		httpAddr  = flag.String("http-addr", "", "plain-HTTP listener for ACME challenges + redirects (default :80, TLS mode only)")
-		adminAddr = flag.String("admin-addr", "", "enable the admin plane on this listener, e.g. 127.0.0.1:9090 (ADR-008)")
-		adminQR   = flag.Bool("admin-qr", false, "print the admin TOTP enrollment QR code and exit")
-		showVer   = flag.Bool("version", false, "print version and exit")
+		cfgPath    = flag.String("config", "", "path to openrelay.yaml (optional; OR_* env vars also apply)")
+		listen     = flag.String("listen", "", "override listen address (host:port)")
+		dataDir    = flag.String("data", "", "override data directory")
+		domain     = flag.String("domain", "", "enable TLS via Let's Encrypt for this domain (comma-separated list allowed)")
+		httpAddr   = flag.String("http-addr", "", "plain-HTTP listener for ACME challenges + redirects (default :80, TLS mode only)")
+		adminAddr  = flag.String("admin-addr", "", "enable the admin plane on this listener, e.g. 127.0.0.1:9090 (ADR-008)")
+		adminQR    = flag.Bool("admin-qr", false, "print the admin TOTP enrollment QR code and exit")
+		firewallOn = flag.Bool("install-firewall", false, "add the Windows Firewall inbound rule for the hub port and exit (run elevated; idempotent)")
+		showVer    = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
 	if *showVer {
@@ -86,6 +88,25 @@ func run() error {
 	if tlsMode && cfg.ListenAddr == config.Defaults().ListenAddr {
 		cfg.ListenAddr = ":443"
 		log.Info("TLS mode: main listener switched to :443 (set listen_addr to override)")
+	}
+
+	// One-shot firewall installer (roadmap): GPO/WinRM/elevated shell
+	// convenience — add the inbound rule for the hub port and exit. The
+	// admin panel exposes the same action for GUI operators.
+	if *firewallOn {
+		port, err := firewall.PortFromAddr(cfg.ListenAddr)
+		if err != nil {
+			return err
+		}
+		out, err := firewall.Install(port)
+		if out != "" {
+			fmt.Println(out)
+		}
+		if err != nil {
+			return fmt.Errorf("firewall rule for port %d: %w (run elevated?)", port, err)
+		}
+		log.Info("firewall rule installed", "port", port)
+		return nil
 	}
 	if cfg.ACMECacheDir == "" {
 		cfg.ACMECacheDir = filepath.Join(cfg.DataDir, "acme")
@@ -144,8 +165,13 @@ func run() error {
 	// HubURL is how the TARGET hosts reach this hub (LAN IP or domain) —
 	// it lands inside the remote-deploy install script (ADR-014) and must
 	// never be a loopback address.
+	hubPort, err := firewall.PortFromAddr(cfg.ListenAddr)
+	if err != nil {
+		return err
+	}
 	adminSrv, _, err := admin.New(context.Background(), admin.Deps{
 		Store: st, Log: log, Hub: hub, HubURL: advertisedHubURL(cfg),
+		Firewall: firewall.Install, HubPort: hubPort,
 	})
 	if err != nil {
 		return fmt.Errorf("admin plane: %w", err)

@@ -68,6 +68,11 @@ type Deps struct {
 	// TARGET sees it — LAN IP or domain, never localhost. Empty disables
 	// remote deploy (the endpoint responds 503).
 	HubURL string
+	// Firewall installs the hub-port rule (device list ops); nil or a
+	// zero HubPort disables the endpoint (503).
+	Firewall func(port int) (string, error)
+	// HubPort is the main listener's TCP port the firewall rule opens.
+	HubPort int
 }
 
 // Deployer runs one remote agent install (ADR-014). Implemented by
@@ -86,6 +91,10 @@ type Server struct {
 	wake   wol.Waker
 	deploy Deployer
 	hubURL string
+	// firewall + hubPort power the hub-port rule installer: nil/0
+	// disables the endpoint.
+	firewall func(port int) (string, error)
+	hubPort  int
 
 	// mu guards user and secret: the first-run setup swaps both when
 	// the account is confirmed, and every auth check reads them.
@@ -133,7 +142,7 @@ func New(ctx context.Context, d Deps) (*Server, bool, error) {
 	if d.Log == nil {
 		d.Log = slog.Default()
 	}
-	s := &Server{store: d.Store, log: d.Log, limit: d.LoginLimit, hub: d.Hub, wake: d.Wake, deploy: d.RemoteDeploy, hubURL: d.HubURL}
+	s := &Server{store: d.Store, log: d.Log, limit: d.LoginLimit, hub: d.Hub, wake: d.Wake, deploy: d.RemoteDeploy, hubURL: d.HubURL, firewall: d.Firewall, hubPort: d.HubPort}
 	if s.wake == nil {
 		s.wake = wol.SendAll
 	}
@@ -270,6 +279,7 @@ func (s *Server) Handler() http.Handler {
 	// per-device toggle gates it.
 	mux.HandleFunc("GET /admin/api/devices/{id}/preview.jpg", s.auth(s.handleDevicePreview))
 	mux.HandleFunc("POST /admin/api/deploy", s.auth(s.handleDeploy))
+	mux.HandleFunc("POST /admin/api/firewall", s.auth(s.handleFirewall))
 	// Controller-token mint for the already-authenticated browser
 	// (ADR-015): the admin plane's own UI hands its session to the
 	// controller app, so View never asks for a second TOTP entry.
@@ -936,6 +946,44 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("remote deploy failed", "host", host, "user", user)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "steps": steps})
+}
+
+// handleFirewall installs the Windows Firewall inbound rule for the hub
+// port (netsh under the hood — the server process must run elevated).
+// The rule name carries the port, so re-running after a listen-address
+// change replaces cleanly.
+func (s *Server) handleFirewall(w http.ResponseWriter, r *http.Request) {
+	if s.firewall == nil || s.hubPort == 0 {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "firewall installer unavailable (no hub port wired)",
+		})
+		return
+	}
+	out, err := s.firewall(s.hubPort)
+	detail := fmt.Sprintf("port=%d ok=%v", s.hubPort, err == nil)
+	s.audit(r.Context(), "admin", "hub.firewall", detail)
+	if err != nil {
+		s.log.Warn("firewall rule failed", "port", s.hubPort, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":  err.Error() + ": " + firstLine(out),
+			"output": out,
+		})
+		return
+	}
+	s.log.Info("firewall rule installed", "port", s.hubPort)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "port": s.hubPort, "output": out})
+}
+
+// firstLine returns the first non-empty line of a command output, for
+// compact error surfaces in the UI toast.
+func firstLine(s string) string {
+	for _, ln := range strings.Split(s, "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln != "" {
+			return ln
+		}
+	}
+	return ""
 }
 
 // Deploy registration-verify knobs. The agent normally registers seconds
