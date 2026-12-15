@@ -64,6 +64,7 @@ func run() error {
 		maxTransMB  = flag.Int("max-transfer-mb", 2048, "per-file transfer size cap in MiB")
 		termShell   = flag.String("term", "powershell.exe -NoProfile", "shell command line for the terminal channel, \"\" disables it (ADR-009)")
 		audioOn     = flag.Bool("audio", true, "serve the audio channel (loopback of the host's playback, ADR-009)")
+		previewsOn  = flag.Bool("previews", true, "serve device-list preview thumbnails (small periodic screenshots on admin demand)")
 		maxSession  = flag.Float64("max-session-min", 0, "hard-end every view session after this many minutes (0 = unlimited, ADR-013)")
 		idleMin     = flag.Float64("idle-min", 0, "end sessions idle (no controller input/actions) for this many minutes (0 = off, ADR-013)")
 		showVer     = flag.Bool("version", false, "print version and exit")
@@ -170,6 +171,10 @@ func run() error {
 		"il", integrityLevel(), "elevated", tokenElevated(),
 		"elevated-input", map[bool]string{true: "works", false: "blocked-into-elevated"}[tokenElevated()])
 
+	var previewFn func() ([]byte, error)
+	if *previewsOn {
+		previewFn = func() ([]byte, error) { return capture.Thumbnail(capture.ThumbWidth, capture.ThumbQuality) }
+	}
 	run := func(ctx context.Context) error {
 		return client.New(client.Options{
 			ServerURL: *server,
@@ -179,6 +184,7 @@ func run() error {
 			WoLMAC:    netinfo.PrimaryMAC(),
 			Log:       log,
 			Manager:   mgr,
+			Preview:   previewFn,
 		}).Run(ctx)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)

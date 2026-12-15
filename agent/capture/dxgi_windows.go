@@ -351,6 +351,10 @@ func (s *dxgiSource) destroy() {
 	s.dupl, s.staging, s.output, s.context, s.device = nil, nil, nil, nil, nil
 }
 
+// Close releases the duplication and the D3D11 device: per-request
+// sources (device-list thumbnails) must not leak COM objects.
+func (s *dxgiSource) Close() { s.destroy() }
+
 // dropDupl releases just the duplication (access lost, mode change);
 // the next Frame recreates it. The desktop must be reseeded from GDI:
 // a recreated duplication's first texture is not an accumulation of

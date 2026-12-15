@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
@@ -54,6 +55,10 @@ type Options struct {
 	// Manager runs view sessions (M1). When nil, media signaling is logged
 	// and ignored (used by older tests).
 	Manager *session.Manager
+	// Preview, when set, captures one small primary-display JPEG for
+	// device-list thumbnail requests (hub-consumed "preview" envelopes).
+	// Nil disables the feature (privacy): requests answer with an error.
+	Preview func() ([]byte, error)
 	// InitialBackoff and MaxBackoff shape the reconnect curve; zero values
 	// select the defaults (1 s, 30 s).
 	InitialBackoff time.Duration
@@ -64,6 +69,12 @@ type Options struct {
 type Client struct {
 	opts Options
 	log  *slog.Logger
+	// previewMu serializes thumbnail captures and lastPreview rate-
+	// limits them (device-list previews): the admin polls while the
+	// list is open, but nothing here may turn the agent into a
+	// background capture pump.
+	previewMu   sync.Mutex
+	lastPreview time.Time
 	// relayBinary is set when the hub negotiated protocol 2 for this
 	// connection (welcome Proto): relay media then goes out as raw
 	// binary frames instead of base64 JSON envelopes. Reset per session.
@@ -296,6 +307,33 @@ func helloError(env *signaling.Envelope) error {
 	return fmt.Errorf("server rejected hello: %s %s", ep.Code, ep.Message)
 }
 
+// Preview capture errors (device-list thumbnails).
+var (
+	errPreviewDisabled    = errors.New("previews disabled on this host")
+	errPreviewRateLimited = errors.New("preview rate limited")
+)
+
+// makePreview captures one thumbnail, serialized and rate-limited: the
+// admin polls while the list is open, but nothing here may turn the
+// agent into a background capture pump. Preview == nil in the options
+// disables the feature outright (privacy).
+func (c *Client) makePreview() ([]byte, error) {
+	if c.opts.Preview == nil {
+		return nil, errPreviewDisabled
+	}
+	c.previewMu.Lock()
+	defer c.previewMu.Unlock()
+	if time.Since(c.lastPreview) < time.Second {
+		return nil, errPreviewRateLimited
+	}
+	data, err := c.opts.Preview()
+	if err != nil {
+		return nil, err
+	}
+	c.lastPreview = time.Now()
+	return data, nil
+}
+
 // sessionReportSink binds one connection's sender into the Manager's
 // audit hook: finished sessions go out as "report" envelopes on that
 // connection, silently skipped when the hub did not announce the
@@ -376,6 +414,25 @@ func (c *Client) handle(sender *lockedSender, env *signaling.Envelope) {
 		if c.opts.Manager.KickActive(reason) {
 			c.log.Warn("session kicked by admin", "reason", reason)
 		}
+	case signaling.TypePreview:
+		// Device-list thumbnail (admin plane, hub-consumed): capture a
+		// tiny JPEG and reference the request id in "to". Serialized and
+		// rate-limited client-side — the hub allows one in flight per
+		// device anyway, but a misbehaving hub must not turn the agent
+		// into a capture pump.
+		pp := signaling.PreviewPayload{}
+		if data, err := c.makePreview(); err != nil {
+			pp.Error = err.Error()
+			c.log.Debug("preview capture failed", "err", err)
+		} else {
+			pp.Data = base64.StdEncoding.EncodeToString(data)
+		}
+		_ = sender.send(&signaling.Envelope{
+			V:       signaling.ProtoVersion,
+			Type:    signaling.TypePreview,
+			To:      env.ID,
+			Payload: signaling.MustPayload(pp),
+		})
 	case signaling.TypeAnswer:
 		c.log.Info("ctrl received", "from", env.From, "type", env.Type, "payload", string(env.Payload))
 	case signaling.TypeError:
