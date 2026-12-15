@@ -1,10 +1,18 @@
+# Keep the build context small: only what the image build feeds on —
+# Go sources (incl. cmd/gen-dist, which embeds the agents) and the
+# committed web UI bundle (internal/webui/dist).
 .git
 .github
-bin/
-out/
-data/
-agent-state/
-.smoke/
-node_modules/
-web/node_modules/
+.smoke
+bin
+docs
+web
+mobile
+*.md
 *.log
+*.png
+*.db
+data
+Dockerfile
+docker-compose.yml
+.dockerignore

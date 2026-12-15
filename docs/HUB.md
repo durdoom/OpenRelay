@@ -3,6 +3,10 @@
 The operational half of docs/DEPLOY.md (which covers installing agents):
 listeners and ports, TLS, reverse proxies, flags, and what the logs mean.
 
+For a containerized Linux deployment see
+[docs/DOCKER.md](DOCKER.md) — one image, one volume, first-run admin
+setup over the web.
+
 ## Listeners and ports
 
 One process, up to three listeners:

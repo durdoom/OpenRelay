@@ -1,6 +1,6 @@
 # OpenRelay Development Roadmap
 
-Last updated: 2026-12-15 (admin active-session panel + session kick; controller auto-reconnect; files+term+audio over relay tunnel complete, ADR-010 amendment 3; deploy verifies device online; docs/HUB.md: ports, TLS/NPM, flags, troubleshooting).
+Last updated: 2026-12-15 (first-run admin setup wizard + password login + docker packaging; admin active-session panel + session kick; controller auto-reconnect; files+term+audio over relay tunnel complete, ADR-010 amendment 3; deploy verifies device online; docs/HUB.md: ports, TLS/NPM, flags, troubleshooting).
 
 This file is the working backlog. Items move to ADRs when a design
 decision is made, and to commits when shipped. Sizes: S (< day), M
@@ -144,6 +144,21 @@ the motivating ADR-010 case), relay transport:
   resumes by itself. Expired tokens still surface the access form;
   host-ended sessions stop cleanly; the local recorder spans
   reconnects so an in-progress clip survives. Size: M.
+- [x] **Docker deployment + first-run admin setup** (owner ask —
+  "installer for Linux in docker; after the container is up I open the
+  host address and land in a first-run admin to create login/password
+  and add 2FA"): the admin gate follows the data dir's state — a fresh
+  dir gets a web **setup wizard** at `/admin/` (account + argon2id
+  password + TOTP enrollment with a QR, confirmed by a first code; runs
+  exactly once, closes forever after), old data dirs keep the
+  code-only login, and a fresh hub locks every auth surface (admin,
+  controller tokens, controller-auth) until the setup completes.
+  Packaging: multi-stage Dockerfile (pure-Go static build, agents
+  embedded via gen-dist in-image, non-root UID 1000, `/data` volume),
+  compose file, docs/DOCKER.md walkthrough (setup, TLS, backups,
+  upgrades), README admin-plane section rewritten. Wizard proven
+  end-to-end in a real browser (fresh dir → account → QR → confirm →
+  app → password re-login). Size: M.
 
 ## Performance track (the biggest wins live here)
 

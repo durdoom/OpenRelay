@@ -192,7 +192,17 @@ signaling — including the TOTP code exchange and tokens — stops crossing
 the wire in cleartext. Without `-domain` nothing changes (plain HTTP,
 LAN-only).
 
-### Docker compose (dev)
+### Docker
+
+Production-style deployment on a Linux host — one container, one volume,
+one port, first-run admin setup over the web:
+
+    docker compose up -d --build
+    # open http://<host>:8080/admin/ and create the admin account
+
+See [docs/DOCKER.md](docs/DOCKER.md) for the walkthrough (setup wizard,
+TLS options, backups, upgrades). For a quick dev smoke the same compose
+file works as-is:
 
     docker compose up -d --build
     curl http://localhost:8080/healthz   # {"status":"ok"}
@@ -223,12 +233,22 @@ CPU amplifier (ADR-007).
 ### Admin plane (M3c)
 
 The panel lives at `/admin/` **on the main listener** — same host:port as
-the controller, so one URL serves both. On first boot the server generates
-a TOTP secret and prints a **QR enrollment sheet** to the terminal (plus
-the raw `otpauth://` URI for manual entry); re-print any time with
-`openrelay-server -admin-qr`. Scan it with any authenticator app
-(RFC 6238). The login form has a pre-checked "remember this browser for
-30 days" box — tick it and you type the 6-digit code once a month.
+the controller, so one URL serves both. The gate follows the data
+directory's state:
+
+- **Fresh deployment** → a first-run **web setup wizard**: open
+  `/admin/`, choose the admin login and password (8+ characters), scan
+  the QR with any authenticator app (RFC 6238), confirm with a first
+  code. The wizard runs exactly once — finish it right after the first
+  start (until it completes, whoever reaches `/admin/` first creates the
+  admin). Do it before exposing the port and before registering devices.
+- **Data dirs from older versions** keep the code-only login: the
+  legacy TOTP secret still works unchanged (`-admin-qr` re-prints its
+  QR sheet).
+
+The login form has a pre-checked "remember this browser for 30 days"
+box — tick it and you type login, password and one 6-digit code once a
+month.
 
 From the panel you can inspect devices with their key fingerprints and
 live online flags, rename devices or flip their mode, reset a device key
