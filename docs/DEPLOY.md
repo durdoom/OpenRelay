@@ -112,6 +112,22 @@ Windows tab passes `-mode managed`; edit the generated line, or flip the
 mode later from the admin device menu. Assisted hosts ask their console
 operator (`-allow-input`) before input/files/terminal work.
 
+## Hub-side firewall rule
+
+The hub port itself must be reachable from the agents' machines; on a
+Windows hub the firewall blocks it by default (the failure looks like
+"agent won't connect"). Either run once from an elevated shell —
+
+    openrelay-server -install-firewall -listen :8080
+
+(it adds the inbound TCP rule and exits; idempotent, so GPO/startup
+scripts can re-run it) — or press **Firewall rule…** in the admin
+panel's device view, which runs the same netsh as the server process.
+The rule name carries the port (`OpenRelay Hub TCP 8080`), so a later
+listen-address change installs a fresh rule instead of leaving the old
+one open. Linux hubs need no rule; a reverse proxy or TLS termination
+does not change the inbound port story.
+
 ## See also
 
 - docs/HUB.md: hub listeners, TLS/reverse proxy, flags, troubleshooting

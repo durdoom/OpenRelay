@@ -217,6 +217,7 @@ const uiHTML = `<!doctype html>
 
   <div class="side" id="side">
     <button class="cta" onclick="addDevice()">+&nbsp; Add device</button>
+    <button class="btn" style="margin-top:8px;width:100%" onclick="installFirewall()">Firewall rule&hellip;</button>
     <div id="groups"></div>
   </div>
 
@@ -577,6 +578,15 @@ async function patchDevice(id, body) {
   try {
     await api('devices/' + id, {method: 'PATCH', body: JSON.stringify(body)});
     toast('saved'); load();
+  } catch (e) { toast(e.message, true); }
+}
+
+/* ---- hub firewall rule ---- */
+async function installFirewall() {
+  if (!confirm('Install the Windows Firewall inbound rule for the hub port (netsh)? The server must run elevated for this to succeed.')) return;
+  try {
+    const r = await api('firewall', {method: 'POST'});
+    toast('firewall rule installed (TCP ' + r.port + ')');
   } catch (e) { toast(e.message, true); }
 }
 

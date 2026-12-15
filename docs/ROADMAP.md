@@ -137,8 +137,11 @@ the motivating ADR-010 case), relay transport:
   session UI (HUD, control, files, terminal, audio, REC).
 - [ ] ~~**Pairing code**~~ — superseded by the controller token
   (ADR-012): there is no per-device secret left to bootstrap.
-- [ ] **Firewall rule installer** for the hub port (server flag or
-  admin action; netsh on Windows). Size: S.
+- [x] **Firewall rule installer** for the hub port: idempotent netsh
+  rule (delete+add, port in the rule name so a listen-address change
+  replaces cleanly) via the one-shot `-install-firewall` server flag
+  (scriptable from GPO/WinRM/elevated shells) or the admin panel's
+  "Firewall rule…" button (`POST /admin/api/firewall`, audited). Size: S.
 - [x] **Controller auto-reconnect**: on a signaling drop (or an offer
   that never opens) the controller rebuilds the connection and
   re-offers with the transport that was live — a relay session goes

@@ -97,6 +97,11 @@ M6 stretch → M7 Android host agent ([ADR-006](docs/adr/ADR-006-m7-android.md))
   in-flight request per device), polled only while the list is open and
   the tab is visible. Per-device toggle in the row menu; the agent's
   `-previews` flag is the hard kill switch.
+- **Firewall rule installer**: one command opens the hub port in the
+  Windows Firewall — `openrelay-server -install-firewall` (elevated,
+  idempotent, scriptable from GPO/WinRM) or the admin panel's
+  "Firewall rule…" button. The rule name carries the port, so a later
+  listen-address change replaces it cleanly.
 - **Signaling protocol v1** (ADR-001): JSON envelopes over WebSocket,
   `hello/welcome/offer/answer/ice/bye/ctrl/error`, opaque relay of SDP/ICE,
   reconnect-replaces-session semantics.
