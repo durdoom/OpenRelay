@@ -8,13 +8,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/skip2/go-qrcode"
 
 	"openrelay/internal/httpapi"
 	"openrelay/internal/ratelimit"
@@ -23,6 +28,9 @@ import (
 	"openrelay/internal/store"
 	"openrelay/internal/wol"
 )
+
+// adminNameRe bounds the admin username chosen at setup.
+var adminNameRe = regexp.MustCompile(`^[a-zA-Z0-9_.-]{3,32}$`)
 
 // HubView is what the admin plane needs from the signaling hub: online
 // flags for the devices table, kicks for the revocation and session
@@ -74,6 +82,40 @@ type Server struct {
 	wake   wol.Waker
 	deploy Deployer
 	hubURL string
+
+	// mu guards user and secret: the first-run setup swaps both when
+	// the account is confirmed, and every auth check reads them.
+	mu   sync.RWMutex
+	user *store.AdminUser // nil until the first-run setup creates it
+
+	// mode at startup: "setup" (fresh data dir — the web wizard must
+	// run), "legacy" (pre-account data dir: code-only login keeps
+	// working), "password" (an admin account exists).
+	mode string
+}
+
+// Mode reports the startup auth mode: "setup", "legacy" or "password".
+func (s *Server) Mode() string { return s.mode }
+
+// authMode is the login-protocol variant in force.
+func (s *Server) authMode() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.user != nil {
+		return "password"
+	}
+	if s.secret != "" {
+		return "legacy"
+	}
+	return "setup"
+}
+
+// signingKey returns the current cookie/token HMAC key ("" in setup
+// mode: nothing signs until an admin exists).
+func (s *Server) signingKey() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.secret
 }
 
 // New resolves (or creates) the TOTP secret and returns the admin server.
@@ -97,59 +139,101 @@ func New(ctx context.Context, d Deps) (*Server, bool, error) {
 	if s.limit == nil {
 		s.limit = ratelimit.New(5, 5, nil)
 	}
+	// An existing admin account is authoritative.
+	u, err := d.Store.AdminAccount(ctx)
+	switch {
+	case err == nil:
+		s.user = u
+		if u.TOTPOn {
+			s.secret = u.TOTPSecret
+			s.mode = "password"
+		} else {
+			// Enrollment interrupted mid-wizard: the setup flow resumes
+			// at the QR step; nothing signs until it completes.
+			s.mode = "setup"
+		}
+		return s, false, nil
+	case !errors.Is(err, store.ErrNotFound):
+		return nil, false, fmt.Errorf("admin account: %w", err)
+	}
+	// Pre-account deployments keep their meta TOTP secret (cookie HMAC
+	// key + controller-token key). Created only by OLD versions — this
+	// build never generates it, so created=true means an old data dir.
 	secret, err := d.Store.MetaGet(ctx, "admin_totp_secret")
 	created := false
-	if err != nil {
-		secret, err = GenerateSecret()
-		if err != nil {
-			return nil, false, fmt.Errorf("totp secret: %w", err)
-		}
-		if err := d.Store.MetaSet(ctx, "admin_totp_secret", secret); err != nil {
-			return nil, false, fmt.Errorf("persist totp secret: %w", err)
-		}
-		created = true
-		d.Log.Warn("ADMIN TOTP SECRET CREATED вЂ” scan the enrollment QR printed above with your authenticator NOW; this line is logged once",
-			"provisioning_uri", ProvisioningURI(secret, "OpenRelay", "admin"))
-		s.audit(ctx, "server", "admin.secret_created", "")
+	if err == nil {
+		s.secret = secret
+		s.mode = "legacy"
+		return s, false, nil
 	}
-	s.secret = secret
+	if !errors.Is(err, store.ErrNotFound) {
+		return nil, false, fmt.Errorf("totp secret: %w", err)
+	}
+	s.mode = "setup"
+	d.Log.Warn("ADMIN SETUP REQUIRED - open /admin/ in the browser and create the admin account (login, password, authenticator)")
 	return s, created, nil
 }
 
-// URI returns the otpauth:// provisioning URI for the admin account.
+// URI returns the otpauth:// provisioning URI for the ACTIVE TOTP
+// secret (the admin account's, or the legacy meta secret).
 func (s *Server) URI() string {
-	return ProvisioningURI(s.secret, "OpenRelay", "admin")
+	return ProvisioningURI(s.signingKey(), "OpenRelay", s.adminLabel())
 }
 
-// VerifyLoginCode checks a TOTP code against the admin secret (the
+// adminLabel is the account name in the provisioning URI: the admin
+// username once an account exists, "admin" otherwise.
+func (s *Server) adminLabel() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.user != nil {
+		return s.user.Username
+	}
+	return "admin"
+}
+
+// VerifyLoginCode checks a TOTP code against the ACTIVE secret (the
 // controller-auth endpoint on the main listener reuses it: the same
 // second factor gates the admin plane and view access).
 func (s *Server) VerifyLoginCode(code string) bool {
-	return VerifyCode(s.secret, code, time.Now())
+	return VerifyCode(s.signingKey(), code, time.Now())
 }
 
 // IssueControllerToken mints a controller access token (view sessions):
-// HMAC-signed with the admin secret, 30-day lifetime.
+// HMAC-signed with the admin secret, 30-day lifetime. Fails in setup
+// mode — nothing signs before the admin exists.
 func (s *Server) IssueControllerToken() (string, error) {
-	return NewControllerToken(s.secret, time.Now())
+	key := s.signingKey()
+	if key == "" {
+		return "", fmt.Errorf("admin setup incomplete")
+	}
+	return NewControllerToken(key, time.Now())
 }
 
 // ValidControllerToken reports whether a controller hello token
-// authenticates.
+// authenticates (false in setup mode).
 func (s *Server) ValidControllerToken(token string) bool {
-	return ValidControllerToken(s.secret, token, time.Now())
+	key := s.signingKey()
+	if key == "" {
+		return false
+	}
+	return ValidControllerToken(key, token, time.Now())
 }
 
 // Authorize reports whether the request may read the controller API on
 // the main listener (device list, stats): either a valid admin session
 // cookie or a valid controller token (ADR-015 — the hub's public
-// surface shows nothing to anonymous readers).
+// surface shows nothing to anonymous readers; setup mode shows nothing
+// to anyone until the admin exists).
 func (s *Server) Authorize(r *http.Request) bool {
+	key := s.signingKey()
+	if key == "" {
+		return false
+	}
 	if tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "); tok != r.Header.Get("Authorization") &&
-		s.ValidControllerToken(tok) {
+		ValidControllerToken(key, tok, time.Now()) {
 		return true
 	}
-	if c, err := r.Cookie("or_admin"); err == nil && ValidSessionCookie(s.secret, c.Value, time.Now()) {
+	if c, err := r.Cookie("or_admin"); err == nil && ValidSessionCookie(key, c.Value, time.Now()) {
 		return true
 	}
 	return false
@@ -159,6 +243,13 @@ func (s *Server) Authorize(r *http.Request) bool {
 // the JSON API under /admin/api/.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /admin/api/bootstrap", s.handleBootstrap)
+	// First-run setup wizard (fresh data dir): create the admin, enroll
+	// the authenticator, confirm — then the normal gate takes over.
+	mux.HandleFunc("POST /admin/api/setup", s.handleSetup)
+	mux.HandleFunc("GET /admin/api/setup/enroll", s.handleSetupEnroll)
+	mux.HandleFunc("GET /admin/api/setup/qr.png", s.handleSetupQR)
+	mux.HandleFunc("POST /admin/api/setup/confirm", s.handleSetupConfirm)
 	mux.HandleFunc("POST /admin/api/login", s.handleLogin)
 	mux.HandleFunc("POST /admin/api/logout", s.auth(s.handleLogout))
 	mux.HandleFunc("GET /admin/api/session", s.auth(s.handleSessionProbe))
@@ -194,8 +285,9 @@ func (s *Server) Handler() http.Handler {
 // auth wraps a handler with the signed-cookie check.
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		key := s.signingKey()
 		c, err := r.Cookie("or_admin")
-		if err != nil || !ValidSessionCookie(s.secret, c.Value, time.Now()) {
+		if key == "" || err != nil || !ValidSessionCookie(key, c.Value, time.Now()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
@@ -235,22 +327,50 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
 		Code     string `json:"code"`
 		Remember bool   `json:"remember"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
-		!VerifyCode(s.secret, body.Code, time.Now()) {
-		s.audit(r.Context(), "admin-failed", "admin.login_failed", "bad TOTP code")
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid code"})
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		s.audit(r.Context(), "admin-failed", "admin.login_failed", "bad payload")
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad payload"})
 		return
 	}
+	details := ""
+	switch s.authMode() {
+	case "setup":
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "setup required: open /admin/ to create the admin account"})
+		return
+	case "password":
+		// Login + password + TOTP: the full factor set.
+		u := s.userSnapshot()
+		if u == nil || body.Username == "" || body.Password == "" ||
+			body.Username != u.Username || !VerifyPassword(u.PasswordHash, body.Password) {
+			s.audit(r.Context(), "admin-failed", "admin.login_failed", "bad credentials")
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
+			return
+		}
+		if !VerifyCode(u.TOTPSecret, body.Code, time.Now()) {
+			s.audit(r.Context(), "admin-failed", "admin.login_failed", "bad TOTP code")
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid code"})
+			return
+		}
+		details = "password+totp ok"
+	default: // legacy: code-only login (pre-account data dirs)
+		if !VerifyCode(s.signingKey(), body.Code, time.Now()) {
+			s.audit(r.Context(), "admin-failed", "admin.login_failed", "bad TOTP code")
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid code"})
+			return
+		}
+		details = "totp ok"
+	}
 	ttl := SessionCookieTTL
-	details := "totp ok"
 	if body.Remember {
 		ttl = TrustedCookieTTL
-		details = "totp ok (trusted browser, 30d)"
+		details += " (trusted browser, 30d)"
 	}
-	val, err := NewSessionCookieTTL(s.secret, time.Now(), ttl)
+	val, err := NewSessionCookieTTL(s.signingKey(), time.Now(), ttl)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "cookie"})
 		return
@@ -266,6 +386,192 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Secure: r.TLS != nil,
 	})
 	s.audit(r.Context(), "admin", "admin.login", details)
+	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": true})
+}
+
+// userSnapshot returns a copy of the account row (nil in setup mode).
+func (s *Server) userSnapshot() *store.AdminUser {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.user == nil {
+		return nil
+	}
+	u := *s.user
+	return &u
+}
+
+// bootstrap tells the login page which gate to render. Safe to expose:
+// it reveals only whether the hub is fresh, plus the account username
+// ONCE an authenticated cookie is present (the profile line).
+func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
+	mode := s.authMode()
+	out := map[string]string{"mode": mode}
+	// Unauthenticated responses never carry the username.
+	if key := s.signingKey(); key != "" {
+		if c, err := r.Cookie("or_admin"); err == nil && ValidSessionCookie(key, c.Value, time.Now()) {
+			if u := s.userSnapshot(); u != nil {
+				out["user"] = u.Username
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// rateLimited wraps the per-IP budget for the unauthenticated setup
+// endpoints (a fresh hub's wizard is public until completed).
+func (s *Server) rateLimited(w http.ResponseWriter, r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if !s.limit.Allow(host) {
+		w.Header().Set("Retry-After", "30")
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limited"})
+		return false
+	}
+	return true
+}
+
+// handleSetup creates the admin account (first run only): login +
+// password + a generated TOTP secret awaiting enrollment. The response
+// carries the secret and provisioning URI for the QR step.
+func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
+	if !s.rateLimited(w, r) {
+		return
+	}
+	if s.authMode() != "setup" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "admin already exists"})
+		return
+	}
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad payload"})
+		return
+	}
+	if !adminNameRe.MatchString(body.Username) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "username must be 3-32 characters: letters, digits, . _ -"})
+		return
+	}
+	if len(body.Password) < 8 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": errShortPassword.Error()})
+		return
+	}
+	hash, err := HashPassword(body.Password)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "hash failed"})
+		return
+	}
+	secret, err := GenerateSecret()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "secret generation failed"})
+		return
+	}
+	u := store.AdminUser{Username: body.Username, PasswordHash: hash, TOTPSecret: secret}
+	if err := s.store.AdminAccountCreate(r.Context(), u); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "admin already exists"})
+		return
+	}
+	s.mu.Lock()
+	s.user = &u
+	s.mu.Unlock()
+	s.audit(r.Context(), "setup", "admin.account_created", "user "+u.Username)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"secret": secret,
+		"uri":    ProvisioningURI(secret, "OpenRelay", u.Username),
+	})
+}
+
+// enrollReports whether the wizard's QR step is live: an account
+// exists but the TOTP enrollment is not confirmed yet.
+func (s *Server) enrollReady() bool {
+	u := s.userSnapshot()
+	return u != nil && !u.TOTPOn
+}
+
+// handleSetupEnroll re-serves the enrollment secret and URI (browser
+// reload mid-wizard must not lose the QR). Unrated: a GET cannot create
+// or confirm anything, and the boot probe fires on every wizard load —
+// the per-IP budget is reserved for the mutating POSTs.
+func (s *Server) handleSetupEnroll(w http.ResponseWriter, r *http.Request) {
+	if !s.enrollReady() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "no pending enrollment"})
+		return
+	}
+	u := s.userSnapshot()
+	writeJSON(w, http.StatusOK, map[string]string{
+		"secret": u.TOTPSecret,
+		"uri":    ProvisioningURI(u.TOTPSecret, "OpenRelay", u.Username),
+	})
+}
+
+// handleSetupQR renders the provisioning URI as a PNG for the wizard.
+func (s *Server) handleSetupQR(w http.ResponseWriter, r *http.Request) {
+	if !s.enrollReady() {
+		http.NotFound(w, r)
+		return
+	}
+	u := s.userSnapshot()
+	png, err := qrcode.New(ProvisioningURI(u.TOTPSecret, "OpenRelay", u.Username), qrcode.Medium)
+	if err != nil {
+		http.Error(w, "qr render failed", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	out, err := png.PNG(256)
+	if err != nil {
+		http.Error(w, "png encode failed", http.StatusInternalServerError)
+		return
+	}
+	_, _ = w.Write(out)
+}
+
+// handleSetupConfirm verifies the first TOTP code: from here the
+// account is live, the wizard issues a session cookie directly.
+func (s *Server) handleSetupConfirm(w http.ResponseWriter, r *http.Request) {
+	if !s.rateLimited(w, r) {
+		return
+	}
+	if !s.enrollReady() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "no pending enrollment"})
+		return
+	}
+	var body struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad payload"})
+		return
+	}
+	u := s.userSnapshot()
+	if !VerifyCode(u.TOTPSecret, body.Code, time.Now()) {
+		s.audit(r.Context(), "admin-failed", "admin.enroll_failed", "bad TOTP code")
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid code"})
+		return
+	}
+	if err := s.store.AdminAccountConfirmTOTP(r.Context()); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "confirm failed"})
+		return
+	}
+	s.mu.Lock()
+	s.user.TOTPOn = true
+	s.secret = s.user.TOTPSecret
+	s.mode = "password"
+	s.mu.Unlock()
+	val, err := NewSessionCookieTTL(s.secret, time.Now(), SessionCookieTTL)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "cookie"})
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: "or_admin", Value: val, Path: "/admin",
+		MaxAge: int(SessionCookieTTL.Seconds()), HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil,
+	})
+	s.audit(r.Context(), "admin", "admin.enrolled", "user "+u.Username)
 	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": true})
 }
 

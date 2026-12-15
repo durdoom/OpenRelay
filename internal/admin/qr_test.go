@@ -47,18 +47,28 @@ func TestRenderQREmpty(t *testing.T) {
 
 // TestPrintOnboarding proves the enrollment sheet contains both the QR and
 // the manual-entry URI, and stays inside a sane size for one terminal page.
+// Onboarding printing applies to legacy data dirs (pre-account secrets);
+// fresh dirs go through the web setup instead, so the secret is seeded
+// here the way an old version would have left it.
 func TestPrintOnboarding(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	secret := "JBSWY3DPEHPK3PXP"
+	if err := st.MetaSet(context.Background(), "admin_totp_secret", secret); err != nil {
+		t.Fatal(err)
+	}
 	srv, created, err := New(context.Background(), Deps{Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !created {
-		t.Fatal("fresh store should create the secret")
+	if created {
+		t.Fatal("legacy secret must not be regenerated")
+	}
+	if srv.Mode() != "legacy" {
+		t.Fatalf("mode %q, want legacy", srv.Mode())
 	}
 	var buf bytes.Buffer
 	if err := srv.PrintOnboarding(&buf); err != nil {
@@ -75,9 +85,12 @@ func TestPrintOnboarding(t *testing.T) {
 		t.Fatal("onboarding sheet lacks the re-print hint")
 	}
 	// The secret must never appear outside the URI (it is part of it).
-	secret, err := st.MetaGet(context.Background(), "admin_totp_secret")
+	stored, err := st.MetaGet(context.Background(), "admin_totp_secret")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if stored != secret {
+		t.Fatalf("meta secret drifted: %q", stored)
 	}
 	if strings.Count(out, secret) != 1 {
 		t.Fatalf("secret appears %d times, want exactly once inside the URI", strings.Count(out, secret))

@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"openrelay/internal/ratelimit"
 	"openrelay/internal/store"
 )
 
@@ -22,21 +24,69 @@ func testServer(t *testing.T) (*httptest.Server, *store.Store, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	srv, created, err := New(context.Background(), Deps{Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !created {
-		t.Fatal("fresh store should create the TOTP secret")
-	}
-	// The fresh secret was logged; pull it from the store to compute codes.
-	secret, err := st.MetaGet(context.Background(), "admin_totp_secret")
+	// Generous login budget: only TestLoginRateLimit exercises the
+	// 5/min limiter, with its own server.
+	srv, _, err := New(context.Background(), Deps{
+		Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		LoginLimit: ratelimit.New(1000, 1000, nil),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
+	secret, _ := setupAdmin(t, ts)
 	return ts, st, secret
+}
+
+// setupAdmin walks the first-run wizard over HTTP: creates the admin
+// account and confirms the TOTP enrollment. Returns the account's
+// secret and the signed-in response (carrying or_admin).
+func setupAdmin(t *testing.T, ts *httptest.Server) (string, *http.Response) {
+	t.Helper()
+	resp, err := http.Post(ts.URL+"/admin/api/setup", "application/json",
+		strings.NewReader(`{"username":"admin","password":"test-password-1"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("setup: %d body %s", resp.StatusCode, b)
+	}
+	var out struct {
+		Secret string `json:"secret"`
+		URI    string `json:"uri"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Secret == "" || !strings.HasPrefix(out.URI, "otpauth://totp/") {
+		t.Fatalf("bad enrollment payload: %+v", out)
+	}
+	conf, err := http.Post(ts.URL+"/admin/api/setup/confirm", "application/json",
+		strings.NewReader(`{"code":"`+codeFor(t, out.Secret, time.Now())+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conf.Body.Close() })
+	if conf.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(conf.Body)
+		t.Fatalf("confirm: %d body %s", conf.StatusCode, b)
+	}
+	return out.Secret, conf
+}
+
+// loginPassword posts the full credential set (the password gate).
+func loginPassword(t *testing.T, ts *httptest.Server, user, pass, code string) *http.Response {
+	t.Helper()
+	body := fmt.Sprintf(`{"username":%q,"password":%q,"code":%q}`, user, pass, code)
+	resp, err := http.Post(ts.URL+"/admin/api/login", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	return resp
 }
 
 func codeFor(t *testing.T, secret string, at time.Time) string {
@@ -46,18 +96,6 @@ func codeFor(t *testing.T, secret string, at time.Time) string {
 		t.Fatal(err)
 	}
 	return c
-}
-
-// login posts a code and returns the client (with cookie on success).
-func login(t *testing.T, ts *httptest.Server, code string) *http.Response {
-	t.Helper()
-	resp, err := http.Post(ts.URL+"/admin/api/login", "application/json",
-		strings.NewReader(`{"code":"`+code+`"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = resp.Body.Close() })
-	return resp
 }
 
 func getWithCookie(t *testing.T, ts *httptest.Server, path string, resp *http.Response) (*http.Response, []byte) {
@@ -86,15 +124,22 @@ func TestLoginFlow(t *testing.T) {
 	ts, _, secret := testServer(t)
 	now := time.Now()
 
-	// Bad code → 401.
-	if r := login(t, ts, "000000"); r.StatusCode != http.StatusUnauthorized {
+	// Wrong password with a valid code → 401; right password with a bad
+	// code → 401 (the TOTP gate never leaks which factor failed).
+	if r := loginPassword(t, ts, "admin", "wrong-password", codeFor(t, secret, now)); r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong password: %d", r.StatusCode)
+	}
+	if r := loginPassword(t, ts, "admin", "test-password-1", "000000"); r.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("bad code: %d", r.StatusCode)
 	}
-	// Good code → 200 + cookie.
-	good := codeFor(t, secret, now)
-	resp := login(t, ts, good)
+	if r := loginPassword(t, ts, "nobody", "test-password-1", codeFor(t, secret, now)); r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong user: %d", r.StatusCode)
+	}
+
+	// Everything right → 200 + cookie.
+	resp := loginPassword(t, ts, "admin", "test-password-1", codeFor(t, secret, now))
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("good code: %d", resp.StatusCode)
+		t.Fatalf("good login: %d", resp.StatusCode)
 	}
 	if len(resp.Cookies()) != 1 || resp.Cookies()[0].Value == "" {
 		t.Fatal("login must set the session cookie")
@@ -161,7 +206,7 @@ func TestDeviceManagement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resp := login(t, ts, codeFor(t, secret, time.Now()))
+	resp := loginPassword(t, ts, "admin", "test-password-1", codeFor(t, secret, time.Now()))
 
 	// Devices list carries the fingerprint.
 	r, body := getWithCookie(t, ts, "/admin/api/devices", resp)
@@ -237,15 +282,28 @@ func TestDeviceManagement(t *testing.T) {
 }
 
 func TestLoginRateLimit(t *testing.T) {
-	ts, _, _ := testServer(t)
-	// Limit is 5/min burst 5 per IP: the 6th attempt is 429.
-	for i := 0; i < 5; i++ {
-		if r := login(t, ts, "000000"); r.StatusCode != http.StatusUnauthorized {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	// The default 5/min burst-5 budget, unlike testServer's generous one.
+	srv, _, err := New(context.Background(), Deps{Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	setupAdmin(t, ts) // spends 2 of the 5 tokens
+	// Limit is 5/min burst 5 per IP: the 4th login attempt (7th token
+	// overall) is 429.
+	for i := 0; i < 3; i++ {
+		if r := loginPassword(t, ts, "admin", "wrong-password", "000000"); r.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("attempt %d: %d", i+1, r.StatusCode)
 		}
 	}
-	if r := login(t, ts, "000000"); r.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("6th attempt: %d, want 429", r.StatusCode)
+	if r := loginPassword(t, ts, "admin", "wrong-password", "000000"); r.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("4th attempt: %d, want 429", r.StatusCode)
 	}
 }
 

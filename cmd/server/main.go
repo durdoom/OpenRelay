@@ -134,15 +134,17 @@ func run() error {
 		}
 	})
 
-	// Admin plane (ADR-008): the TOTP secret is resolved on every start —
-	// created (with a QR enrollment sheet printed exactly once) on first
-	// run, re-printed on demand via -admin-qr. The plane lives under the
-	// main listener at /admin/ (TOTP-gated); the dedicated -admin-addr
+	// Admin plane (ADR-008 + first-run setup): a fresh data dir lands in
+	// setup mode — no secret exists, the web wizard at /admin/ creates
+	// the admin account (login, password, TOTP enrollment). Data dirs
+	// from pre-account versions keep code-only login ("legacy"); -admin-qr
+	// prints the active enrollment sheet on demand. The plane lives under
+	// the main listener at /admin/ (auth-gated); the dedicated -admin-addr
 	// listener stays available for operators who want it isolated.
 	// HubURL is how the TARGET hosts reach this hub (LAN IP or domain) —
 	// it lands inside the remote-deploy install script (ADR-014) and must
 	// never be a loopback address.
-	adminSrv, adminCreated, err := admin.New(context.Background(), admin.Deps{
+	adminSrv, _, err := admin.New(context.Background(), admin.Deps{
 		Store: st, Log: log, Hub: hub, HubURL: advertisedHubURL(cfg),
 	})
 	if err != nil {
@@ -151,12 +153,12 @@ func run() error {
 	// Controller access (ADR-012): the admin secret also mints/verifies
 	// the controller tokens that replace the per-device view password.
 	hub.SetControllerTokenVerifier(adminSrv.ValidControllerToken)
-	if adminCreated || *adminQR {
-		if err := adminSrv.PrintOnboarding(os.Stdout); err != nil {
+	if *adminQR {
+		if adminSrv.Mode() == "setup" {
+			log.Warn("-admin-qr: setup incomplete - open /admin/ in the browser and create the admin account first")
+		} else if err := adminSrv.PrintOnboarding(os.Stdout); err != nil {
 			log.Warn("admin enrollment QR render failed", "err", err)
 		}
-	}
-	if *adminQR {
 		return nil
 	}
 	var adminHTTP *http.Server

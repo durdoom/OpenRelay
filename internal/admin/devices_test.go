@@ -74,27 +74,15 @@ func newTestServerWake(t *testing.T, hub *fakeHub, wake wol.Waker) (*httptest.Se
 	}
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	secret, err := st.MetaGet(context.Background(), "admin_totp_secret")
-	if err != nil {
-		t.Fatal(err)
-	}
-	loginBody := `{"code":"` + codeFor(t, secret, time.Now()) + `","remember":false}`
-	resp, err := http.Post(ts.URL+"/admin/api/login", "application/json", strings.NewReader(loginBody))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = resp.Body.Close() })
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("login: %d", resp.StatusCode)
-	}
+	_, authed := setupAdmin(t, ts)
 	var cookie *http.Cookie
-	for _, c := range resp.Cookies() {
+	for _, c := range authed.Cookies() {
 		if c.Name == "or_admin" {
 			cookie = c
 		}
 	}
 	if cookie == nil {
-		t.Fatal("login did not set or_admin")
+		t.Fatal("setup confirm did not set or_admin")
 	}
 	base, err := http.NewRequest("GET", ts.URL, nil)
 	if err != nil {

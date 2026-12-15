@@ -53,12 +53,10 @@ func TestLoginRemember(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 
-	secret, err := st.MetaGet(context.Background(), "admin_totp_secret")
-	if err != nil {
-		t.Fatal(err)
-	}
+	secret, _ := setupAdmin(t, ts)
 	post := func(body string) []*http.Cookie {
 		t.Helper()
+		body = strings.Replace(body, `"code":`, `"username":"admin","password":"test-password-1","code":`, 1)
 		resp, err := http.Post(ts.URL+"/admin/api/login", "application/json", strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)

@@ -10,9 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strings"
 	"testing"
-	"time"
 
 	"openrelay/internal/store"
 )
@@ -30,10 +28,9 @@ func TestServerAuthorize(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 
-	secret, err := st.MetaGet(context.Background(), "admin_totp_secret")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The wizard runs first: the controller-token and cookie paths below
+	// need the account's secret.
+	_, setupResp := setupAdmin(t, ts)
 
 	// Anonymous: neither cookie nor token — nothing passes.
 	req, _ := http.NewRequest("GET", ts.URL+"/admin/api/devices", nil)
@@ -66,19 +63,9 @@ func TestServerAuthorize(t *testing.T) {
 		t.Fatal("forged controller token must not authorize")
 	}
 
-	// Admin session cookie authorizes.
-	code := codeFor(t, secret, time.Now())
-	loginResp, err := http.Post(ts.URL+"/admin/api/login", "application/json",
-		strings.NewReader(`{"code":"`+code+`"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = loginResp.Body.Close() }()
-	if loginResp.StatusCode != http.StatusOK {
-		t.Fatalf("login status %d", loginResp.StatusCode)
-	}
+	// Admin session cookie authorizes (the setup wizard's session).
 	var cookie *http.Cookie
-	for _, c := range loginResp.Cookies() {
+	for _, c := range setupResp.Cookies() {
 		if c.Name == "or_admin" {
 			cookie = c
 		}

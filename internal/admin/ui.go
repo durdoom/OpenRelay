@@ -107,6 +107,13 @@ const uiHTML = `<!doctype html>
   .card p{color:var(--mut);font-size:13px;margin:10px 0 18px}
   .card input[type=text]{width:100%;background:#0f2836;border:1px solid var(--line);border-radius:9px;padding:12px;font-size:20px;letter-spacing:.35em;text-align:center;color:var(--text);outline:none}
   .card input[type=text]:focus{border-color:var(--teal2)}
+  .card input[type=password],.card #su-user{width:100%;background:#0f2836;border:1px solid var(--line);border-radius:9px;padding:11px 13px;font-size:14.5px;letter-spacing:normal;text-align:left;color:var(--text);outline:none;margin-top:8px}
+  .card input[type=password]:focus,.card #su-user:focus,.card #su-code:focus{border-color:var(--teal2)}
+  .card #user{width:100%;background:#0f2836;border:1px solid var(--line);border-radius:9px;padding:11px 13px;font-size:14.5px;text-align:left;color:var(--text);outline:none}
+  .card #pass{width:100%;background:#0f2836;border:1px solid var(--line);border-radius:9px;padding:11px 13px;font-size:14.5px;text-align:left;color:var(--text);outline:none;margin-top:8px}
+  .card #code{margin-top:8px}
+  .surow{margin-top:8px}
+  .secret{margin:10px auto 2px;font-family:Consolas,monospace;font-size:12px;color:#9fd8d0;letter-spacing:.12em;word-break:break-all}
   .signin{width:100%;margin-top:14px;background:linear-gradient(180deg,#2dd4bf,#14b8a6);color:#04272b;font-weight:800;border:none;border-radius:9px;padding:12px;font-size:15px;cursor:pointer}
   .card label{display:flex;gap:8px;align-items:center;justify-content:center;color:var(--mut);font-size:13px;margin-top:14px;cursor:pointer}
   .hint{margin-top:18px;padding-top:14px;border-top:1px dashed var(--line);color:#5f7c96;font-size:12px;line-height:1.5}
@@ -147,12 +154,44 @@ const uiHTML = `<!doctype html>
   <div class="card">
     <div class="logo">OR</div>
     <h1>OpenRelay admin</h1>
-    <p>Enter the 6-digit code from your authenticator app.</p>
-    <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="&bull;&bull;&bull;&bull;&bull;&bull;">
-    <button class="signin" onclick="login()">Sign in</button>
-    <label><input type="checkbox" id="remember" checked> Remember this browser for 30 days</label>
+
+    <!-- setup wizard (fresh data dir): create the account, enroll the
+         authenticator, confirm with a first code. -->
+    <div id="su1" hidden>
+      <p>First run here — create the admin account.</p>
+      <div class="surow"><input id="su-user" type="text" autocomplete="username" placeholder="admin login" maxlength="32"></div>
+      <div class="surow"><input id="su-pass" type="password" autocomplete="new-password" placeholder="password (8+ characters)"></div>
+      <div class="surow"><input id="su-pass2" type="password" autocomplete="new-password" placeholder="repeat password"></div>
+      <button class="signin" onclick="setupCreate()">Create account</button>
+    </div>
+    <div id="su2" hidden>
+      <p>Scan the QR with your authenticator app, then enter the 6-digit code.</p>
+      <img id="su-qr" alt="TOTP enrollment QR" width="192" height="192">
+      <div id="su-secret" class="secret"></div>
+      <input id="su-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="&bull;&bull;&bull;&bull;&bull;&bull;">
+      <button class="signin" onclick="setupConfirm()">Confirm &amp; sign in</button>
+    </div>
+
+    <!-- password gate (an admin account exists) -->
+    <div id="pw" hidden>
+      <input id="user" type="text" autocomplete="username" placeholder="admin login">
+      <input id="pass" type="password" autocomplete="current-password" placeholder="password">
+      <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="&bull;&bull;&bull;&bull;&bull;&bull;">
+      <button class="signin" onclick="login()">Sign in</button>
+      <label><input type="checkbox" id="remember" checked> Remember this browser for 30 days</label>
+    </div>
+
+    <!-- legacy gate (pre-account data dir): code-only -->
+    <div id="lg" hidden>
+      <p>Enter the 6-digit code from your authenticator app.</p>
+      <input id="code-l" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="&bull;&bull;&bull;&bull;&bull;&bull;">
+      <button class="signin" onclick="loginLegacy()">Sign in</button>
+      <label><input type="checkbox" id="remember-l" checked> Remember this browser for 30 days</label>
+    </div>
+
     <p id="msg" class="err"></p>
-    <div class="hint">First time here? Run<br><code>openrelay-server -admin-qr</code><br>and scan the enrollment QR with your authenticator.</div>
+    <div class="hint" id="hint-setup" hidden>Keep this page private until the setup completes — anyone who reaches it first can create the admin account.</div>
+    <div class="hint" id="hint-legacy" hidden>First time here? Run<br><code>openrelay-server -admin-qr</code><br>and scan the enrollment QR with your authenticator.</div>
   </div>
 </div>
 
@@ -292,23 +331,78 @@ function esc(s) {
 
 async function api(path, opts) {
   const r = await fetch('/admin/api/' + path, Object.assign({headers: {'Content-Type': 'application/json'}}, opts));
-  if (r.status === 401 && path !== 'login') { showLogin(); throw new Error('unauthorized'); }
+  if (r.status === 401 && path !== 'login' && !path.startsWith('setup')) { showGate(); throw new Error('unauthorized'); }
   if (!r.ok) throw new Error((await r.json()).error || r.status);
   return r.json();
 }
-function showLogin() { $('login').hidden = false; $('app').hidden = true; }
+function gate(id) {
+  for (const g of ['su1', 'su2', 'pw', 'lg']) $(g).hidden = g !== id;
+  $('login').hidden = false; $('app').hidden = true;
+}
+function showGate() { gate('pw'); }
 
 async function login() {
   try {
-    await api('login', {method: 'POST', body: JSON.stringify({code: $('code').value, remember: $('remember').checked})});
-    $('code').value = ''; $('msg').textContent = '';
+    await api('login', {method: 'POST', body: JSON.stringify({username: $('user').value, password: $('pass').value, code: $('code').value, remember: $('remember').checked})});
+    $('pass').value = ''; $('code').value = ''; $('msg').textContent = '';
     await boot();
   } catch (e) { $('msg').textContent = e.message; }
 }
-async function logout() { try { await api('logout', {method: 'POST'}); } catch (e) {} showLogin(); }
+async function loginLegacy() {
+  try {
+    await api('login', {method: 'POST', body: JSON.stringify({code: $('code-l').value, remember: $('remember-l').checked})});
+    $('code-l').value = ''; $('msg').textContent = '';
+    await boot();
+  } catch (e) { $('msg').textContent = e.message; }
+}
+
+/* ---- first-run setup wizard ---- */
+async function setupCreate() {
+  try {
+    if ($('su-pass').value !== $('su-pass2').value) throw new Error('passwords do not match');
+    await api('setup', {method: 'POST', body: JSON.stringify({username: $('su-user').value.trim(), password: $('su-pass').value})});
+    await setupQR();
+  } catch (e) { $('msg').textContent = e.message; }
+}
+async function setupQR() {
+  try {
+    const en = await api('setup/enroll');
+    $('su-secret').textContent = en.secret.replace(/(.{4})/g, '$1 ').trim();
+    $('su-qr').src = '/admin/api/setup/qr.png?ts=' + Date.now();
+    gate('su2');
+  } catch (e) { $('msg').textContent = e.message; }
+}
+async function setupConfirm() {
+  try {
+    await api('setup/confirm', {method: 'POST', body: JSON.stringify({code: $('su-code').value})});
+    $('su-code').value = ''; $('msg').textContent = '';
+    await boot();
+  } catch (e) { $('msg').textContent = e.message; }
+}
+async function logout() { try { await api('logout', {method: 'POST'}); } catch (e) {} showGate(); }
 
 async function boot() {
-  try { var s = await api('session'); } catch (e) { return showLogin(); }
+  // Which gate? setup (fresh dir), legacy (code-only data dir), or the
+  // password login — then try the session cookie.
+  let b = null;
+  try { b = await api('bootstrap'); } catch (e) { return gate('pw'); }
+  if (b.mode === 'setup') {
+    // An interrupted enrollment (server restarted mid-wizard) resumes
+    // at the QR step.
+    let pending = false;
+    try { await api('setup/enroll'); pending = true; } catch (e) {}
+    if (pending) await setupQR();
+    else gate('su1');
+    $('hint-setup').hidden = false;
+    return;
+  }
+  if (b.mode === 'legacy') {
+    gate('lg');
+    $('hint-legacy').hidden = false;
+    return;
+  }
+  gate('pw');
+  try { var s = await api('session'); } catch (e) { return; }
   $('login').hidden = true; $('app').hidden = false;
   $('foot-controllers').innerHTML = s.controllers != null
     ? '<b>' + s.controllers + ' controller(s) connected</b>' : '';

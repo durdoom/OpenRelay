@@ -55,27 +55,22 @@ func newDeployTestServer(t *testing.T, dep Deployer, hubURL string) (*httptest.S
 	return ts, st
 }
 
-func deployReq(t *testing.T, ts *httptest.Server, st *store.Store, body string) (int, string) {
+// deployAuth walks the first-run wizard once and returns the session
+// cookie for the deploy requests (setup runs exactly once per server).
+func deployAuth(t *testing.T, ts *httptest.Server) *http.Cookie {
 	t.Helper()
-	secret, err := st.MetaGet(context.Background(), "admin_totp_secret")
-	if err != nil {
-		t.Fatal(err)
-	}
-	loginBody := `{"code":"` + codeFor(t, secret, time.Now()) + `","remember":false}`
-	resp, err := http.Post(ts.URL+"/admin/api/login", "application/json", strings.NewReader(loginBody))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cookie := (*http.Cookie)(nil)
-	for _, c := range resp.Cookies() {
+	_, authed := setupAdmin(t, ts)
+	for _, c := range authed.Cookies() {
 		if c.Name == "or_admin" {
-			cookie = c
+			return c
 		}
 	}
-	_ = resp.Body.Close()
-	if cookie == nil {
-		t.Fatal("login did not set or_admin")
-	}
+	t.Fatal("setup confirm did not set or_admin")
+	return nil
+}
+
+func deployReq(t *testing.T, ts *httptest.Server, cookie *http.Cookie, body string) (int, string) {
+	t.Helper()
 	req, err := http.NewRequest("POST", ts.URL+"/admin/api/deploy", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -92,8 +87,9 @@ func deployReq(t *testing.T, ts *httptest.Server, st *store.Store, body string) 
 
 func TestDeployEndpoint(t *testing.T) {
 	dep := &fakeDeployer{steps: okSteps()}
-	ts, st := newDeployTestServer(t, dep, "http://192.168.1.10:8080")
-	status, body := deployReq(t, ts, st, `{"host":"PC-01","user":"PC-01\\admin","pass":"pw"}`)
+	ts, _ := newDeployTestServer(t, dep, "http://192.168.1.10:8080")
+	cookie := deployAuth(t, ts)
+	status, body := deployReq(t, ts, cookie, `{"host":"PC-01","user":"PC-01\\admin","pass":"pw"}`)
 	if status != http.StatusOK {
 		t.Fatalf("status %d body %s", status, body)
 	}
@@ -115,8 +111,9 @@ func TestDeployEndpointFailureSteps(t *testing.T) {
 	dep := &fakeDeployer{steps: []remotedeploy.Step{
 		{Name: "winrm", OK: false, Detail: "connection refused"},
 	}}
-	ts, st := newDeployTestServer(t, dep, "http://192.168.1.10:8080")
-	status, body := deployReq(t, ts, st, `{"host":"PC-02","user":"admin","pass":"pw"}`)
+	ts, _ := newDeployTestServer(t, dep, "http://192.168.1.10:8080")
+	cookie := deployAuth(t, ts)
+	status, body := deployReq(t, ts, cookie, `{"host":"PC-02","user":"admin","pass":"pw"}`)
 	// A failed deploy is still a 200: the endpoint reports steps and the
 	// operator reads them — the work itself failing IS the result.
 	if status != http.StatusOK || !strings.Contains(body, `"ok":false`) {
@@ -126,14 +123,15 @@ func TestDeployEndpointFailureSteps(t *testing.T) {
 
 func TestDeployEndpointBadInput(t *testing.T) {
 	dep := &fakeDeployer{steps: okSteps()}
-	ts, st := newDeployTestServer(t, dep, "http://192.168.1.10:8080")
+	ts, _ := newDeployTestServer(t, dep, "http://192.168.1.10:8080")
+	cookie := deployAuth(t, ts)
 	for _, body := range []string{
 		`{"host":"","user":"u","pass":"p"}`,
 		`{"host":"h","user":"","pass":"p"}`,
 		`{"host":"h","user":"u","pass":""}`,
 		`not json`,
 	} {
-		status, _ := deployReq(t, ts, st, body)
+		status, _ := deployReq(t, ts, cookie, body)
 		if status != http.StatusBadRequest {
 			t.Fatalf("%s: status %d", body, status)
 		}
@@ -142,8 +140,9 @@ func TestDeployEndpointBadInput(t *testing.T) {
 
 func TestDeployEndpointNoHubURL(t *testing.T) {
 	dep := &fakeDeployer{steps: okSteps()}
-	ts, st := newDeployTestServer(t, dep, "")
-	status, body := deployReq(t, ts, st, `{"host":"h","user":"u","pass":"p"}`)
+	ts, _ := newDeployTestServer(t, dep, "")
+	cookie := deployAuth(t, ts)
+	status, body := deployReq(t, ts, cookie, `{"host":"h","user":"u","pass":"p"}`)
 	if status != http.StatusServiceUnavailable {
 		t.Fatalf("status %d body %s", status, body)
 	}
@@ -198,7 +197,8 @@ func TestDeployReportsDeviceOnline(t *testing.T) {
 	})
 	ts, storeGot := newDeployTestServerHub(t, dep, hub)
 	st = storeGot
-	status, body := deployReq(t, ts, st, `{"host":"PC-01","user":"admin","pass":"pw"}`)
+	cookie := deployAuth(t, ts)
+	status, body := deployReq(t, ts, cookie, `{"host":"PC-01","user":"admin","pass":"pw"}`)
 	if status != http.StatusOK {
 		t.Fatalf("status %d body %s", status, body)
 	}
@@ -214,8 +214,9 @@ func TestDeployDeviceOnlineTimeout(t *testing.T) {
 	shortOnlineWait(t)
 	hub := &fakeHub{online: map[string]bool{}}
 	dep := deployerFunc(func(p remotedeploy.Params) []remotedeploy.Step { return okSteps() })
-	ts, st := newDeployTestServerHub(t, dep, hub)
-	status, body := deployReq(t, ts, st, `{"host":"PC-01","user":"admin","pass":"pw"}`)
+	ts, _ := newDeployTestServerHub(t, dep, hub)
+	cookie := deployAuth(t, ts)
+	status, body := deployReq(t, ts, cookie, `{"host":"PC-01","user":"admin","pass":"pw"}`)
 	if status != http.StatusOK {
 		t.Fatalf("status %d body %s", status, body)
 	}
@@ -237,7 +238,8 @@ func TestDeployRedeployAlreadyOnline(t *testing.T) {
 	if err := st.UpsertDevice(context.Background(), store.Device{ID: "h1", Name: "PC-01", Mode: "managed"}); err != nil {
 		t.Fatal(err)
 	}
-	status, body := deployReq(t, ts, st, `{"host":"PC-01","user":"admin","pass":"pw"}`)
+	cookie := deployAuth(t, ts)
+	status, body := deployReq(t, ts, cookie, `{"host":"PC-01","user":"admin","pass":"pw"}`)
 	if status != http.StatusOK {
 		t.Fatalf("status %d body %s", status, body)
 	}

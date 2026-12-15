@@ -157,6 +157,41 @@ func TestMetaAndAudit(t *testing.T) {
 	}
 }
 
+func TestAdminAccount(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+
+	if _, err := s.AdminAccount(ctx); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("fresh store: %v, want ErrNotFound", err)
+	}
+	u := AdminUser{
+		Username:     "admin",
+		PasswordHash: "argon2id$v=19$m=65536,t=3,p=1$c2FsdA$aGFzaA",
+		TOTPSecret:   "JBSWY3DPEHPK3PXP",
+	}
+	if err := s.AdminAccountCreate(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.AdminAccount(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Username != "admin" || got.PasswordHash != u.PasswordHash || got.TOTPSecret != u.TOTPSecret || got.TOTPOn {
+		t.Fatalf("account roundtrip: %+v", got)
+	}
+	// A second create must fail (setup runs exactly once).
+	if err := s.AdminAccountCreate(ctx, AdminUser{Username: "x", PasswordHash: "h", TOTPSecret: "S"}); err == nil {
+		t.Fatal("second create must fail")
+	}
+	if err := s.AdminAccountConfirmTOTP(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.AdminAccount(ctx)
+	if err != nil || !got.TOTPOn {
+		t.Fatalf("after confirm: %+v err %v", got, err)
+	}
+}
+
 func TestResetDeviceKey(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()

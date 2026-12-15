@@ -154,6 +154,60 @@ func (s *Store) MetaSet(ctx context.Context, key, value string) error {
 	return nil
 }
 
+// AdminUser is the admin-plane account (login + password + TOTP). A
+// single row; TOTPOn false means the first-run enrollment has not been
+// confirmed yet.
+type AdminUser struct {
+	Username     string
+	PasswordHash string
+	TOTPSecret   string
+	TOTPOn       bool
+}
+
+// AdminAccount returns the admin account; ErrNotFound before the
+// first-run setup creates it.
+func (s *Store) AdminAccount(ctx context.Context) (*AdminUser, error) {
+	var u AdminUser
+	var on int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT username, password_hash, totp_secret, totp_on FROM admin_user WHERE id = 1`,
+	).Scan(&u.Username, &u.PasswordHash, &u.TOTPSecret, &on)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("admin account: %w", err)
+	}
+	u.TOTPOn = on != 0
+	return &u, nil
+}
+
+// AdminAccountCreate stores the account created by the first-run setup.
+// It fails if a row already exists — setup runs exactly once.
+func (s *Store) AdminAccountCreate(ctx context.Context, u AdminUser) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO admin_user (id, username, password_hash, totp_secret, totp_on, created_at)
+		VALUES (1, ?, ?, ?, 0, ?)`,
+		u.Username, u.PasswordHash, u.TOTPSecret, nowFunc().Unix())
+	if err != nil {
+		return fmt.Errorf("admin account create: %w", err)
+	}
+	return nil
+}
+
+// AdminAccountConfirmTOTP marks the enrollment confirmed after the
+// first valid code.
+func (s *Store) AdminAccountConfirmTOTP(ctx context.Context) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE admin_user SET totp_on = 1 WHERE id = 1`)
+	if err != nil {
+		return fmt.Errorf("admin confirm totp: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // ResetDeviceKey clears the stored public key so the next host connect
 // re-runs TOFU registration (ADR-008: the recovery path for a compromised
 // or replaced device key).
@@ -247,6 +301,17 @@ var migrations = []string{
 		audios       INTEGER NOT NULL DEFAULT 0
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_sessions_device ON sessions(device_id, id)`,
+	// v5: admin account (login + password + TOTP enrollment state).
+	// One row (id = 1): created by the first-run web setup, confirmed
+	// once the TOTP enrollment code verifies.
+	`CREATE TABLE IF NOT EXISTS admin_user (
+		id            INTEGER PRIMARY KEY CHECK (id = 1),
+		username      TEXT NOT NULL,
+		password_hash TEXT NOT NULL,
+		totp_secret   TEXT NOT NULL,
+		totp_on       INTEGER NOT NULL DEFAULT 0,
+		created_at    INTEGER NOT NULL
+	)`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
