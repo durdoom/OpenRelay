@@ -492,6 +492,15 @@ export function App() {
     recRef.current?.stop(); // finalize + download any in-progress clip
     recRef.current = null;
     setPhase({ kind: "idle" });
+    // The View deep-link has served its purpose: drop ?device= so the
+    // address bar matches the list on screen and a refresh after the
+    // explicit stop lands on the plain list instead of re-dialing the
+    // device the user just disconnected from. replaceState — no reload.
+    const url = new URL(location.href);
+    if (url.searchParams.has("device")) {
+      url.searchParams.delete("device");
+      history.replaceState(null, "", url);
+    }
     setStreamNote(null);
     setControlOn(false);
     setCursor(null);
