@@ -1,6 +1,6 @@
 # OpenRelay Development Roadmap
 
-Last updated: 2026-12-15 (controller auto-reconnect; files+term+audio over relay tunnel complete, ADR-010 amendment 3; deploy verifies device online; docs/HUB.md: ports, TLS/NPM, flags, troubleshooting).
+Last updated: 2026-12-15 (admin active-session panel + session kick; controller auto-reconnect; files+term+audio over relay tunnel complete, ADR-010 amendment 3; deploy verifies device online; docs/HUB.md: ports, TLS/NPM, flags, troubleshooting).
 
 This file is the working backlog. Items move to ADRs when a design
 decision is made, and to commits when shipped. Sizes: S (< day), M
@@ -77,9 +77,15 @@ the motivating ADR-010 case), relay transport:
   GlobalLock for writes). 512 KiB cap, clipboard-error replies,
   browser-side fallbacks for insecure contexts (prompt / copyable
   banner).
-- [ ] **Admin: active sessions panel** — current session per device
-  (p2p/relay, bytes, fps), a kick button (hub forwards `bye` / agent
-  `CloseAll`). Pairs with the new `Manager.ActivePeer()`. Size: M.
+- [x] **Admin: active sessions panel** — the hub infers the current
+  session per device from routing taps (offer starts it; bye,
+  host session-ended or disconnect clears it; relayed media fills the
+  byte counter), the devices table shows a live badge (transport,
+  start time) and an "End session" action: a ctrl kick-session to the
+  agent ends the view session — the viewer gets the standard
+  session-ended notice with the reason and the agent stays connected.
+  Device kick remains the revocation flow (drops the whole
+  connection). Size: M.
 - [ ] **Preview thumbnails** in the device list: agent serves a tiny
   JPEG (240 px, q40) on request, polled only while the list is open;
   privacy toggle per device. Size: M.
