@@ -9,27 +9,45 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"openrelay/internal/signaling"
 	"openrelay/internal/store"
 	"openrelay/internal/wol"
 )
 
 // fakeHub is a scripted HubView: answers come from maps, kicks counted.
 type fakeHub struct {
+	mu          sync.Mutex
 	online      map[string]bool
 	kicked      []string
 	controllers int
+	session     map[string]signaling.SessionInfo
 }
 
 func (f *fakeHub) IsOnline(id string) bool { return f.online[id] }
 func (f *fakeHub) KickDevice(id string) bool {
-	if !f.online[id] {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.kicked = append(f.kicked, id)
+	return f.online[id]
+}
+func (f *fakeHub) KickSession(id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.session[id]; !ok {
 		return false
 	}
-	f.kicked = append(f.kicked, id)
+	delete(f.session, id)
 	return true
+}
+func (f *fakeHub) DeviceSession(id string) (signaling.SessionInfo, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	si, ok := f.session[id]
+	return si, ok
 }
 func (f *fakeHub) OnlineControllers() int { return f.controllers }
 
@@ -155,6 +173,32 @@ func TestDeviceLifecycle(t *testing.T) {
 	// Kick again: now offline → conflict.
 	hub.online["d1"] = false
 	_ = do("POST", "/admin/api/devices/d1/kick", 409)
+	hub.online["d1"] = true
+
+	// No active session: the devices row carries no session field, and
+	// kick-session conflicts.
+	if strings.Contains(string(get("/admin/api/devices", 200)), `"session"`) {
+		t.Fatal("idle device must not carry a session field")
+	}
+	_ = do("POST", "/admin/api/devices/d1/kick-session", 409)
+
+	// An active session shows in the row (controller, transport) and
+	// kick-session ends it once, then conflicts.
+	hub.mu.Lock()
+	hub.session = map[string]signaling.SessionInfo{
+		"d1": {Controller: "c1", Transport: "relay", Started: time.Now(), Bytes: 12345},
+	}
+	hub.mu.Unlock()
+	devs := string(get("/admin/api/devices", 200))
+	if !strings.Contains(devs, `"session":{"controller":"c1","transport":"relay"`) ||
+		!strings.Contains(devs, `"bytes":12345`) {
+		t.Fatalf("session badge missing from devices row: %s", devs)
+	}
+	_ = do("POST", "/admin/api/devices/d1/kick-session", 200)
+	_ = do("POST", "/admin/api/devices/d1/kick-session", 409)
+	if _, ok := hub.DeviceSession("d1"); ok {
+		t.Fatal("kick-session must clear the fake's session")
+	}
 
 	// Delete removes the row and kicks as a side effect.
 	hub.online["d1"] = true
@@ -170,7 +214,7 @@ func TestDeviceLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sawKick, sawDel := false, false
+	sawKick, sawDel, sawKickSession := false, false, false
 	for _, e := range audit {
 		if e.Action == "device.kick" {
 			sawKick = true
@@ -178,9 +222,12 @@ func TestDeviceLifecycle(t *testing.T) {
 		if e.Action == "device.delete" {
 			sawDel = true
 		}
+		if e.Action == "device.kick-session" {
+			sawKickSession = true
+		}
 	}
-	if !sawKick || !sawDel {
-		t.Fatalf("audit missing kick/delete: %+v", audit)
+	if !sawKick || !sawDel || !sawKickSession {
+		t.Fatalf("audit missing kick/kick-session/delete: %+v", audit)
 	}
 }
 

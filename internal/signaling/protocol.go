@@ -330,7 +330,9 @@ type ICESignalPayload struct {
 
 // CtrlPayload carries application-level control events on the relayed ctrl
 // type (ADR-001). Events so far: "session-denied", "session-ended"
-// (host-side lifetime limits: reason "max-duration" or "idle").
+// (host-side lifetime limits: reason "max-duration" or "idle"),
+// "kick-session" (admin → host, ADR-008 flow: end the active view
+// session, keep the agent connected).
 type CtrlPayload struct {
 	Event  string `json:"event"`
 	Reason string `json:"reason,omitempty"`
@@ -340,6 +342,7 @@ type CtrlPayload struct {
 const (
 	CtrlEventSessionDenied = "session-denied"
 	CtrlEventSessionEnded  = "session-ended"
+	CtrlEventKickSession   = "kick-session"
 )
 
 var deviceIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)

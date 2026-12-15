@@ -1143,6 +1143,31 @@ func (m *Manager) ActivePeer() (string, bool) {
 	return m.active.peerID, true
 }
 
+// KickActive ends the current session at the admin's request (ctrl
+// event kick-session): the controller gets the same session-ended
+// notice the lifetime limits use, then the session tears down. The
+// agent stays connected. Reports whether there was a session to end.
+func (m *Manager) KickActive(reason string) bool {
+	m.mu.Lock()
+	act := m.active
+	m.mu.Unlock()
+	if act == nil {
+		return false
+	}
+	// Notify first (outside the lock), then tear down — the same shape
+	// the lifetime-limit watcher uses.
+	_ = act.reply(signaling.TypeCtrl, signaling.CtrlPayload{
+		Event:  signaling.CtrlEventSessionEnded,
+		Reason: reason,
+	})
+	m.mu.Lock()
+	if m.active == act {
+		m.closeLocked("admin kick: " + reason)
+	}
+	m.mu.Unlock()
+	return true
+}
+
 // HandlePeerOffline ends the active relay session when a unicast envelope
 // to its controller bounced (ADR-010). Relay writes succeed all the way
 // to the hub even after the controller vanishes — the async peer-offline

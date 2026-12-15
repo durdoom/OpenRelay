@@ -75,6 +75,7 @@ const uiHTML = `<!doctype html>
   .chip i{width:7px;height:7px;border-radius:50%}
   .chip.on{background:#0d2f22;color:var(--green)}.chip.on i{background:var(--green);box-shadow:0 0 8px var(--green)}
   .chip.off{background:#1c2431;color:var(--mut)}.chip.off i{background:#5c6b7c}
+  .chip.live{background:#2a2110;color:#f5b53f}.chip.live i{background:#f5b53f;box-shadow:0 0 8px #f5b53f}
   .mode{font-size:12px;border-radius:6px;padding:3px 9px}
   .mode.mg{background:#123243;color:#8fd6ff}.mode.as{background:#332b12;color:#ffd66b}
   .view{background:var(--teal2);color:#03272a;font-weight:700;border:none;border-radius:7px;padding:7px 15px;font-size:13px;cursor:pointer;text-decoration:none;display:inline-block}
@@ -393,7 +394,9 @@ function renderDevices() {
     tr.innerHTML =
       '<td><div class="dev"><div class="os ' + osClass(d.platform) + '">' + letter + '</div>' +
       '<div>' + esc(d.name) + '<small>' + esc(d.platform || '\u2014') + '</small></div></div></td>' +
-      '<td>' + (d.online ? '<span class="chip on"><i></i>Online</span>' : '<span class="chip off"><i></i>Offline</span>') + '</td>' +
+      '<td>' + (d.online ? '<span class="chip on"><i></i>Online</span>' : '<span class="chip off"><i></i>Offline</span>') +
+      (d.session ? ' <span class="chip live" title="View session started ' + esc(new Date(d.session.started).toLocaleString()) + '"><i></i>live \u00b7 ' + esc(d.session.transport) + '</span>' : '') +
+      '</td>' +
       '<td><span class="mode ' + (d.mode === 'managed' ? 'mg">managed' : 'as">assisted') + '</span></td>' +
       '<td><code>' + esc(d.key_fingerprint || '\u2014 no key') + '</code></td>' +
       '<td>' + fmt(d.first_seen) + '</td><td>' + fmt(d.last_seen) + '</td><td></td>';
@@ -433,6 +436,11 @@ function renderDevices() {
           toast('wake packet sent to ' + d.name + ' (' + r.mac + ', ' + r.packets + ' frames)');
         } catch (e) { toast(e.message, true); }
       }, false, d.online ? 'device is online' : 'no wake mac recorded yet'),
+      item('End session', !d.session, async () => {
+        if (!confirm('End the ' + d.session.transport + ' session on ' + d.name + '? The viewer is disconnected; the agent stays online.')) return;
+        try { await api('devices/' + d.id + '/kick-session', {method: 'POST'}); toast('session ended on ' + d.name); load(); }
+        catch (e) { toast(e.message, true); }
+      }, false, 'no active session'),
       item('Kick', !d.online, async () => {
         if (!confirm('Drop the live connection of ' + d.name + '? It will reconnect.')) return;
         try { await api('devices/' + d.id + '/kick', {method: 'POST'}); toast('kicked ' + d.name); load(); }

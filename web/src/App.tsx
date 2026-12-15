@@ -401,8 +401,27 @@ export function App() {
         return;
       }
       if (reason === "ended") {
-        stopSession();
+        // Host-initiated end (lifetime limits or an admin kick): tear
+        // the transport down but keep the session view on screen — the
+        // note with the reason renders inside the streaming layout, so
+        // dropping to idle here would hide it (the operator must SEE
+        // why the view went away). The close button finishes the stop.
+        sessionGen.current++; // the retry loop must not resurrect it
+        sessionRef.current?.stop();
+        sessionRef.current = null;
+        chanHubRef.current?.closeAll();
+        chanHubRef.current = null;
+        ftRef.current = null;
+        termRef.current?.close();
+        termRef.current = null;
+        audioRef.current?.close();
+        audioRef.current = null;
         setStreamNote(`host ended the session (${endedReason || "unknown"})`);
+        setControlOn(false);
+        setCursor(null);
+        setFiles(initialFilesState());
+        setTerm(initialTermState());
+        setAudio(initialAudioState());
         return;
       }
       // Died mid-session (or never opened): prefer whichever transport

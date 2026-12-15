@@ -19,16 +19,20 @@ import (
 	"openrelay/internal/httpapi"
 	"openrelay/internal/ratelimit"
 	"openrelay/internal/remotedeploy"
+	"openrelay/internal/signaling"
 	"openrelay/internal/store"
 	"openrelay/internal/wol"
 )
 
 // HubView is what the admin plane needs from the signaling hub: online
-// flags for the devices table, a kick for the revocation flow, and the
-// live-controller count for the overview line.
+// flags for the devices table, kicks for the revocation and session
+// flows, the live session view, and the controller count for the
+// overview line.
 type HubView interface {
 	IsOnline(id string) bool
 	KickDevice(id string) bool
+	KickSession(id string) bool
+	DeviceSession(id string) (signaling.SessionInfo, bool)
 	OnlineControllers() int
 }
 
@@ -164,6 +168,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /admin/api/devices/{id}", s.auth(s.handleDeleteDevice))
 	mux.HandleFunc("POST /admin/api/devices/{id}/reset-key", s.auth(s.handleResetKey))
 	mux.HandleFunc("POST /admin/api/devices/{id}/kick", s.auth(s.handleKickDevice))
+	mux.HandleFunc("POST /admin/api/devices/{id}/kick-session", s.auth(s.handleKickSession))
 	mux.HandleFunc("POST /admin/api/devices/{id}/wake", s.auth(s.handleWakeDevice))
 	mux.HandleFunc("POST /admin/api/deploy", s.auth(s.handleDeploy))
 	// Controller-token mint for the already-authenticated browser
@@ -294,6 +299,9 @@ type deviceRow struct {
 	WoLMAC    string `json:"wol_mac,omitempty"`
 	FirstSeen int64  `json:"first_seen"`
 	LastSeen  int64  `json:"last_seen"`
+	// Session is the device's current view session (transport, start,
+	// relayed bytes), nil when idle.
+	Session *signaling.SessionInfo `json:"session,omitempty"`
 }
 
 func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
@@ -308,14 +316,20 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 		if s.hub != nil {
 			online = s.hub.IsOnline(d.ID)
 		}
-		rows = append(rows, deviceRow{
+		row := deviceRow{
 			ID: d.ID, Name: d.Name, Platform: d.Platform, Mode: d.Mode,
 			Online:    online,
 			KeyFP:     keyFingerprint(d.PublicKey),
 			WoLMAC:    d.WoLMAC,
 			FirstSeen: d.FirstSeenAt.Unix(),
 			LastSeen:  d.LastSeenAt.Unix(),
-		})
+		}
+		if s.hub != nil {
+			if si, ok := s.hub.DeviceSession(d.ID); ok {
+				row.Session = &si
+			}
+		}
+		rows = append(rows, row)
 	}
 	writeJSON(w, http.StatusOK, rows)
 }
@@ -446,6 +460,24 @@ func (s *Server) handleKickDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r.Context(), "admin", "device.kick", id)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "kicked"})
+}
+
+// handleKickSession ends the device's active view session (ctrl event
+// kick-session): the controller gets the standard session-ended notice
+// and the agent stays connected — unlike KickDevice, which drops the
+// whole signaling connection for the revocation flow.
+func (s *Server) handleKickSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.hub == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no hub"})
+		return
+	}
+	if !s.hub.KickSession(id) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "no active session"})
+		return
+	}
+	s.audit(r.Context(), "admin", "device.kick-session", id)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "kicked"})
 }
 

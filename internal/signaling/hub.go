@@ -66,6 +66,12 @@ type Hub struct {
 	mu          sync.RWMutex
 	hosts       map[string]*session
 	controllers map[string]*session
+	// sessions is the current view session per host id (the admin
+	// panel's "active session" row): controller, transport, start time
+	// and the relayed byte count. Inferred from routing taps — offer
+	// starts it, bye / ctrl session-ended / disconnect clears it — so
+	// both transports look the same here.
+	sessions map[string]*deviceSession
 
 	store HostRegistry
 	met   *metrics.Metrics
@@ -79,6 +85,22 @@ type Hub struct {
 	tokenVer func(string) bool
 }
 
+// deviceSession is the hub's view of one active view session on a host.
+type deviceSession struct {
+	controller string
+	transport  string // "relay" or "p2p"
+	started    time.Time
+	bytes      int64
+}
+
+// SessionInfo is the exported snapshot for the admin plane.
+type SessionInfo struct {
+	Controller string    `json:"controller"`
+	Transport  string    `json:"transport"`
+	Started    time.Time `json:"started"`
+	Bytes      int64     `json:"bytes"`
+}
+
 // NewHub builds a hub. store and met may be nil (tests). A nil store
 // disables device authentication (unit tests only; production always
 // passes the SQLite store).
@@ -89,6 +111,7 @@ func NewHub(store HostRegistry, met *metrics.Metrics, log *slog.Logger) *Hub {
 	return &Hub{
 		hosts:       make(map[string]*session),
 		controllers: make(map[string]*session),
+		sessions:    make(map[string]*deviceSession),
 		store:       store,
 		met:         met,
 		log:         log,
@@ -329,6 +352,18 @@ func (h *Hub) unregister(s *session) {
 	if cur, ok := m[s.id]; ok && cur == s {
 		delete(m, s.id)
 	}
+	// A disconnect ends the device's session view: hosts own theirs;
+	// a controller's session dies with it too (the agent may notice
+	// later, but the panel should stop showing the session at once).
+	if s.role == RoleHost {
+		delete(h.sessions, s.id)
+	} else {
+		for id, ds := range h.sessions {
+			if ds.controller == s.id {
+				delete(h.sessions, id)
+			}
+		}
+	}
 	h.mu.Unlock()
 	h.countOnline(s.role, -1)
 	h.log.Info("session closed", "role", s.role, "device", s.id)
@@ -451,6 +486,17 @@ func (h *Hub) routeBinary(s *session, frame []byte) {
 		h.log.Warn("relay write failed", "from", s.id, "to", dst.id, "err", err)
 		return
 	}
+	// Media bytes count toward the host's active-session view (the
+	// admin panel). Only host-sent frames — the media direction — and
+	// only media (flags 0): tunnel frames are counted as relay text
+	// instead when they ride envelopes.
+	if s.role == RoleHost && frame[1] == 0 {
+		h.mu.Lock()
+		if cur := h.sessions[s.id]; cur != nil && cur.controller == dst.id {
+			cur.bytes += int64(len(frame))
+		}
+		h.mu.Unlock()
+	}
 	if h.met != nil {
 		h.met.Relayed()
 	}
@@ -498,8 +544,64 @@ func (h *Hub) route(s *session, env *Envelope) {
 		h.log.Warn("relay write failed", "from", s.id, "to", dst.id, "err", err)
 		return
 	}
+	h.trackRoute(s, dst, env)
 	if h.met != nil {
 		h.met.Relayed()
+	}
+}
+
+// trackRoute keeps the per-host active-session view in step with what
+// actually flowed. Controller→host traffic starts and ends sessions
+// (offer, bye); host→controller traffic reports and fills them (ctrl
+// session-ended, relay bytes). The session entry is keyed by host id.
+func (h *Hub) trackRoute(s, dst *session, env *Envelope) {
+	if s == nil || dst == nil {
+		return
+	}
+	switch env.Type {
+	case TypeOffer:
+		if s.role != RoleController {
+			return
+		}
+		var op OfferPayload
+		_ = DecodePayload(env, &op) // malformed offers are rejected upstream
+		transport := op.Transport
+		if transport == "" {
+			transport = "p2p"
+		}
+		h.mu.Lock()
+		h.sessions[dst.id] = &deviceSession{controller: s.id, transport: transport, started: time.Now()}
+		h.mu.Unlock()
+	case TypeBye:
+		if s.role != RoleController {
+			return
+		}
+		h.mu.Lock()
+		if cur := h.sessions[dst.id]; cur != nil && cur.controller == s.id {
+			delete(h.sessions, dst.id)
+		}
+		h.mu.Unlock()
+	case TypeCtrl:
+		if s.role != RoleHost {
+			return
+		}
+		var cp CtrlPayload
+		if DecodePayload(env, &cp) != nil || cp.Event != CtrlEventSessionEnded {
+			return
+		}
+		h.mu.Lock()
+		// The host owns the session entry (s.id); dst is the controller.
+		delete(h.sessions, s.id)
+		h.mu.Unlock()
+	case TypeRelay:
+		if s.role != RoleHost {
+			return
+		}
+		h.mu.Lock()
+		if cur := h.sessions[s.id]; cur != nil && cur.controller == dst.id {
+			cur.bytes += int64(len(env.Payload))
+		}
+		h.mu.Unlock()
 	}
 }
 
@@ -592,6 +694,49 @@ func (h *Hub) KickDevice(id string) bool {
 	}
 	_ = s.conn.Close()
 	h.log.Info("device kicked by admin", "device", id)
+	return true
+}
+
+// DeviceSession returns the host's current view session, if the hub saw
+// one start (offer) and not end yet (bye / session-ended / disconnect).
+func (h *Hub) DeviceSession(id string) (SessionInfo, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	ds := h.sessions[id]
+	if ds == nil {
+		return SessionInfo{}, false
+	}
+	return SessionInfo{
+		Controller: ds.controller,
+		Transport:  ds.transport,
+		Started:    ds.started,
+		Bytes:      ds.bytes,
+	}, true
+}
+
+// KickSession asks the host to end its active view session (admin
+// action, ctrl event kick-session): the agent notifies the controller
+// with the standard session-ended notice (reason "kicked by admin") and
+// tears the session down while staying connected. The hub's view clears
+// immediately so the panel never shows a phantom session for an agent
+// that predates the kick event. Reports whether a session was active.
+func (h *Hub) KickSession(id string) bool {
+	h.mu.RLock()
+	s := h.hosts[id]
+	_, active := h.sessions[id]
+	h.mu.RUnlock()
+	if s == nil || !active {
+		return false
+	}
+	h.mu.Lock()
+	delete(h.sessions, id)
+	h.mu.Unlock()
+	_ = s.conn.WriteEnvelope(&Envelope{
+		V:       ProtoVersion,
+		Type:    TypeCtrl,
+		Payload: MustPayload(CtrlPayload{Event: CtrlEventKickSession, Reason: "kicked by admin"}),
+	})
+	h.log.Info("session kicked by admin", "device", id)
 	return true
 }
 

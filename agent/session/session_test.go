@@ -938,6 +938,60 @@ func TestRelayPeerOfflineDropsSession(t *testing.T) {
 	}
 }
 
+// TestKickActive: the admin ctrl kick ends the session — the controller
+// gets the standard session-ended notice with the admin's reason, then
+// the session tears down and the manager stays usable.
+func TestKickActive(t *testing.T) {
+	rec := newRecorder(t)
+	mgr := session.NewManager(session.Config{
+		Source: &stubSource{},
+		Mode:   signaling.ModeManaged,
+	})
+
+	go mgr.HandleOffer("ctrl-kick", signaling.OfferPayload{
+		Transport: signaling.TransportRelay,
+	}, session.Sender{Reply: rec.reply})
+	select {
+	case <-rec.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay answer")
+	}
+	if _, ok := mgr.ActivePeer(); !ok {
+		t.Fatal("no active session before kick")
+	}
+
+	if !mgr.KickActive("kicked by admin") {
+		t.Fatal("KickActive must report true with a session")
+	}
+	select {
+	case cp := <-rec.ctrl:
+		if cp.Event != signaling.CtrlEventSessionEnded || cp.Reason != "kicked by admin" {
+			t.Fatalf("bad session-ended notice: %+v", cp)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("controller never got the session-ended notice")
+	}
+	if _, ok := mgr.ActivePeer(); ok {
+		t.Fatal("session survived KickActive")
+	}
+
+	// Without a session it reports false.
+	if mgr.KickActive("kicked by admin") {
+		t.Fatal("KickActive must report false when idle")
+	}
+
+	// The manager still serves new sessions.
+	go mgr.HandleOffer("ctrl-kick2", signaling.OfferPayload{
+		Transport: signaling.TransportRelay,
+	}, session.Sender{Reply: rec.reply})
+	select {
+	case <-rec.answers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no answer after a kick")
+	}
+	mgr.Drop("ctrl-kick2")
+}
+
 // staticSource emits the identical frame every tick: static-skip hides
 // everything after the primer until a keyframe ships it again.
 type staticSource struct{}

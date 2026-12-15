@@ -356,7 +356,27 @@ func (c *Client) handle(sender *lockedSender, env *signaling.Envelope) {
 			return
 		}
 		c.opts.Manager.HandleRelay(env.From, rp)
-	case signaling.TypeAnswer, signaling.TypeCtrl:
+	case signaling.TypeCtrl:
+		// Admin-plane control (ADR-008 flow): the only ctrl event
+		// addressed to the agent itself is kick-session — end the active
+		// view session, stay connected. Controller-bound ctrl (relay
+		// path) never lands here: relay payloads ride TypeRelay.
+		var cp signaling.CtrlPayload
+		if err := signaling.DecodePayload(env, &cp); err != nil {
+			c.log.Debug("bad ctrl payload", "from", env.From, "err", err)
+			return
+		}
+		if cp.Event != signaling.CtrlEventKickSession || c.opts.Manager == nil {
+			return
+		}
+		reason := cp.Reason
+		if reason == "" {
+			reason = "kicked by admin"
+		}
+		if c.opts.Manager.KickActive(reason) {
+			c.log.Warn("session kicked by admin", "reason", reason)
+		}
+	case signaling.TypeAnswer:
 		c.log.Info("ctrl received", "from", env.From, "type", env.Type, "payload", string(env.Payload))
 	case signaling.TypeError:
 		var ep signaling.ErrorPayload

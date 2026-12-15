@@ -312,6 +312,166 @@ func TestHubRelayHostToController(t *testing.T) {
 	_ = ctrl.Close()
 }
 
+// registerPair brings a host and a controller online on the hub and
+// waits until both are routed.
+func registerPair(t *testing.T, hub *Hub) (host, ctrl *fakeConn) {
+	t.Helper()
+	host = newFakeConn()
+	host.queueEnvelope(helloEnv(RoleHost, testHostID))
+	ctrl = newFakeConn()
+	ctrl.queueEnvelope(helloEnv(RoleController, testCtrlID))
+	go hub.HandleConn(context.Background(), host)
+	go hub.HandleConn(context.Background(), ctrl)
+	recvEnvelope(t, host) // welcome
+	recvEnvelope(t, ctrl) // welcome
+	waitFor(t, func() bool {
+		return hub.lookup(testHostID) != nil && hub.lookup(testCtrlID) != nil
+	})
+	return host, ctrl
+}
+
+func TestHubDeviceSessionTracking(t *testing.T) {
+	hub, _ := newTestHub(t)
+	host, ctrl := registerPair(t, hub)
+
+	// No offer yet: no session.
+	if _, ok := hub.DeviceSession(testHostID); ok {
+		t.Fatal("no session before an offer")
+	}
+
+	// A controller offer (relay transport) starts the session view.
+	op := OfferPayload{SDP: "fake", Transport: "relay"}
+	ctrl.feed <- &Message{Env: &Envelope{V: ProtoVersion, Type: TypeOffer, To: testHostID, Payload: MustPayload(op)}}
+	got := recvEnvelope(t, host)
+	if got.Type != TypeOffer {
+		t.Fatalf("expected relayed offer, got %q", got.Type)
+	}
+	waitFor(t, func() bool {
+		si, ok := hub.DeviceSession(testHostID)
+		return ok && si.Controller == testCtrlID && si.Transport == "relay"
+	})
+	si, _ := hub.DeviceSession(testHostID)
+	if si.Started.IsZero() || si.Bytes != 0 {
+		t.Fatalf("bad session info: %+v", si)
+	}
+
+	// Host-sent binary media frames count toward the session bytes;
+	// tunnel frames (flags 1) do not.
+	media, _ := EncodeBinaryRelay(testCtrlID, []byte("frame-bytes"))
+	host.feed <- &Message{Binary: true, Data: media}
+	select {
+	case <-ctrl.binOut:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no media frame forwarded")
+	}
+	tunneled, _ := EncodeChanRelay(testCtrlID, "t", []byte("tun"))
+	host.feed <- &Message{Binary: true, Data: tunneled}
+	select {
+	case <-ctrl.binOut:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no tunnel frame forwarded")
+	}
+	waitFor(t, func() bool {
+		si, _ := hub.DeviceSession(testHostID)
+		return si.Bytes == int64(len(media))
+	})
+
+	// The controller's bye ends the session.
+	ctrl.feed <- &Message{Env: &Envelope{V: ProtoVersion, Type: TypeBye, To: testHostID}}
+	recvEnvelope(t, host) // bye relayed
+	waitFor(t, func() bool {
+		_, ok := hub.DeviceSession(testHostID)
+		return !ok
+	})
+
+	// A host ctrl session-ended also clears it (host-initiated end).
+	op2 := OfferPayload{SDP: "fake", Transport: "p2p"}
+	ctrl.feed <- &Message{Env: &Envelope{V: ProtoVersion, Type: TypeOffer, To: testHostID, Payload: MustPayload(op2)}}
+	recvEnvelope(t, host)
+	waitFor(t, func() bool {
+		_, ok := hub.DeviceSession(testHostID)
+		return ok
+	})
+	host.feed <- &Message{Env: &Envelope{V: ProtoVersion, Type: TypeCtrl, To: testCtrlID, Payload: MustPayload(CtrlPayload{Event: CtrlEventSessionEnded, Reason: "idle"})}}
+	waitFor(t, func() bool {
+		_, ok := hub.DeviceSession(testHostID)
+		return !ok
+	})
+
+	// Disconnecting the controller clears its session too.
+	ctrl2 := newFakeConn()
+	ctrl2.queueEnvelope(helloEnv(RoleController, testCtrlID))
+	go hub.HandleConn(context.Background(), ctrl2)
+	recvEnvelope(t, ctrl2)
+	waitFor(t, func() bool { return hub.lookup(testCtrlID) != nil })
+	op3 := OfferPayload{SDP: "fake", Transport: "relay"}
+	ctrl2.feed <- &Message{Env: &Envelope{V: ProtoVersion, Type: TypeOffer, To: testHostID, Payload: MustPayload(op3)}}
+	recvEnvelope(t, host)
+	waitFor(t, func() bool {
+		_, ok := hub.DeviceSession(testHostID)
+		return ok
+	})
+	_ = ctrl2.Close()
+	waitFor(t, func() bool {
+		_, ok := hub.DeviceSession(testHostID)
+		return !ok
+	})
+
+	_ = host.Close()
+}
+
+func TestHubKickSession(t *testing.T) {
+	hub, _ := newTestHub(t)
+	host, ctrl := registerPair(t, hub)
+
+	// No session: kick is a no-op.
+	if hub.KickSession(testHostID) {
+		t.Fatal("kick without a session must report false")
+	}
+
+	// With a session: the host gets the ctrl kick envelope, the view
+	// clears at once.
+	op := OfferPayload{SDP: "fake", Transport: "relay"}
+	ctrl.feed <- &Message{Env: &Envelope{V: ProtoVersion, Type: TypeOffer, To: testHostID, Payload: MustPayload(op)}}
+	recvEnvelope(t, host)
+	waitFor(t, func() bool {
+		_, ok := hub.DeviceSession(testHostID)
+		return ok
+	})
+	if !hub.KickSession(testHostID) {
+		t.Fatal("kick with a session must report true")
+	}
+	got := recvEnvelope(t, host)
+	if got.Type != TypeCtrl {
+		t.Fatalf("expected ctrl kick, got %q", got.Type)
+	}
+	var cp CtrlPayload
+	if err := DecodePayload(got, &cp); err != nil || cp.Event != CtrlEventKickSession {
+		t.Fatalf("bad kick envelope: %+v err %v", cp, err)
+	}
+	if cp.Reason != "kicked by admin" {
+		t.Fatalf("kick reason %q", cp.Reason)
+	}
+	if _, ok := hub.DeviceSession(testHostID); ok {
+		t.Fatal("kick must clear the session view")
+	}
+
+	// Second kick: nothing left.
+	if hub.KickSession(testHostID) {
+		t.Fatal("double kick must report false")
+	}
+
+	_ = host.Close()
+	_ = ctrl.Close()
+}
+
+func TestHubKickSessionOfflineDevice(t *testing.T) {
+	hub, _ := newTestHub(t)
+	if hub.KickSession("nobody-here") {
+		t.Fatal("kick of an unconnected device must report false")
+	}
+}
+
 // helloV1 is a protocol-1 hello: old agent build (no binary framing).
 func helloV1(role, id string) *Envelope {
 	env := helloEnv(role, id)
