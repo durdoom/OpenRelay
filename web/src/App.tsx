@@ -513,6 +513,15 @@ export function App() {
     setRec(initialRecState());
   };
 
+  // Operator home (ADR-015): the viewer is reached via the admin
+  // panel's View link, so Disconnect goes back there instead of the
+  // bare controller list; without an admin session /admin/ shows the
+  // login, which is still the right place to re-enter from.
+  const disconnectToAdmin = () => {
+    stopSession();
+    location.href = "/admin/";
+  };
+
   // Mount the xterm panel on demand (creates the or-term channel, which
   // makes the host spawn the shell).
   const openTerminal = () => {
@@ -833,7 +842,7 @@ export function App() {
               >
                 ⇤ Copy
               </button>
-              <button onClick={stopSession}>Disconnect</button>
+              <button onClick={disconnectToAdmin}>Disconnect</button>
             </span>
           </div>
           <div class="canvasbox" ref={boxRef}>
