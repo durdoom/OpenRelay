@@ -83,6 +83,29 @@ func TestInstallScript(t *testing.T) {
 	if !strings.Contains(tlsBody, "wss://relay.example.com/ws") || !strings.Contains(tlsBody, "https://relay.example.com/dl/") {
 		t.Fatalf("TLS host not baked as wss/https: %s", tlsBody[:200])
 	}
+
+	// Behind a TLS-terminating proxy the hop is plain HTTP and the
+	// proxy declares the outside scheme in X-Forwarded-Proto; the
+	// script must then bake wss/https or the agent dials ws:// into a
+	// redirecting vhost and never connects (seen in the field).
+	xfpReq := httptest.NewRequest(http.MethodGet, "http://or.timesec.ru/install.ps1", nil)
+	xfpReq.Header.Set("X-Forwarded-Proto", "https")
+	rec = httptest.NewRecorder()
+	handleInstallScript()(rec, xfpReq)
+	xfpBody := rec.Body.String()
+	if !strings.Contains(xfpBody, "wss://or.timesec.ru/ws") || !strings.Contains(xfpBody, "https://or.timesec.ru/dl/") {
+		t.Fatalf("X-Forwarded-Proto not honored: %s", xfpBody[:200])
+	}
+
+	// A plain client (no header, no TLS) stays on ws/http — a spoofed
+	// header list or a non-https value must not flip the scheme.
+	directReq := httptest.NewRequest(http.MethodGet, "http://hub.lan/install.ps1", nil)
+	directReq.Header.Set("X-Forwarded-Proto", "ftp, https")
+	rec = httptest.NewRecorder()
+	handleInstallScript()(rec, directReq)
+	if !strings.Contains(rec.Body.String(), "ws://hub.lan/ws") {
+		t.Fatalf("non-https XFP value must keep ws:// scheme")
+	}
 }
 
 func TestWSRateLimited(t *testing.T) {

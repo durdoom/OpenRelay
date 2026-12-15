@@ -61,10 +61,29 @@ func InstallScriptFor(host string, tls bool) string {
 	return strings.ReplaceAll(body, "__WS__", wsScheme+"://"+host+"/ws")
 }
 
+// requestScheme reports the scheme the CLIENT used. r.TLS only covers
+// direct TLS; behind a TLS-terminating reverse proxy the hop is plain
+// HTTP and the proxy declares the outside scheme in X-Forwarded-Proto
+// (Nginx Proxy Manager, Caddy, traefik all set it). Trusting the header
+// is safe here: it only selects which URLs get baked into the installer
+// a client already successfully fetched.
+func requestScheme(r *http.Request) string {
+	if r.TLS != nil {
+		return "https"
+	}
+	if xf := r.Header.Get("X-Forwarded-Proto"); xf != "" {
+		first := strings.TrimSpace(strings.Split(xf, ",")[0])
+		if strings.EqualFold(first, "https") {
+			return "https"
+		}
+	}
+	return "http"
+}
+
 // handleInstallScript renders /install.ps1 for this request's host.
 func handleInstallScript() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		body := InstallScriptFor(r.Host, r.TLS != nil)
+		body := InstallScriptFor(r.Host, requestScheme(r) == "https")
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = io.WriteString(w, body)
