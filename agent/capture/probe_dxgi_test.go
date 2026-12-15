@@ -11,6 +11,7 @@ import (
 // fallback taken over. Locked consoles deny DuplicateOutput, so the
 // machine-dependent skip just reports the fallback.
 func TestProbeDXGISpace(t *testing.T) {
+	DeclareDPIAwareness() // physical desktop coordinates for the match
 	idx := primaryDisplayIndex()
 	phys := captureBounds(idx)
 	t.Logf("capture bounds (display %d): %v", idx, phys)

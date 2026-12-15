@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"time"
 
+	"openrelay/agent/capture"
 	"openrelay/agent/client"
 	"openrelay/agent/clipboard"
 	"openrelay/agent/files"
@@ -74,6 +75,10 @@ func run() error {
 		fmt.Println("openrelay-agent", version.String())
 		return nil
 	}
+	// Physical desktop coordinates everywhere (multi-monitor): without
+	// per-monitor awareness a scaled rig reports a DPI-virtualized
+	// desktop and the DXGI capture fast path never engages.
+	capture.DeclareDPIAwareness()
 	if *server == "" {
 		*server = os.Getenv("OR_AGENT_SERVER")
 	}

@@ -79,6 +79,7 @@ func TestNewSourceSmoke(t *testing.T) {
 		// not a race in this code.
 		t.Skip("screenshot library trips checkptr under -race")
 	}
+	DeclareDPIAwareness() // physical coordinates so the DXGI match succeeds
 	src := NewSource()
 	dx, ok := src.(*dxgiSource)
 	if !ok {

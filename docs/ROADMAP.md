@@ -227,15 +227,14 @@ the motivating ADR-010 case), relay transport:
   remaps mouse-move fractions from the shown display into the
   virtual-desktop injection space (identity on single-display rigs);
   a switch invalidates the encoder so the next frame is a full keyframe
-  and the canvas resizes itself. Windows enumeration splits two DPI
-  spaces on scaled rigs: `Displays()` (selector, cursor, injection
-  remap) uses the virtualized desktop, capture bounds use physical
-  pixels; a strict DXGI-output↔capture-bounds match guards the fast
-  path, with GDI fallback when they disagree (DPI-virtualized machines
-  currently always fall back — declaring per-monitor DPI awareness in
-  the agent would unify the spaces and re-enable DXGI; deferred until
-  a live desktop can verify frame geometry). Union-of-displays capture
-  remains open for a future track. Size: M/L.
+  and the canvas resizes itself. The agent declares per-monitor DPI
+  awareness at startup, so monitor enumeration, cursor position and
+  capture bounds share physical pixels on scaled rigs (without it
+  Windows reports a DPI-virtualized desktop and the display selector
+  shows the wrong aspect); a strict DXGI-output↔capture-bounds match
+  guards the duplication fast path, with GDI fallback when they
+  disagree. Union-of-displays capture remains open for a future track.
+  Size: M/L.
 - [x] **Files, terminal, audio over relay** (deferred by ADR-010,
   amendment 3): side-channel tunnel over the signaling path so a VPN
   session reaches feature parity. Control JSON rides chan-tagged relay

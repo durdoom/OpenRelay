@@ -88,9 +88,10 @@ M6 stretch → M7 Android host agent ([ADR-006](docs/adr/ADR-006-m7-android.md))
   source, invalidates the encoder (full keyframe next frame) and
   confirms with a "display" event. Mouse input travels as fractions of
   the shown display and is remapped into the host's virtual-desktop
-  injection space; on scaled Windows rigs the enumeration keeps DPI
-  spaces apart (selector/cursor virtualized, capture physical), with a
-  strict DXGI match guarding the fast path and GDI fallback otherwise.
+  injection space; the agent declares per-monitor DPI awareness so
+  enumeration, cursor and capture share physical pixels on scaled
+  Windows rigs, with a strict DXGI match guarding the fast path and
+  GDI fallback otherwise.
 - **Signaling protocol v1** (ADR-001): JSON envelopes over WebSocket,
   `hello/welcome/offer/answer/ice/bye/ctrl/error`, opaque relay of SDP/ICE,
   reconnect-replaces-session semantics.
