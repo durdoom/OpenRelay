@@ -1,6 +1,6 @@
 # OpenRelay Development Roadmap
 
-Last updated: 2026-12-15 (first-run admin setup wizard + password login + docker packaging; admin active-session panel + session kick; controller auto-reconnect; files+term+audio over relay tunnel complete, ADR-010 amendment 3; deploy verifies device online; docs/HUB.md: ports, TLS/NPM, flags, troubleshooting).
+Last updated: 2026-12-15 (multi-monitor: per-offer display capture, selector chips + mid-session switch with input remap, DPI-space split Windows-side; first-run admin setup wizard + password login + docker packaging; admin active-session panel + session kick; controller auto-reconnect; files+term+audio over relay tunnel complete, ADR-010 amendment 3; deploy verifies device online; docs/HUB.md: ports, TLS/NPM, flags, troubleshooting).
 
 This file is the working backlog. Items move to ADRs when a design
 decision is made, and to commits when shipped. Sizes: S (< day), M
@@ -216,9 +216,26 @@ the motivating ADR-010 case), relay transport:
 
 ## Platform and parity
 
-- [ ] **Multi-monitor**: display selector (agent captures display N or
-  a union; browser gets the aspect and a switcher; relay carries a
-  display tag in the chunk header). Size: M/L.
+- [x] **Multi-monitor** (single-active-display): the offer names the
+  display to capture (`payload.display`, 0 = primary, the historical
+  default); the answer advertises the host's monitors (`displays[]`)
+  and echoes the one captured; the toolbar renders one chip per display
+  (hidden for single-display hosts) and mid-session switches ride a
+  view-level `{"kind":"switch-display","display":N}` request — no
+  Control toggle involved — confirmed by an authoritative "display"
+  ctrl event (or "no-display" denial for a stale selector). The host
+  remaps mouse-move fractions from the shown display into the
+  virtual-desktop injection space (identity on single-display rigs);
+  a switch invalidates the encoder so the next frame is a full keyframe
+  and the canvas resizes itself. Windows enumeration splits two DPI
+  spaces on scaled rigs: `Displays()` (selector, cursor, injection
+  remap) uses the virtualized desktop, capture bounds use physical
+  pixels; a strict DXGI-output↔capture-bounds match guards the fast
+  path, with GDI fallback when they disagree (DPI-virtualized machines
+  currently always fall back — declaring per-monitor DPI awareness in
+  the agent would unify the spaces and re-enable DXGI; deferred until
+  a live desktop can verify frame geometry). Union-of-displays capture
+  remains open for a future track. Size: M/L.
 - [x] **Files, terminal, audio over relay** (deferred by ADR-010,
   amendment 3): side-channel tunnel over the signaling path so a VPN
   session reaches feature parity. Control JSON rides chan-tagged relay

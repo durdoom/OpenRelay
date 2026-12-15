@@ -81,6 +81,16 @@ M6 stretch → M7 Android host agent ([ADR-006](docs/adr/ADR-006-m7-android.md))
   projection canvas plus the audio track — entirely in the browser
   (MediaRecorder, .webm download on stop or disconnect; a red badge
   marks an active recording). The host cannot detect it.
+- **Multi-monitor**: the offer names the display to capture and the
+  answer lists the host's monitors; the web controller renders one chip
+  per display in the toolbar (hidden for single-display hosts) and
+  switches mid-session without redialing — the host swaps the capture
+  source, invalidates the encoder (full keyframe next frame) and
+  confirms with a "display" event. Mouse input travels as fractions of
+  the shown display and is remapped into the host's virtual-desktop
+  injection space; on scaled Windows rigs the enumeration keeps DPI
+  spaces apart (selector/cursor virtualized, capture physical), with a
+  strict DXGI match guarding the fast path and GDI fallback otherwise.
 - **Signaling protocol v1** (ADR-001): JSON envelopes over WebSocket,
   `hello/welcome/offer/answer/ice/bye/ctrl/error`, opaque relay of SDP/ICE,
   reconnect-replaces-session semantics.
