@@ -251,6 +251,22 @@ func (s *Store) SetDeviceMode(ctx context.Context, id, mode string) error {
 	return nil
 }
 
+// SetDevicePreviews flips the per-device preview-thumbnails toggle.
+func (s *Store) SetDevicePreviews(ctx context.Context, id string, on bool) error {
+	v := 0
+	if on {
+		v = 1
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE devices SET previews = ? WHERE id = ?`, v, id)
+	if err != nil {
+		return fmt.Errorf("set device previews %s: %w", id, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // Close releases the database handle.
 func (s *Store) Close() error { return s.db.Close() }
 
@@ -312,6 +328,9 @@ var migrations = []string{
 		totp_on       INTEGER NOT NULL DEFAULT 0,
 		created_at    INTEGER NOT NULL
 	)`,
+	// v6: per-device preview-thumbnails toggle (device list previews);
+	// on by default, the admin can disable thumbnails per device.
+	`ALTER TABLE devices ADD COLUMN previews INTEGER NOT NULL DEFAULT 1`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -352,6 +371,7 @@ type Device struct {
 	Platform    string
 	PublicKey   []byte // nil until device keypairs land (M3)
 	WoLMAC      string // 12 hex chars; "" until a wol-capable agent registers
+	Previews    bool   // device-list preview thumbnails allowed (admin toggle)
 	FirstSeenAt time.Time
 	LastSeenAt  time.Time
 }
@@ -380,7 +400,7 @@ func (s *Store) UpsertDevice(ctx context.Context, d Device) error {
 	return nil
 }
 
-const deviceColumns = `id, name, mode, platform, public_key, wol_mac, first_seen_at, last_seen_at`
+const deviceColumns = `id, name, mode, platform, public_key, wol_mac, previews, first_seen_at, last_seen_at`
 
 // UpsertHost records a host registration from the signaling hub: identity
 // fields and mode refresh, first_seen stays untouched. wolMAC is the
@@ -427,11 +447,12 @@ func (s *Store) SetDevicePubKey(ctx context.Context, id string, pub []byte) erro
 func scanDevice(row interface{ Scan(...any) error }) (Device, error) {
 	var d Device
 	var mode string
-	var first, last int64
-	if err := row.Scan(&d.ID, &d.Name, &mode, &d.Platform, &d.PublicKey, &d.WoLMAC, &first, &last); err != nil {
+	var first, last, previews int64
+	if err := row.Scan(&d.ID, &d.Name, &mode, &d.Platform, &d.PublicKey, &d.WoLMAC, &previews, &first, &last); err != nil {
 		return Device{}, err
 	}
 	d.Mode = mode
+	d.Previews = previews != 0
 	d.FirstSeenAt = time.Unix(first, 0)
 	d.LastSeenAt = time.Unix(last, 0)
 	return d, nil

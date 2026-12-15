@@ -25,6 +25,10 @@ type fakeHub struct {
 	kicked      []string
 	controllers int
 	session     map[string]signaling.SessionInfo
+	// preview is the scripted Preview answer: bytes or an error per
+	// device id (nil map entry = default success with stubBytes).
+	preview    map[string][]byte
+	previewErr map[string]error
 }
 
 func (f *fakeHub) IsOnline(id string) bool { return f.online[id] }
@@ -50,6 +54,18 @@ func (f *fakeHub) DeviceSession(id string) (signaling.SessionInfo, bool) {
 	return si, ok
 }
 func (f *fakeHub) OnlineControllers() int { return f.controllers }
+
+func (f *fakeHub) Preview(id string, wait time.Duration) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.previewErr[id]; err != nil {
+		return nil, err
+	}
+	if jpeg, ok := f.preview[id]; ok {
+		return jpeg, nil
+	}
+	return []byte{0xff, 0xd8, 0xff, 0xd9}, nil // minimal JPEG sentinel
+}
 
 // newTestServer wires a server with the fake hub and returns the server,
 // store, and an authed base request (cookie attached by callers via

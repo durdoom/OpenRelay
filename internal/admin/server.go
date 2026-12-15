@@ -42,6 +42,10 @@ type HubView interface {
 	KickSession(id string) bool
 	DeviceSession(id string) (signaling.SessionInfo, bool)
 	OnlineControllers() int
+	// Preview asks the device for one thumbnail JPEG (device-list
+	// previews) and waits for the answer; errors mean offline, busy
+	// or timeout.
+	Preview(id string, wait time.Duration) ([]byte, error)
 }
 
 // Deps wires the admin plane.
@@ -261,6 +265,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/api/devices/{id}/kick", s.auth(s.handleKickDevice))
 	mux.HandleFunc("POST /admin/api/devices/{id}/kick-session", s.auth(s.handleKickSession))
 	mux.HandleFunc("POST /admin/api/devices/{id}/wake", s.auth(s.handleWakeDevice))
+	// Device-list preview thumbnail (JPEG): asks the agent for one tiny
+	// screenshot. The UI polls it only while the list is open; the
+	// per-device toggle gates it.
+	mux.HandleFunc("GET /admin/api/devices/{id}/preview.jpg", s.auth(s.handleDevicePreview))
 	mux.HandleFunc("POST /admin/api/deploy", s.auth(s.handleDeploy))
 	// Controller-token mint for the already-authenticated browser
 	// (ADR-015): the admin plane's own UI hands its session to the
@@ -602,6 +610,7 @@ type deviceRow struct {
 	Online    bool   `json:"online"`
 	KeyFP     string `json:"key_fingerprint,omitempty"`
 	WoLMAC    string `json:"wol_mac,omitempty"`
+	Previews  bool   `json:"previews"`
 	FirstSeen int64  `json:"first_seen"`
 	LastSeen  int64  `json:"last_seen"`
 	// Session is the device's current view session (transport, start,
@@ -626,6 +635,7 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 			Online:    online,
 			KeyFP:     keyFingerprint(d.PublicKey),
 			WoLMAC:    d.WoLMAC,
+			Previews:  d.Previews,
 			FirstSeen: d.FirstSeenAt.Unix(),
 			LastSeen:  d.LastSeenAt.Unix(),
 		}
@@ -688,10 +698,11 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePatchDevice(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var body struct {
-		Name *string `json:"name"`
-		Mode *string `json:"mode"`
+		Name     *string `json:"name"`
+		Mode     *string `json:"mode"`
+		Previews *bool   `json:"previews"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || (body.Name == nil && body.Mode == nil) {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || (body.Name == nil && body.Mode == nil && body.Previews == nil) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "nothing to change"})
 		return
 	}
@@ -718,6 +729,13 @@ func (s *Server) handlePatchDevice(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		changed = append(changed, "mode="+*body.Mode)
+	}
+	if body.Previews != nil {
+		if err := s.store.SetDevicePreviews(r.Context(), id, *body.Previews); err != nil {
+			writeJSON(w, statusFor(err), map[string]string{"error": "previews toggle failed"})
+			return
+		}
+		changed = append(changed, "previews="+strconv.FormatBool(*body.Previews))
 	}
 	s.audit(r.Context(), "admin", "device.update", id+" "+strings.Join(changed, " "))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -812,6 +830,37 @@ func (s *Server) handleWakeDevice(w http.ResponseWriter, r *http.Request) {
 	s.audit(r.Context(), "admin", "device.wake", id+" mac="+dev.WoLMAC+" packets="+strconv.Itoa(sent))
 	s.log.Info("wake packet sent", "device", id, "mac", dev.WoLMAC, "packets", sent)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "woke", "mac": dev.WoLMAC, "packets": sent})
+}
+
+// handleDevicePreview serves one device-list thumbnail (JPEG) by asking
+// the agent over the signaling connection. The browser polls it while
+// the devices list is open; the per-device toggle and the agent-side
+// flag both gate it. It is a screenshot of the host's desktop, so it
+// never caches.
+func (s *Server) handleDevicePreview(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	dev, err := s.store.GetDevice(r.Context(), id)
+	if err != nil {
+		writeJSON(w, statusFor(err), map[string]string{"error": "device not found"})
+		return
+	}
+	if !dev.Previews {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "previews disabled for this device"})
+		return
+	}
+	if !s.hub.IsOnline(id) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "device is offline"})
+		return
+	}
+	jpeg, err := s.hub.Preview(id, 4*time.Second)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(jpeg)
 }
 
 // handleDeploy installs the agent service on a remote Windows host over

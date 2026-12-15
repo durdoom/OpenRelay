@@ -122,7 +122,21 @@ const (
 	// finished session for the audit trail. Gated by the welcome
 	// "reports" capability so an old hub never sees the type at all.
 	TypeReport = "report"
+	// TypePreview is hub-consumed (never relayed): an admin-plane
+	// request/response pair for a device-list thumbnail. The hub sends
+	// an empty preview envelope with a request id; the agent answers on
+	// the same connection with the tiny JPEG (or an error) referencing
+	// the id in "to". Unknown to old agents — they just log it and the
+	// request times out.
+	TypePreview = "preview"
 )
+
+// PreviewPayload answers a thumbnail request: Data is one base64 JPEG
+// (240 px wide, q40) or Error says why there is none.
+type PreviewPayload struct {
+	Data  string `json:"data,omitempty"`
+	Error string `json:"error,omitempty"`
+}
 
 // ReportKind is the payload kind marker of a session report.
 const ReportKind = "session-report"

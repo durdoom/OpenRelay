@@ -23,6 +23,13 @@ import (
 // challenged host. A variable so tests can shorten it.
 var AuthTimeout = 10 * time.Second
 
+// Preview RPC errors (device-list thumbnails).
+var (
+	ErrHostOffline     = errors.New("device is offline")
+	ErrPreviewBusy     = errors.New("preview already in flight")
+	ErrPreviewTimedOut = errors.New("preview timed out")
+)
+
 // DeviceStore persists the device registry; the hub updates it when hosts
 // register. Implementations must tolerate concurrent calls.
 type DeviceStore interface {
@@ -83,6 +90,26 @@ type Hub struct {
 	// must carry a valid controller access token minted by the admin
 	// plane. Hosts authenticate via device keys and skip this.
 	tokenVer func(string) bool
+	// previews holds one pending thumbnail request per host id
+	// (device-list previews): the channel carries the agent's answer.
+	// A non-empty entry means a request is in flight — concurrent
+	// requests for the same host are refused instead of stacking
+	// captures on the agent.
+	previews map[string]*pendingPreview
+}
+
+// pendingPreview is one in-flight thumbnail request: the reply
+// channel plus the owning host id (disconnect cleanup).
+type pendingPreview struct {
+	host string
+	ch   chan previewResult
+}
+
+// previewResult is one answered (or timed out / failed) thumbnail
+// request.
+type previewResult struct {
+	jpeg []byte
+	err  error
 }
 
 // deviceSession is the hub's view of one active view session on a host.
@@ -112,6 +139,7 @@ func NewHub(store HostRegistry, met *metrics.Metrics, log *slog.Logger) *Hub {
 		hosts:       make(map[string]*session),
 		controllers: make(map[string]*session),
 		sessions:    make(map[string]*deviceSession),
+		previews:    make(map[string]*pendingPreview),
 		store:       store,
 		met:         met,
 		log:         log,
@@ -357,6 +385,14 @@ func (h *Hub) unregister(s *session) {
 	// later, but the panel should stop showing the session at once).
 	if s.role == RoleHost {
 		delete(h.sessions, s.id)
+		// Pending thumbnail requests die with the connection.
+		for reqID, p := range h.previews {
+			if p.host != s.id {
+				continue
+			}
+			delete(h.previews, reqID)
+			p.ch <- previewResult{err: ErrHostOffline}
+		}
 	} else {
 		for id, ds := range h.sessions {
 			if ds.controller == s.id {
@@ -506,6 +542,10 @@ func (h *Hub) routeBinary(s *session, frame []byte) {
 func (h *Hub) route(s *session, env *Envelope) {
 	if env.Type == TypeReport {
 		h.handleReport(s, env)
+		return
+	}
+	if env.Type == TypePreview {
+		h.deliverPreview(s, env)
 		return
 	}
 	if !relayedTypes[env.Type] {
@@ -746,6 +786,91 @@ func (h *Hub) OnlineControllers() int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return len(h.controllers)
+}
+
+// Preview asks the host for one device-list thumbnail (the admin plane
+// polls it while the list is open) and waits for the agent's answer.
+// One request per host is in flight at a time — a second concurrent
+// caller gets an error instead of stacking captures on the agent. The
+// wait caps a slow or busy agent; the reply correlates by request id.
+func (h *Hub) Preview(id string, wait time.Duration) ([]byte, error) {
+	if wait <= 0 {
+		wait = 4 * time.Second
+	}
+	h.mu.Lock()
+	s := h.hosts[id]
+	if s == nil {
+		h.mu.Unlock()
+		return nil, ErrHostOffline
+	}
+	for _, p := range h.previews {
+		if p.host == id {
+			h.mu.Unlock()
+			return nil, ErrPreviewBusy
+		}
+	}
+	reqID := fmt.Sprintf("pv-%s-%d", id, time.Now().UnixNano())
+	ch := make(chan previewResult, 1)
+	h.previews[reqID] = &pendingPreview{host: id, ch: ch}
+	h.mu.Unlock()
+
+	err := func() error {
+		h.mu.RLock()
+		s := h.hosts[id] // re-check: it may have dropped between locks
+		h.mu.RUnlock()
+		if s == nil {
+			return ErrHostOffline
+		}
+		return s.conn.WriteEnvelope(&Envelope{
+			V:    ProtoVersion,
+			Type: TypePreview,
+			ID:   reqID,
+		})
+	}()
+	if err == nil {
+		select {
+		case res := <-ch:
+			h.mu.Lock()
+			delete(h.previews, reqID)
+			h.mu.Unlock()
+			return res.jpeg, res.err
+		case <-time.After(wait):
+			err = ErrPreviewTimedOut
+		}
+	}
+	h.mu.Lock()
+	delete(h.previews, reqID)
+	h.mu.Unlock()
+	return nil, err
+}
+
+// deliverPreview routes one answered preview envelope to the waiting
+// admin request (correlated by "to" = the request id). Late replies
+// after a timeout find no waiter and are dropped.
+func (h *Hub) deliverPreview(s *session, env *Envelope) {
+	if s.role != RoleHost {
+		return
+	}
+	var pp PreviewPayload
+	if DecodePayload(env, &pp) != nil {
+		return
+	}
+	h.mu.Lock()
+	p := h.previews[env.To]
+	h.mu.Unlock()
+	if p == nil {
+		return
+	}
+	if pp.Error != "" {
+		p.ch <- previewResult{err: errors.New(pp.Error)}
+		return
+	}
+	jpeg, err := base64.StdEncoding.DecodeString(pp.Data)
+	if err != nil {
+		p.ch <- previewResult{err: fmt.Errorf("bad preview data: %w", err)}
+		return
+	}
+	p.ch <- previewResult{jpeg: jpeg}
 }
 
 // reject writes an error envelope back to conn, referencing the original
