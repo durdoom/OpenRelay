@@ -9,6 +9,17 @@ export type Device = {
   online: boolean;
 };
 
+/** One host display (multi-monitor): enumeration index plus
+ * desktop-coordinate bounds; the stream frames carry the aspect. */
+export type DisplayInfo = {
+  i: number;
+  x?: number;
+  y?: number;
+  w: number;
+  h: number;
+  primary?: boolean;
+};
+
 export type Envelope = {
   v: number;
   type: string;
@@ -166,8 +177,15 @@ export class Signal {
     }
   }
 
-  offer(to: string, sdp: string, transport = "") {
-    this.emit({ v: PROTO, type: "offer", to, payload: { sdp, transport } });
+  /** display selects the host display to capture (multi-monitor;
+   * 0 / undefined = first display, the historical default). */
+  offer(to: string, sdp: string, transport = "", display = 0) {
+    this.emit({
+      v: PROTO,
+      type: "offer",
+      to,
+      payload: { sdp, transport, display: display || undefined },
+    });
   }
 
   /** One relay-transport envelope (ADR-010): input events, cursor, control. */

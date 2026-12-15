@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { clearToken, controllerAuth, controllerAuthViaAdmin, authHeaders, listDevices, storedToken, Signal, type Device, type Envelope } from "./signal";
+import { clearToken, controllerAuth, controllerAuthViaAdmin, authHeaders, listDevices, storedToken, Signal, type Device, type DisplayInfo, type Envelope } from "./signal";
 import { FrameReassembler, ortHeaderLen } from "./frames";
 import { ChanHub, TAG_FILES, TAG_TERM, TAG_AUDIO } from "./chan";
 import { FileTransfer, fmtBytes, initialFilesState, type FilesState } from "./files";
@@ -58,6 +58,11 @@ export function App() {
   const [controlOn, setControlOn] = useState(false);
   const [hudOn, setHudOn] = useState(false);
   const [hud, setHud] = useState<ReturnType<ActiveSession["stats"]> | null>(null);
+  /** Multi-monitor: the host's displays (selector) and the one shown.
+   * dispRef persists the choice across reconnects of the same session. */
+  const [displays, setDisplays] = useState<DisplayInfo[]>([]);
+  const [activeDisp, setActiveDisp] = useState(0);
+  const dispRef = useRef(0);
   /** Clipboard sync: banner text shown for host-side clipboard fetches. */
   const [clipText, setClipText] = useState<string | null>(null);
   const [clipErr, setClipErr] = useState<string | null>(null);
@@ -173,6 +178,11 @@ export function App() {
   const startSession = async (device: Device) => {
     setError(null);
     setStreamNote(null);
+    // A fresh session starts on the default display; the selector
+    // refills from the answer.
+    dispRef.current = 0;
+    setDisplays([]);
+    setActiveDisp(0);
     // Access gate first: without a token the hub rejects the hello, so
     // surface the code form instead of a doomed connection.
     if (!storedToken()) {
@@ -284,6 +294,20 @@ export function App() {
               endedReason = reason;
               resolve("ended");
             };
+            // Multi-monitor: selector data from the answer, authoritative
+            // display state from the host's switch confirmations.
+            session.onDisplays = (list, active) => {
+              setDisplays(list);
+              setActiveDisp(active);
+              dispRef.current = active;
+            };
+            session.onDisplay = (n, reason) => {
+              if (reason) {
+                setStreamNote(`display ${n + 1} unavailable (${reason})`);
+              }
+              setActiveDisp(n);
+              dispRef.current = n;
+            };
             const dc = pc.createDataChannel("or1", { ordered: true });
             session.attachDataChannel(dc);
 
@@ -337,14 +361,14 @@ export function App() {
 
             if (relayOnly) {
               session.switchToRelay();
-              sig.offer(device.id, "", "relay");
+              sig.offer(device.id, "", "relay", dispRef.current);
               armWatch(8000);
               return;
             }
 
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
-            sig.offer(device.id, pc.localDescription!.sdp);
+            sig.offer(device.id, pc.localDescription!.sdp, "", dispRef.current);
 
             // Relay fallback (ADR-010): if ICE cannot connect in time
             // (VPN/NAT topologies where host candidates do not route),
@@ -357,7 +381,7 @@ export function App() {
               offered = true;
               session.switchToRelay();
               setStreamNote("p2p failed — retrying through the hub relay…");
-              sig.offer(device.id, "", "relay");
+              sig.offer(device.id, "", "relay", dispRef.current);
               armWatch(8000);
             }, 3500);
             const prevOnOpen = session.onOpen;
@@ -471,6 +495,9 @@ export function App() {
     setStreamNote(null);
     setControlOn(false);
     setCursor(null);
+    setDisplays([]);
+    setActiveDisp(0);
+    dispRef.current = 0;
     setFiles(initialFilesState());
     setTerm(initialTermState());
     setAudio(initialAudioState());
@@ -750,6 +777,24 @@ export function App() {
               >
                 HUD
               </button>
+              {displays.length > 1 && (
+                <span class="dispsel" role="group" aria-label="Host displays">
+                  {displays.map((d) => (
+                    <button
+                      class={activeDisp === d.i ? "ctl on" : "ctl"}
+                      onClick={() => {
+                        setActiveDisp(d.i);
+                        dispRef.current = d.i;
+                        sessionRef.current?.switchDisplay(d.i);
+                      }}
+                      title={`Display ${d.i + 1}${d.primary ? " (primary)" : ""} — ${d.w}×${d.h}`}
+                    >
+                      {d.i + 1}
+                      {d.primary ? "•" : ""}
+                    </button>
+                  ))}
+                </span>
+              )}
               <button
                 class="ctl"
                 onClick={async () => {
@@ -1097,6 +1142,20 @@ class ActiveSession {
   /** The host ended the session itself (lifetime limits, ADR-013:
    * max-duration / idle) — the App stops the controller UI cleanly. */
   onEnded: ((reason: string) => void) | null = null;
+  /** Multi-monitor: the answer's selector data — the host's displays
+   * and the one now captured. */
+  displays: DisplayInfo[] = [];
+  activeDisplay = 0;
+  onDisplays: ((displays: DisplayInfo[], active: number) => void) | null = null;
+  /** Host-confirmed display change (switch accepted or denied). */
+  onDisplay: ((display: number, reason: string) => void) | null = null;
+
+  /** Ask the host to capture another display (multi-monitor). View-level:
+   * like keyframe requests, no Control toggle involved. The host confirms
+   * with a "display" ctrl event. */
+  switchDisplay(n: number): boolean {
+    return this.sendText(JSON.stringify({ kind: "switch-display", display: n }));
+  }
 
   /** Paste controller text into the host clipboard (control-grade). */
   sendClipboard(text: string): boolean {
@@ -1273,7 +1332,17 @@ class ActiveSession {
     if (this.stopped) return;
     switch (e.type) {
       case "answer": {
-        const p = e.payload as { sdp: string; transport?: string };
+        const p = e.payload as {
+          sdp: string;
+          transport?: string;
+          display?: number;
+          displays?: DisplayInfo[];
+        };
+        // Multi-monitor: the answer names the display actually captured
+        // and lists the host's monitors (selector data).
+        this.displays = p.displays ?? [];
+        this.activeDisplay = p.display ?? 0;
+        this.onDisplays?.(this.displays, this.activeDisplay);
         if (p.transport === "relay") {
           // Relay offer accepted (ADR-010): frames follow as relay
           // envelopes through the hub; no peer connection involved.
@@ -1331,13 +1400,23 @@ class ActiveSession {
         break;
       }
       case "ctrl": {
-        const p = e.payload as { event: string; reason?: string };
+        const p = e.payload as { event: string; reason?: string; display?: number };
         if (p.event === "session-denied") {
           this.note(`session denied: ${p.reason ?? "unknown"}`);
         }
         if (p.event === "session-ended") {
           this.note(`host ended the session (${p.reason ?? "unknown"})`);
           this.onEnded?.(p.reason ?? "");
+        }
+        if (p.event === "display") {
+          if (p.reason) {
+            // Switch denied (stale selector, hot-unplugged): revert to
+            // the host's authoritative display.
+            this.onDisplay?.(this.activeDisplay, p.reason);
+          } else {
+            this.activeDisplay = p.display ?? this.activeDisplay;
+            this.onDisplay?.(this.activeDisplay, "");
+          }
         }
         break;
       }
