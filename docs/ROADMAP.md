@@ -1,6 +1,6 @@
 # OpenRelay Development Roadmap
 
-Last updated: 2026-12-14 (files+term+audio over relay tunnel complete, ADR-010 amendment 3; deploy verifies device online; docs/HUB.md: ports, TLS/NPM, flags, troubleshooting).
+Last updated: 2026-12-15 (controller auto-reconnect; files+term+audio over relay tunnel complete, ADR-010 amendment 3; deploy verifies device online; docs/HUB.md: ports, TLS/NPM, flags, troubleshooting).
 
 This file is the working backlog. Items move to ADRs when a design
 decision is made, and to commits when shipped. Sizes: S (< day), M
@@ -130,9 +130,14 @@ the motivating ADR-010 case), relay transport:
   (ADR-012): there is no per-device secret left to bootstrap.
 - [ ] **Firewall rule installer** for the hub port (server flag or
   admin action; netsh on Windows). Size: S.
-- [ ] **Controller auto-reconnect**: on signaling drop, re-hello and
-  re-offer with the same transport instead of a dead "connection
-  lost". Size: M.
+- [x] **Controller auto-reconnect**: on a signaling drop (or an offer
+  that never opens) the controller rebuilds the connection and
+  re-offers with the transport that was live — a relay session goes
+  straight back through the hub — retrying with a capped backoff while
+  the tab is open, so a hub restart, network blip or offline device
+  resumes by itself. Expired tokens still surface the access form;
+  host-ended sessions stop cleanly; the local recorder spans
+  reconnects so an in-progress clip survives. Size: M.
 
 ## Performance track (the biggest wins live here)
 
