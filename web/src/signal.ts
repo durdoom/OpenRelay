@@ -7,6 +7,17 @@ export type Device = {
   platform: string;
   mode: string;
   online: boolean;
+  /** Live login sessions on the host (session targeting): the session
+   * picker offers streaming one of these instead of the console. */
+  logins?: LoginSession[];
+};
+
+/** One login session on a host (Windows WTS enumeration). */
+export type LoginSession = {
+  id: string;
+  user?: string;
+  state?: string;
+  name?: string;
 };
 
 /** One host display (multi-monitor): enumeration index plus
@@ -178,13 +189,20 @@ export class Signal {
   }
 
   /** display selects the host display to capture (multi-monitor;
-   * 0 / undefined = first display, the historical default). */
-  offer(to: string, sdp: string, transport = "", display = 0) {
+   * 0 / undefined = first display, the historical default). session
+   * targets a foreign login session (session targeting); undefined or
+   * "console" keeps the default console view. */
+  offer(to: string, sdp: string, transport = "", display = 0, session = "") {
     this.emit({
       v: PROTO,
       type: "offer",
       to,
-      payload: { sdp, transport, display: display || undefined },
+      payload: {
+        sdp,
+        transport,
+        display: display || undefined,
+        session: session || undefined,
+      },
     });
   }
 

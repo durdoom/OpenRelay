@@ -63,6 +63,9 @@ export function App() {
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
   const [activeDisp, setActiveDisp] = useState(0);
   const dispRef = useRef(0);
+  /** The login session this view targets (session targeting): set by
+   * startSession, read by every offer attempt of the view session. */
+  const sessRef = useRef("");
   /** Clipboard sync: banner text shown for host-side clipboard fetches. */
   const [clipText, setClipText] = useState<string | null>(null);
   const [clipErr, setClipErr] = useState<string | null>(null);
@@ -138,14 +141,16 @@ export function App() {
       }
       gatedRef.current = false;
       setGated(false);
-      const want = new URLSearchParams(location.search).get("device");
+      const params = new URLSearchParams(location.search);
+      const want = params.get("device");
+      const wantSession = params.get("session") ?? "";
       if (want) {
         const tryStart = async (tries: number) => {
           // Read fresh state: this closure's `devices` stays null forever.
           const list = await listDevices().catch(() => null);
           const dev = (list ?? []).find((d) => d.id === want);
           if (dev) {
-            void startSession(dev);
+            void startSession(dev, wantSession);
           } else if (tries > 0) {
             setTimeout(() => void tryStart(tries - 1), 1500);
           } else {
@@ -175,7 +180,7 @@ export function App() {
   // Close any active session on unmount.
   useEffect(() => () => sessionRef.current?.stop(), []);
 
-  const startSession = async (device: Device) => {
+  const startSession = async (device: Device, session = "") => {
     setError(null);
     setStreamNote(null);
     // A fresh session starts on the default display; the selector
@@ -183,6 +188,9 @@ export function App() {
     dispRef.current = 0;
     setDisplays([]);
     setActiveDisp(0);
+    // Session targeting: the picked login session rides every offer of
+    // this view session ("" = the console, the historical default).
+    sessRef.current = session;
     // Access gate first: without a token the hub rejects the hello, so
     // surface the code form instead of a doomed connection.
     if (!storedToken()) {
@@ -198,9 +206,9 @@ export function App() {
     // and bail out instead of resurrecting a session the user killed.
     const gen = ++sessionGen.current;
     let endedReason = "";
-    /** Did any attempt of this session ever open? Wording and backoff
-     * depend on it (dead session vs never-established). */
     let openedOnce = false;
+    /** Last session-denied reason this session saw (session targeting). */
+    let deniedReason = "";
 
     // dial builds one full attempt (signaling + peer connection + side
     // panels), sends the offer and stays pending while the attempt
@@ -208,7 +216,7 @@ export function App() {
     // offer that never gets an answer, host-initiated end and an
     // expired token are the exits. `relayOnly` skips the p2p attempt.
     const dial = (relayOnly: boolean) => {
-      type Death = "closed" | "timeout" | "auth" | "ended";
+      type Death = "closed" | "timeout" | "auth" | "ended" | "denied";
       return new Promise<Death>((resolve) => {
         const sig = new Signal();
         const pc = new RTCPeerConnection({ iceServers: [] });
@@ -239,6 +247,16 @@ export function App() {
               if (p.text !== undefined) chanHub.dispatchText(p.ch, p.text);
               else if (p.data) chanHub.dispatchB64(p.ch, p.data);
               return;
+            }
+          }
+          // Session targeting: a host that cannot serve the asked login
+          // session ends the attempt instead of letting the retry loop
+          // hammer a denial.
+          if (e.type === "ctrl") {
+            const p = e.payload as { event?: string; reason?: string };
+            if (p.event === "session-denied") {
+              deniedReason = p.reason ?? "unknown";
+              resolve("denied");
             }
           }
           session.onEnvelope(e);
@@ -361,14 +379,14 @@ export function App() {
 
             if (relayOnly) {
               session.switchToRelay();
-              sig.offer(device.id, "", "relay", dispRef.current);
+              sig.offer(device.id, "", "relay", dispRef.current, sessRef.current);
               armWatch(8000);
               return;
             }
 
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
-            sig.offer(device.id, pc.localDescription!.sdp, "", dispRef.current);
+            sig.offer(device.id, pc.localDescription!.sdp, "", dispRef.current, sessRef.current);
 
             // Relay fallback (ADR-010): if ICE cannot connect in time
             // (VPN/NAT topologies where host candidates do not route),
@@ -381,7 +399,7 @@ export function App() {
               offered = true;
               session.switchToRelay();
               setStreamNote("p2p failed — retrying through the hub relay…");
-              sig.offer(device.id, "", "relay", dispRef.current);
+              sig.offer(device.id, "", "relay", dispRef.current, sessRef.current);
               armWatch(8000);
             }, 3500);
             const prevOnOpen = session.onOpen;
@@ -422,6 +440,28 @@ export function App() {
         setStreamNote("access expired — enter the admin code again");
         setNeedCode(true);
         setPendingDevice(device);
+        return;
+      }
+      if (reason === "denied") {
+        // Session targeting: the host cannot serve the asked login
+        // session (logged off, no user, agent without support).
+        // Retrying would hammer a denial — stop and surface it.
+        sessionGen.current++;
+        sessionRef.current?.stop();
+        sessionRef.current = null;
+        chanHubRef.current?.closeAll();
+        chanHubRef.current = null;
+        ftRef.current = null;
+        termRef.current?.close();
+        termRef.current = null;
+        audioRef.current?.close();
+        audioRef.current = null;
+        setPhase({ kind: "idle" });
+        setStreamNote(null);
+        setError(
+          `session denied (${deniedReason}) — the login session is gone; ` +
+            "pick Console or another session in the device list",
+        );
         return;
       }
       if (reason === "ended") {
@@ -497,8 +537,9 @@ export function App() {
     // explicit stop lands on the plain list instead of re-dialing the
     // device the user just disconnected from. replaceState — no reload.
     const url = new URL(location.href);
-    if (url.searchParams.has("device")) {
+    if (url.searchParams.has("device") || url.searchParams.has("session")) {
       url.searchParams.delete("device");
+      url.searchParams.delete("session");
       history.replaceState(null, "", url);
     }
     setStreamNote(null);
@@ -654,7 +695,7 @@ export function App() {
       setNeedCode(false);
       const dev = pendingDevice;
       setPendingDevice(null);
-      void startSession(dev);
+      void startSession(dev, sessRef.current);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -694,20 +735,38 @@ export function App() {
     </form>
   );
 
-  const connectForm = (device: Device) => (
-    <form
-      class="connect"
-      onSubmit={(e) => {
-        e.preventDefault();
-        void startSession(device);
-      }}
-    >
-      <button type="submit">View</button>
-      <button type="button" onClick={() => setPhase({ kind: "idle" })}>
-        Cancel
-      </button>
-    </form>
-  );
+  const connectForm = (device: Device) => {
+    // Session targeting: live login sessions from the hello snapshot.
+    // The console entry maps to "" (the default view path); foreign
+    // sessions carry their WTS id. Absent list = console only.
+    const logins = (device.logins ?? []).filter((l) => l.id !== "console");
+    return (
+      <form
+        class="connect"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const fd = new FormData(e.currentTarget);
+          const session = (fd.get("session") as string) ?? "";
+          void startSession(device, session);
+        }}
+      >
+        {logins.length > 0 && (
+          <select name="session" title="Which login session to view">
+            <option value="">Console</option>
+            {logins.map((l) => (
+              <option value={l.id}>
+                {l.user || l.id} ({l.state || "session"})
+              </option>
+            ))}
+          </select>
+        )}
+        <button type="submit">View</button>
+        <button type="button" onClick={() => setPhase({ kind: "idle" })}>
+          Cancel
+        </button>
+      </form>
+    );
+  };
 
   // Gated (ADR-015): an anonymous browser sees a blank page for the
   // instant before the redirect to /admin/ — no names, no counts, no

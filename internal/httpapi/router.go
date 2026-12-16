@@ -115,13 +115,16 @@ func wsRateLimit(l *ratelimit.Limiter) func(http.Handler) http.Handler {
 }
 
 // deviceView is the JSON shape of /api/devices entries. Only aggregate,
-// non-sensitive fields leave the server.
+// non-sensitive fields leave the server: no groups, no tokens, no
+// addressing — plus the login-session list the session picker renders
+// (user names are public within the controller plane by design).
 type deviceView struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Platform string `json:"platform"`
-	Mode     string `json:"mode"`
-	Online   bool   `json:"online"`
+	ID       string                   `json:"id"`
+	Name     string                   `json:"name"`
+	Platform string                   `json:"platform"`
+	Mode     string                   `json:"mode"`
+	Online   bool                     `json:"online"`
+	Logins   []signaling.LoginSession `json:"logins,omitempty"`
 }
 
 func handleDevices(reg DeviceRegistry, hub *signaling.Hub) http.HandlerFunc {
@@ -138,8 +141,10 @@ func handleDevices(reg DeviceRegistry, hub *signaling.Hub) http.HandlerFunc {
 		view := make([]deviceView, 0, len(devices))
 		for _, d := range devices {
 			online := false
+			var logins []signaling.LoginSession
 			if hub != nil {
 				online = hub.IsOnline(d.ID)
+				logins = hub.DeviceLogins(d.ID)
 			}
 			view = append(view, deviceView{
 				ID:       d.ID,
@@ -147,6 +152,7 @@ func handleDevices(reg DeviceRegistry, hub *signaling.Hub) http.HandlerFunc {
 				Platform: d.Platform,
 				Mode:     d.Mode,
 				Online:   online,
+				Logins:   logins,
 			})
 		}
 		writeJSON(w, http.StatusOK, view)
