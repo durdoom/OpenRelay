@@ -25,12 +25,19 @@ type fakeHub struct {
 	kicked      []string
 	controllers int
 	session     map[string]signaling.SessionInfo
+	// logins is the scripted DeviceLogins answer per device id.
+	logins map[string][]signaling.LoginSession
 	// preview is the scripted Preview answer: bytes or an error per
 	// device id (nil map entry = default success with stubBytes).
 	preview    map[string][]byte
 	previewErr map[string]error
 }
 
+func (f *fakeHub) DeviceLogins(id string) []signaling.LoginSession {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.logins[id]
+}
 func (f *fakeHub) IsOnline(id string) bool { return f.online[id] }
 func (f *fakeHub) KickDevice(id string) bool {
 	f.mu.Lock()
@@ -396,6 +403,53 @@ func TestWakeDeviceWakerFailure(t *testing.T) {
 	audit, _ := st.ListAuditFiltered(ctx, 10, "", "device.wake")
 	if len(audit) != 0 {
 		t.Fatalf("failed wake must not be audit-logged: %+v", audit)
+	}
+}
+
+// TestDeviceLoginsExposed checks the devices API carries the hub's
+// login-session snapshot (session targeting): the admin UI's picker
+// reads it from here.
+func TestDeviceLoginsExposed(t *testing.T) {
+	hub := &fakeHub{
+		online: map[string]bool{"d1": true},
+		logins: map[string][]signaling.LoginSession{
+			"d1": {
+				{ID: "console", User: "CORP\\alice", State: "active", Name: "Console"},
+				{ID: "3", User: "CORP\\bob", State: "disconnected", Name: "RDP-Tcp#2"},
+			},
+		},
+	}
+	ts, st, base := newTestServer(t, hub)
+	ctx := context.Background()
+	if err := st.UpsertHost(ctx, "d1", "ts-host", "windows", "managed", "aabbccddeeff"); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest("GET", ts.URL+"/admin/api/devices", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range base.Cookies() {
+		req.AddCookie(c)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("devices: status %d body %s", resp.StatusCode, b)
+	}
+	for _, want := range []string{
+		`"logins"`,
+		`"id":"console"`,
+		`"user":"CORP\\alice"`,
+		`"id":"3"`,
+		`"name":"RDP-Tcp#2"`,
+	} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("devices response missing %s: %s", want, b)
+		}
 	}
 }
 

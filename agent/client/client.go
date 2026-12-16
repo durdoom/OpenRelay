@@ -50,6 +50,10 @@ type Options struct {
 	// WoLMAC is the primary interface MAC (12 hex) advertised in hello so
 	// the admin plane can Wake-on-LAN the device. Empty = not advertised.
 	WoLMAC string
+	// Logins lists the host's interactive login sessions (session
+	// targeting) advertised in hello; nil on non-Windows hosts. A
+	// snapshot: refreshed on every reconnect of this client.
+	Logins []signaling.LoginSession
 	Log    *slog.Logger
 	Dialer Dialer
 	// Manager runs view sessions (M1). When nil, media signaling is logged
@@ -218,6 +222,7 @@ func (c *Client) session(ctx context.Context) error {
 			PubKey:   pubKey,
 			Proto:    signaling.ProtoVersion,
 			WoLMAC:   c.opts.WoLMAC,
+			Sessions: c.opts.Logins,
 		}),
 	}
 	if err := conn.WriteEnvelope(hello); err != nil {

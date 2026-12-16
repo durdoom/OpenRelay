@@ -41,6 +41,7 @@ type HubView interface {
 	KickDevice(id string) bool
 	KickSession(id string) bool
 	DeviceSession(id string) (signaling.SessionInfo, bool)
+	DeviceLogins(id string) []signaling.LoginSession
 	OnlineControllers() int
 	// Preview asks the device for one thumbnail JPEG (device-list
 	// previews) and waits for the answer; errors mean offline, busy
@@ -626,6 +627,10 @@ type deviceRow struct {
 	// Session is the device's current view session (transport, start,
 	// relayed bytes), nil when idle.
 	Session *signaling.SessionInfo `json:"session,omitempty"`
+	// Logins lists the host's interactive login sessions (session
+	// targeting): who is logged on where, per the freshest hello. Nil
+	// when offline or not advertised.
+	Logins []signaling.LoginSession `json:"logins,omitempty"`
 }
 
 func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
@@ -653,6 +658,7 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 			if si, ok := s.hub.DeviceSession(d.ID); ok {
 				row.Session = &si
 			}
+			row.Logins = s.hub.DeviceLogins(d.ID)
 		}
 		rows = append(rows, row)
 	}

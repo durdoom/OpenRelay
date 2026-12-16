@@ -165,6 +165,18 @@ the motivating ADR-010 case), relay transport:
   upgrades), README admin-plane section rewritten. Wizard proven
   end-to-end in a real browser (fresh dir → account → QR → confirm →
   app → password re-login). Size: M.
+- [ ] **Session targeting** for terminal servers and RDP-locked hosts:
+  the hello advertises the host's interactive login sessions (who is
+  logged on where, Windows WTS enumeration), the admin device list
+  exposes them, and the viewer offers "View" with a session picker —
+  an offer carries a login-session id, and the agent streams THAT
+  session's desktop (capture helper spawned into the foreign session
+  with its user token) instead of always the console. Fixes the
+  "I'm connected by RDP but the viewer shows the locked console"
+  class of confusion and opens real terminal-server support. v1
+  bounds: the session is fixed at offer time (no mid-session switch),
+  preview thumbnails stay console-side, file transfer and the
+  terminal stay child-process wide. Size: M.
 
 ## Performance track (the biggest wins live here)
 

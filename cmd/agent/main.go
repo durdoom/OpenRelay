@@ -182,6 +182,7 @@ func run() error {
 			Platform:  runtime.GOOS,
 			Mode:      *mode,
 			WoLMAC:    netinfo.PrimaryMAC(),
+			Logins:    session.LoginSessions(),
 			Log:       log,
 			Manager:   mgr,
 			Preview:   previewFn,

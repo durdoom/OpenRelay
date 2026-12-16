@@ -199,6 +199,23 @@ type HelloPayload struct {
 	// one admin TOTP code per browser per month replaces the per-device
 	// view password. Hosts authenticate with device keys instead.
 	Token string `json:"token,omitempty"`
+	// Sessions lists the host's interactive OS login sessions (session
+	// targeting): who is logged on where, so the controller can offer
+	// "view this user's session" instead of always the console. Empty
+	// on non-Windows hosts and when nothing is enumerable; refreshed
+	// on every reconnect.
+	Sessions []LoginSession `json:"sessions,omitempty"`
+}
+
+// LoginSession describes one interactive OS session on the host. ID is
+// the stable-per-boot key the controller echoes back in an offer's
+// session field; the zero value / empty string means "the host's
+// default view" (the console), which keeps old offers valid.
+type LoginSession struct {
+	ID    string `json:"id"`
+	User  string `json:"user,omitempty"`  // DOMAIN\user, "" at the logon screen
+	State string `json:"state,omitempty"` // active|disconnected|...
+	Name  string `json:"name,omitempty"`  // station name ("Console", "RDP-Tcp#3")
 }
 
 // Device modes for hosts (ADR-004). Assisted hosts may have a person at
@@ -302,6 +319,11 @@ type OfferPayload struct {
 	// Display selects which host display to capture (0 = first/primary,
 	// the historical default). Out-of-range values deny the session.
 	Display int `json:"display,omitempty"`
+	// Session targets a specific interactive login session (session
+	// targeting): a login-session id from the host's hello. Empty means
+	// the host default (the console) — every pre-sessions offer stays
+	// valid, and old hosts deny an explicit session as unknown.
+	Session string `json:"session,omitempty"`
 }
 
 // DisplayInfo describes one host display for the controller's display

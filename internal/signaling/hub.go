@@ -52,7 +52,12 @@ type session struct {
 	platform string
 	mode     string
 	wolMAC   string
-	conn     Conn
+	// logins is the host's login-session snapshot from hello (session
+	// targeting): who is logged on where. Live-only state — it rides on
+	// the connection and resets to whatever the next hello says, so a
+	// stale RDP session never outlives the agent that advertised it.
+	logins []LoginSession
+	conn   Conn
 	// proto is the newest protocol version this peer announced (hello
 	// payload); helloV the envelope version it greeted with. They gate
 	// binary relay frames (protocol 2): a v2 peer receives raw binary
@@ -304,6 +309,7 @@ func (h *Hub) handshake(ctx context.Context, conn Conn) (*session, error) {
 		platform: hp.Platform,
 		mode:     hp.Mode,
 		wolMAC:   wolMAC,
+		logins:   hp.Sessions,
 		conn:     conn,
 		proto:    hp.Proto,
 		helloV:   env.V,
@@ -752,6 +758,22 @@ func (h *Hub) DeviceSession(id string) (SessionInfo, bool) {
 		Started:    ds.started,
 		Bytes:      ds.bytes,
 	}, true
+}
+
+// DeviceLogins returns the host's advertised login sessions (session
+// targeting): who is logged on where, per the freshest hello. Nil when
+// the device is offline or the host advertised nothing (non-Windows,
+// or a pre-sessions agent build).
+func (h *Hub) DeviceLogins(id string) []LoginSession {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	s, ok := h.hosts[id]
+	if !ok || len(s.logins) == 0 {
+		return nil
+	}
+	out := make([]LoginSession, len(s.logins))
+	copy(out, s.logins)
+	return out
 }
 
 // KickSession asks the host to end its active view session (admin
