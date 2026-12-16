@@ -94,6 +94,7 @@ export function App() {
   // Server status + device list poll.
   useEffect(() => {
     let alive = true;
+    let tickBad = false; // the poll clears only its own error, not one
     const tick = async () => {
       if (gatedRef.current) return; // gate not passed yet: fetches 401
       try {
@@ -107,9 +108,13 @@ export function App() {
         if (alive) {
           setStats(s);
           setDevices(d);
-          setError(null);
+          if (tickBad) {
+            tickBad = false;
+            setError(null);
+          }
         }
       } catch (e) {
+        tickBad = true;
         if (alive) setError(e instanceof Error ? e.message : String(e));
       }
     };
