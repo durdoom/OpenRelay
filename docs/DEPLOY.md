@@ -112,6 +112,47 @@ Windows tab passes `-mode managed`; edit the generated line, or flip the
 mode later from the admin device menu. Assisted hosts ask their console
 operator (`-allow-input`) before input/files/terminal work.
 
+## Session targeting (viewing RDP / terminal-server sessions)
+
+By default "View" streams the host's **console** desktop — which is the
+locked screen when the operator is connected by RDP. With session
+targeting the hello advertises the host's interactive login sessions
+(Windows WTS enumeration: who is logged on where), and the web
+controller's device list gains a session dropdown: "View" can stream
+the RDP session itself or a specific user's desktop on a terminal
+server.
+
+Nothing to configure: the service and agent installed by install.ps1
+already carry it (server ≥ this release, agent ≥ this release). The
+mechanism is runtime plumbing — an explicit-session offer makes the
+console agent ask the SYSTEM service to place a capture helper inside
+the target session (session user's token, high integrity + UIAccess,
+`-capture-worker`), and the helper pumps that desktop's frames through
+the console agent. The helper lives exactly as long as the view.
+
+Bounds and behavior to expect:
+
+- The session is fixed at connect time. Display switching inside the
+  session works; switching to a different login session means
+  reconnect (the picker re-lists live sessions).
+- Audio and preview thumbnails stay console-side; the audio button
+  reports a clean denial inside a foreign session. Clipboard sync
+  technically stays active but exchanges with the CONSOLE session's
+  clipboard — treat it as console-only inside a foreign view.
+- A session picked in the UI that logged off meanwhile is denied with
+  `no-session` — the controller stops retrying and surfaces it.
+- Sessions list refreshes on the agent's reconnect to the hub (and the
+  device list on a page reload), not live-second-by-second.
+
+Security note: the spawn RPC verifies the caller is the agent binary
+(PID → image path) and the handshake pipe is GUID-named with a
+SYSTEM+Users SDDL. On single-admin machines and trusts-your-users
+terminal servers this is fine; hosts with **mutually distrusted
+interactive users are out of scope for v1** — any local user process
+could reach the spawn surface (it is local-only and agent-limited, but
+not per-user isolated). Keep such servers off session targeting or
+wait for the per-user isolation follow-up.
+
 ## Hub-side firewall rule
 
 The hub port itself must be reachable from the agents' machines; on a

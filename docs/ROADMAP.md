@@ -165,18 +165,32 @@ the motivating ADR-010 case), relay transport:
   upgrades), README admin-plane section rewritten. Wizard proven
   end-to-end in a real browser (fresh dir → account → QR → confirm →
   app → password re-login). Size: M.
-- [ ] **Session targeting** for terminal servers and RDP-locked hosts:
-  the hello advertises the host's interactive login sessions (who is
-  logged on where, Windows WTS enumeration), the admin device list
-  exposes them, and the viewer offers "View" with a session picker —
-  an offer carries a login-session id, and the agent streams THAT
-  session's desktop (capture helper spawned into the foreign session
-  with its user token) instead of always the console. Fixes the
-  "I'm connected by RDP but the viewer shows the locked console"
-  class of confusion and opens real terminal-server support. v1
-  bounds: the session is fixed at offer time (no mid-session switch),
-  preview thumbnails stay console-side, file transfer and the
-  terminal stay child-process wide. Size: M.
+- [x] **Session targeting** for terminal servers and RDP-locked hosts
+  (shipped, 44c6901 + a5fbc8b + f63ec99): the hello advertises the
+  host's interactive login sessions (who is logged on where, Windows
+  WTS enumeration), the admin device list and the controller device
+  list expose them, and the viewer offers "View" with a session
+  picker — an offer carries a login-session id, and the agent streams
+  THAT session's desktop instead of always the console. Mechanism:
+  the console agent asks the service (SYSTEM) over a fixed-name RPC
+  pipe to spawn a capture helper inside the target session — caller
+  verified by PID-to-image, session token via WTSQueryUserToken,
+  raised to high integrity + UIAccess, CreateProcessAsUser with
+  `-capture-worker`, wired back over a GUID-named pipe (SDDL
+  SYSTEM+Users); the helper captures/encodes in its own session and
+  pumps frames to the parent, which stays the transport (shared
+  publish path, policy/input forwarded down the pipe). Helper
+  lifetime is the view session (EOF exits). Fixes the "I'm connected
+  by RDP but the viewer shows the locked console" class of confusion
+  and opens real terminal-server support. v1 bounds kept: the session
+  is fixed at offer time (no mid-session switch to another session —
+  display switches within the session work), preview thumbnails and
+  audio stay console-side (or-audio answers denied in foreign
+  sessions), file transfer and the terminal stay child-process wide.
+  Security note: mutual trust between local users is assumed — the
+  spawn RPC restricts callers to the agent image, but the GUID-pipe
+  handshake grants BUILTIN\Users, so hosts with mutually distrusted
+  interactive users are out of scope for v1 (see DEPLOY.md). Size: M.
 
 ## Performance track (the biggest wins live here)
 

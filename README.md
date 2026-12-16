@@ -97,6 +97,16 @@ M6 stretch → M7 Android host agent ([ADR-006](docs/adr/ADR-006-m7-android.md))
   in-flight request per device), polled only while the list is open and
   the tab is visible. Per-device toggle in the row menu; the agent's
   `-previews` flag is the hard kill switch.
+- **Session targeting** (Windows): the hello advertises the host's
+  interactive login sessions and the controller's device list renders
+  a session picker — "View" can stream an RDP session while the
+  console sits locked, or a specific user's desktop on a terminal
+  server. An offer with a session id makes the agent place a capture
+  helper inside that login session (spawned by the service with the
+  session user's token, high integrity + UIAccess) and pump its
+  frames through the console agent. v1 bounds: the session is fixed
+  at connect time, audio and previews stay console-side; hosts with
+  mutually distrusted local users are out of scope (see DEPLOY.md).
 - **Firewall rule installer**: one command opens the hub port in the
   Windows Firewall — `openrelay-server -install-firewall` (elevated,
   idempotent, scriptable from GPO/WinRM) or the admin panel's
