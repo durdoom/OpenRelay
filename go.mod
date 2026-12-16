@@ -3,6 +3,7 @@ module openrelay
 go 1.27.5
 
 require (
+	github.com/Microsoft/go-winio v0.6.2
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/kbinani/screenshot v0.0.0-20250624051815-089614a94018

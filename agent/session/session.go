@@ -23,6 +23,7 @@ import (
 	"openrelay/agent/files"
 	"openrelay/agent/frames"
 	"openrelay/agent/input"
+	"openrelay/agent/worker"
 	"openrelay/internal/ratelimit"
 	"openrelay/internal/signaling"
 )
@@ -68,6 +69,10 @@ type Config struct {
 	// Injector applies controller input events (M2, ADR-004). nil = no
 	// input control on this host.
 	Injector input.Injector
+	// Helper, when set, spawns capture helpers inside foreign login
+	// sessions (session targeting): an offer with a non-default session
+	// id streams that session's desktop through it. nil = console only.
+	Helper HelperSpawner
 	// Integrity is the process mandatory-label RID (8192 medium, 12288
 	// high, 16384 system; 0 unknown). UIPI silently drops SendInput into
 	// elevated targets from a medium-IL process, so the controller's
@@ -144,6 +149,15 @@ type Clipboard interface {
 	WriteText(text string) error
 }
 
+// frameCtl is the cross-goroutine control surface of the active
+// stream's encoder: a local capture.Encoder on the console path, a
+// pipe-forwarding adapter (foreignCtl) on the foreign-session path.
+type frameCtl interface {
+	RequestKeyframe()
+	Invalidate()
+	LossBurst(d time.Duration)
+}
+
 // Manager serializes session offers and owns the active media session.
 type Manager struct {
 	cfg  Config
@@ -182,10 +196,15 @@ type activeSession struct {
 	dc         *webrtc.DataChannel                // set on controller-created or1; action replies
 	video      atomic.Pointer[webrtc.DataChannel] // lossy or-video frames channel (optional)
 	relay      Sender                             // hub-relay transport: persistent outbound path (ADR-010)
-	enc        atomic.Pointer[capture.Encoder]    // this session's stream encoder (keyframe requests)
+	enc        atomic.Pointer[frameCtl]           // this stream's keyframe/invalidate controls
 	startedAt  time.Time                          // accept time (session audit)
 	transport  string                             // "relay" or "p2p" (session audit)
 	relayBytes atomic.Int64                       // outbound media bytes on the relay path
+	// helper is the foreign-session capture pipe (session targeting);
+	// nil on the console fast path. Displays mirrors its display list
+	// (the answer's selector snapshot).
+	helper   *worker.Helper
+	displays []signaling.DisplayInfo
 	// lastActivity is the unix-nano stamp of the newest deliberate
 	// controller action (input event, action, clipboard) — the idle
 	// limit's clock (ADR-013). Stream keepalives (keyframes, perf) do
@@ -243,8 +262,13 @@ type activeSession struct {
 
 // wakeInput nudges the capture loop after host-side activity (an
 // injected input event, a pasted clipboard). Non-blocking: when the
-// loop is already capturing, one pending poke is enough.
+// loop is already capturing, one pending poke is enough. Foreign
+// sessions poke the helper's capture loop through the pipe instead.
 func (act *activeSession) wakeInput() {
+	if act.helper != nil {
+		act.helper.Wake()
+		return
+	}
 	if act.wake == nil {
 		return // tests may construct sessions without a loop
 	}
@@ -334,16 +358,66 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 	// Multi-monitor (roadmap): the offer names the display to capture.
 	// An out-of-range request denies the session instead of silently
 	// streaming a different screen than the selector promised.
-	ch, derr := pickDisplay(m.src, op.Display)
-	if derr != nil {
-		m.mu.Unlock()
-		m.log.Warn("offer denied: bad display", "from", from, "display", op.Display, "err", derr)
-		_ = reply(signaling.TypeCtrl, signaling.CtrlPayload{
-			Event:   signaling.CtrlEventSessionDenied,
-			Reason:  "no-display",
-			Display: op.Display,
-		})
-		return
+	// Session targeting (roadmap): an explicit session id routes the
+	// offer at a foreign login session — a capture helper streams THAT
+	// session's desktop; empty / "console" keeps the default view.
+	var ch displayChoice
+	var helper *worker.Helper
+	if op.Session != "" && op.Session != "console" {
+		target, _, rerr := ResolveSession(op.Session)
+		if rerr != nil {
+			m.mu.Unlock()
+			m.log.Warn("offer denied: session", "from", from, "session", op.Session, "err", rerr)
+			_ = reply(signaling.TypeCtrl, signaling.CtrlPayload{
+				Event:  signaling.CtrlEventSessionDenied,
+				Reason: "no-session",
+			})
+			return
+		}
+		if m.cfg.Helper == nil {
+			m.mu.Unlock()
+			_ = reply(signaling.TypeCtrl, signaling.CtrlPayload{
+				Event:  signaling.CtrlEventSessionDenied,
+				Reason: "sessions-unsupported",
+			})
+			return
+		}
+		h, herr := m.cfg.Helper.Ensure(context.Background(), op.Session, target)
+		if herr != nil {
+			m.mu.Unlock()
+			m.log.Warn("offer denied: helper", "from", from, "session", op.Session, "err", herr)
+			_ = reply(signaling.TypeCtrl, signaling.CtrlPayload{
+				Event:  signaling.CtrlEventSessionDenied,
+				Reason: denyReason(herr),
+			})
+			return
+		}
+		ch = foreignDisplayChoice(h, op.Display)
+		if ch.idx < 0 {
+			h.Close()
+			m.mu.Unlock()
+			m.log.Warn("offer denied: bad foreign display", "from", from, "display", op.Display)
+			_ = reply(signaling.TypeCtrl, signaling.CtrlPayload{
+				Event:   signaling.CtrlEventSessionDenied,
+				Reason:  "no-display",
+				Display: op.Display,
+			})
+			return
+		}
+		helper = h
+	} else {
+		var derr error
+		ch, derr = pickDisplay(m.src, op.Display)
+		if derr != nil {
+			m.mu.Unlock()
+			m.log.Warn("offer denied: bad display", "from", from, "display", op.Display, "err", derr)
+			_ = reply(signaling.TypeCtrl, signaling.CtrlPayload{
+				Event:   signaling.CtrlEventSessionDenied,
+				Reason:  "no-display",
+				Display: op.Display,
+			})
+			return
+		}
 	}
 
 	// Relay transport (ADR-010): the controller asked to skip WebRTC and
@@ -355,7 +429,10 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 		act := &activeSession{
 			peerID: from, done: make(chan struct{}), relay: snd, reply: snd.Reply,
 			wake: make(chan struct{}, 1), startedAt: time.Now(), transport: "relay",
-			sw: &switchSource{cur: ch.src},
+			helper: helper, displays: ch.displays,
+		}
+		if ch.src != nil {
+			act.sw = &switchSource{cur: ch.src}
 		}
 		act.lastActivity.Store(time.Now().UnixNano())
 		act.inputOK = m.inputAllowed()
@@ -412,7 +489,10 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 	act := &activeSession{
 		peerID: from, pc: pc, done: make(chan struct{}), reply: reply,
 		wake: make(chan struct{}, 1), startedAt: time.Now(), transport: "p2p",
-		sw: &switchSource{cur: ch.src},
+		helper: helper, displays: ch.displays,
+	}
+	if ch.src != nil {
+		act.sw = &switchSource{cur: ch.src}
 	}
 	act.lastActivity.Store(time.Now().UnixNano())
 	act.inputOK = m.inputAllowed()
@@ -502,6 +582,13 @@ func (m *Manager) HandleOffer(from string, op signaling.OfferPayload, snd Sender
 		case "or-audio":
 			if m.cfg.Audio == nil {
 				m.log.Debug("audio unsupported on this host", "from", from)
+				return
+			}
+			if act.helper != nil {
+				// v1 boundary (session targeting): loopback capture runs
+				// on the console session only; a foreign-session view is
+				// video+input, no host audio.
+				m.log.Debug("audio unsupported in foreign session", "from", from)
 				return
 			}
 			m.serveAudio(act, dc)
@@ -622,8 +709,11 @@ func (act *activeSession) frameSink(defaultSink mediaSink, defaultLimit uint64) 
 // ones), falling back to the reliable or1 channel otherwise. Frames are
 // dropped whole when the DataChannel is congested (ADR-003), and JPEG
 // quality adapts down under congestion, back up when the link is idle.
+// Foreign sessions (session targeting) pump helper frames instead of
+// running the local capture loop; the publish path is shared.
 func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
-	m.log.Info("stream starting", "from", act.peerID, "relay", act.relay.Reply != nil, "fps", m.cfg.FPS)
+	m.log.Info("stream starting", "from", act.peerID, "relay", act.relay.Reply != nil,
+		"fps", m.cfg.FPS, "foreign", act.helper != nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	// act.cancel is written here (the view channel's OnOpen) and read in
 	// closeLocked (session teardown) — these race, so both sides take
@@ -637,6 +727,21 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 	}
 	act.cancel = cancel
 	act.cancelMu.Unlock()
+
+	pub := m.newFramePub(act, defaultSink)
+
+	if act.helper != nil {
+		// Foreign session: frames come from the helper pipe; the local
+		// capture loop (and its encoder) never runs.
+		var ctl frameCtl = foreignCtl{h: act.helper}
+		act.enc.Store(&ctl)
+		go func() {
+			defer close(act.done)
+			m.pumpForeign(ctx, act, pub)
+		}()
+		return
+	}
+
 	enc := capture.NewEncoder(m.cfg.Quality)
 	enc.MaxWidth = m.cfg.MaxWidth
 	enc.KeyframeInterval = 2 * m.cfg.FPS
@@ -646,22 +751,8 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 		out, limit := act.frameSink(defaultSink, m.cfg.BufferedAmountLimit)
 		return out.BufferedAmount() > limit/2
 	}
-	act.enc.Store(enc) // keyframe requests target this stream's encoder
-	var seq uint32
-	var dropped uint64
-	// Adaptive quality (RustDesk-style, JPEG flavor): congestion or a
-	// busy send queue steps the quality down; an idle queue steps it back
-	// toward the configured level. The floor keeps text readable.
-	const (
-		qFloor     = 30
-		stepDown   = 10
-		stepUp     = 5
-		adaptEvery = 30 // ticks (~2 s at 15 fps)
-		idleQueue  = 64 * 1024
-	)
-	q := m.cfg.Quality
-	var lastDropped uint64
-	var ticks int
+	var ctl frameCtl = enc
+	act.enc.Store(&ctl) // keyframe requests target this stream's encoder
 	// The overlay cursor: its normalized position rides along as a text
 	// message whenever it moves (best-effort; browsers without support
 	// ignore text frames). Frames are cursor-free, so the browser draws
@@ -669,91 +760,272 @@ func (m *Manager) stream(act *activeSession, defaultSink mediaSink) {
 	// controlling. The session's switchable source mirrors the live
 	// delegate's cursor (no support reads as "no cursor").
 	cs := act.sw
-	var lastCX, lastCY float64 = -1, -1
-	// Perf-envelope window: per-leg latency numbers (capture, encode,
-	// input→frame) plus window fps and drops, sent every ~2 s so the
-	// controller's HUD can profile the pipeline (roadmap: input path).
-	winStart := time.Now()
-	winFrames, winDrop := 0, uint64(0)
-
+	pub.prepare = func() { enc.Tiles = act.tilesOK.Load() }
+	pub.setQuality = func(q int) { enc.Quality = q }
+	pub.commitTiles = enc.CommitTiles
+	pub.cursor = func() (float64, float64, bool) {
+		if cs == nil {
+			return 0, 0, false
+		}
+		return cs.CursorPos()
+	}
+	pub.capEnc = func() (int, int) { return enc.LastCapMs, enc.LastEncMs }
 	go func() {
 		defer close(act.done)
-		_ = capture.Loop(ctx, cs, m.cfg.FPS, enc, act.wake, func(jpeg []byte) {
-			// Tile deltas activate once the controller announces
-			// support (races are fine: the first Tiles encode without
-			// a baseline ships a full frame, so the stream stays valid).
-			enc.Tiles = act.tilesOK.Load()
-			out, limit := act.frameSink(defaultSink, m.cfg.BufferedAmountLimit)
-			if out.BufferedAmount() > limit {
-				dropped++
-				return
-			}
-			ticks++
-			if ticks%adaptEvery == 0 {
-				switch {
-				case dropped > lastDropped || out.BufferedAmount() > limit/4:
-					if q > qFloor {
-						q -= stepDown
-					}
-				case out.BufferedAmount() < idleQueue:
-					if q < m.cfg.Quality {
-						q += stepUp
-					}
-				}
-				lastDropped = dropped
-				enc.Quality = q
-			}
-			if cs != nil {
-				if cx, cy, cok := cs.CursorPos(); cok && (cx != lastCX || cy != lastCY) {
-					lastCX, lastCY = cx, cy
-					cursor := `{"v":1,"type":"cursor","x":` +
-						strconv.FormatFloat(cx, 'f', 4, 64) +
-						`,"y":` + strconv.FormatFloat(cy, 'f', 4, 64)
-					// Echo the newest input timestamp so the controller
-					// measures the input round trip (stream HUD).
-					if ts := act.lastTS.Load(); ts > 0 {
-						cursor += `,"ts":` + strconv.FormatInt(ts, 10)
-					}
-					_ = defaultSink.SendText(cursor + `}`)
-				}
-			}
-			// Perf envelope: ship the window's per-leg numbers every
-			// couple of seconds. i2f rides as 0 (hidden client-side)
-			// unless an input was injected within the window.
-			winFrames++
-			if elapsed := time.Since(winStart); elapsed >= 2*time.Second {
-				i2f := 0
-				if t := act.lastInject.Load(); t > 0 {
-					if ms := time.Now().UnixMilli() - t; ms >= 0 && ms < 2_000 {
-						i2f = int(ms)
-					}
-				}
-				_ = defaultSink.SendText(`{"v":1,"type":"perf","cap":` +
-					strconv.Itoa(enc.LastCapMs) +
-					`,"enc":` + strconv.Itoa(enc.LastEncMs) +
-					`,"i2f":` + strconv.Itoa(i2f) +
-					`,"fps":` + strconv.Itoa(winFrames*1000/int(elapsed.Milliseconds()+1)) +
-					`,"drop":` + strconv.FormatUint(dropped-winDrop, 10) +
-					`,"il":"` + ilName(m.cfg.Integrity) + `"}`)
-				winStart, winFrames, winDrop = time.Now(), 0, dropped
-			}
-			if jpeg == nil {
-				return // static screen; cursor update above was the payload
-			}
-			chunks, err := frames.Chunk(seq, jpeg)
-			if err != nil {
-				return
-			}
-			for _, c := range chunks {
-				if err := out.Send(c); err != nil {
-					return // frame lost mid-flight: no commit, tiles stay dirty
-				}
-			}
-			enc.CommitTiles() // frame went out: apply the tile-state update
-			seq++
-		})
-		m.log.Info("capture loop stopped", "from", act.peerID, "frames", seq, "dropped", dropped, "quality", q)
+		_ = capture.Loop(ctx, cs, m.cfg.FPS, enc, act.wake, pub.publish)
+		m.log.Info("capture loop stopped", "from", act.peerID,
+			"frames", pub.seq, "dropped", pub.dropped, "quality", pub.q)
 	}()
+}
+
+// Adaptive quality (RustDesk-style, JPEG flavor): congestion or a busy
+// send queue steps the quality down; an idle queue steps it back toward
+// the configured level. The floor keeps text readable. Shared by the
+// console capture loop and the foreign-session pump.
+const (
+	qFloor     = 30
+	stepDown   = 10
+	stepUp     = 5
+	adaptEvery = 30 // ticks (~2 s at 15 fps)
+	idleQueue  = 64 * 1024
+)
+
+// framePub carries the per-frame publish state shared by the console
+// capture loop and the foreign-session pump: congestion drops, the
+// quality ladder, cursor messages and the perf envelope are identical;
+// only where policy lands and where stream metadata comes from differ
+// (the hooks below).
+type framePub struct {
+	act   *activeSession
+	sink  mediaSink
+	limit uint64
+	il    string // integrity label for the perf envelope
+	qCfg  int    // configured quality ceiling for the ladder
+
+	seq            uint32
+	dropped        uint64
+	q              int
+	lastDropped    uint64
+	ticks          int
+	lastCX, lastCY float64
+	winStart       time.Time
+	winFrames      int
+	winDrop        uint64
+
+	// hooks: local sessions write the parent encoder; foreign sessions
+	// forward policy down the pipe and read metadata from frame headers.
+	prepare     func()                          // per-frame pre-publish (tile mode)
+	setQuality  func(int)                       // quality ladder step landed
+	commitTiles func()                          // tile-state commit (nil foreign)
+	cursor      func() (float64, float64, bool) // cursor position now
+	capEnc      func() (int, int)               // capture/encode ms of the last tick
+}
+
+// newFramePub binds the session-independent state; hooks attach per
+// feed (local encoder or foreign pipe).
+func (m *Manager) newFramePub(act *activeSession, defaultSink mediaSink) *framePub {
+	return &framePub{
+		act: act, sink: defaultSink,
+		limit:  m.cfg.BufferedAmountLimit,
+		il:     ilName(m.cfg.Integrity),
+		qCfg:   m.cfg.Quality,
+		q:      m.cfg.Quality,
+		lastCX: -1, lastCY: -1,
+		winStart: time.Now(),
+	}
+}
+
+// publish handles one produced frame (nil jpeg = static tick: metadata
+// messages only) exactly as the console loop always did.
+func (p *framePub) publish(jpeg []byte) {
+	act := p.act
+	if p.prepare != nil {
+		// Tile deltas activate once the controller announces support
+		// (races are fine: the first Tiles encode without a baseline
+		// ships a full frame, so the stream stays valid).
+		p.prepare()
+	}
+	out, limit := act.frameSink(p.sink, p.limit)
+	if out.BufferedAmount() > limit {
+		p.dropped++
+		return
+	}
+	p.ticks++
+	if p.ticks%adaptEvery == 0 {
+		switch {
+		case p.dropped > p.lastDropped || out.BufferedAmount() > limit/4:
+			if p.q > qFloor {
+				p.q -= stepDown
+			}
+		case out.BufferedAmount() < idleQueue:
+			if p.q < p.qCfg {
+				p.q += stepUp
+			}
+		}
+		p.lastDropped = p.dropped
+		p.setQuality(p.q)
+	}
+	if cx, cy, cok := p.cursor(); cok && (cx != p.lastCX || cy != p.lastCY) {
+		p.lastCX, p.lastCY = cx, cy
+		cursor := `{"v":1,"type":"cursor","x":` +
+			strconv.FormatFloat(cx, 'f', 4, 64) +
+			`,"y":` + strconv.FormatFloat(cy, 'f', 4, 64)
+		// Echo the newest input timestamp so the controller
+		// measures the input round trip (stream HUD).
+		if ts := act.lastTS.Load(); ts > 0 {
+			cursor += `,"ts":` + strconv.FormatInt(ts, 10)
+		}
+		_ = p.sink.SendText(cursor + `}`)
+	}
+	// Perf envelope: ship the window's per-leg numbers every couple of
+	// seconds. i2f rides as 0 (hidden client-side) unless an input was
+	// injected within the window.
+	p.winFrames++
+	if elapsed := time.Since(p.winStart); elapsed >= 2*time.Second {
+		i2f := 0
+		if t := act.lastInject.Load(); t > 0 {
+			if ms := time.Now().UnixMilli() - t; ms >= 0 && ms < 2_000 {
+				i2f = int(ms)
+			}
+		}
+		capMs, encMs := 0, 0
+		if p.capEnc != nil {
+			capMs, encMs = p.capEnc()
+		}
+		_ = p.sink.SendText(`{"v":1,"type":"perf","cap":` +
+			strconv.Itoa(capMs) +
+			`,"enc":` + strconv.Itoa(encMs) +
+			`,"i2f":` + strconv.Itoa(i2f) +
+			`,"fps":` + strconv.Itoa(p.winFrames*1000/int(elapsed.Milliseconds()+1)) +
+			`,"drop":` + strconv.FormatUint(p.dropped-p.winDrop, 10) +
+			`,"il":"` + p.il + `"}`)
+		p.winStart, p.winFrames, p.winDrop = time.Now(), 0, p.dropped
+	}
+	if jpeg == nil {
+		return // static screen; cursor update above was the payload
+	}
+	chunks, err := frames.Chunk(p.seq, jpeg)
+	if err != nil {
+		return
+	}
+	for _, c := range chunks {
+		if err := out.Send(c); err != nil {
+			return // frame lost mid-flight: no commit, tiles stay dirty
+		}
+	}
+	if p.commitTiles != nil {
+		p.commitTiles() // frame went out: apply the tile-state update
+	}
+	p.seq++
+}
+
+// pumpForeign streams one foreign session: start the helper's capture
+// loop, pump its frames into the shared publish path, forward policy
+// (quality ladder, tiles) and stream controls, and end the helper with
+// the session (its lifetime is one view session — exit on EOF).
+func (m *Manager) pumpForeign(ctx context.Context, act *activeSession, pub *framePub) {
+	h := act.helper
+	start := worker.StartMsg{
+		Type:     "start",
+		Display:  int(act.dispIdx.Load()),
+		FPS:      m.cfg.FPS,
+		Quality:  pub.q,
+		MaxWidth: m.cfg.MaxWidth,
+		Tiles:    act.tilesOK.Load(),
+	}
+	if err := h.Start(start); err != nil {
+		m.log.Warn("helper start failed", "from", act.peerID, "err", err)
+		h.Close()
+		return
+	}
+	defer h.Close() // session over → helper exits (EOF)
+
+	// Tile policy watcher: forward controller tile support when it
+	// changes (the helper encodes deltas only when the parent says so).
+	go func() {
+		tiles := act.tilesOK.Load()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+				if cur := act.tilesOK.Load(); cur != tiles {
+					tiles = cur
+					h.Policy(nil, &tiles)
+				}
+			}
+		}
+	}()
+
+	// Metadata of the frame being published (from its header): the
+	// hooks read what the pump last saw.
+	var hdr worker.FrameHeader
+	pub.cursor = func() (float64, float64, bool) {
+		return hdr.CX, hdr.CY, hdr.CursorOK
+	}
+	pub.capEnc = func() (int, int) { return hdr.CapMs, hdr.EncMs }
+	pub.setQuality = func(q int) { h.Policy(&q, nil) }
+
+	pumpErr := make(chan error, 1)
+	go func() {
+		pumpErr <- h.Pump(func(jpeg []byte, fh worker.FrameHeader) {
+			hdr = fh
+			pub.publish(jpeg)
+		}, func(cm worker.CtrlMsg) {
+			m.helperCtrl(act, cm)
+		})
+	}()
+	select {
+	case err := <-pumpErr:
+		if err != nil && ctx.Err() == nil {
+			m.log.Warn("helper pump ended", "from", act.peerID, "err", err)
+			// The helper died mid-stream: end the session asynchronously
+			// (closeLocked waits for act.done, which closes only after
+			// this function returns — never call it inline).
+			go m.dropIfCurrent(act)
+		}
+	case <-ctx.Done():
+		// Session teardown: close the pipe so Pump's read unblocks; the
+		// helper sees EOF and exits.
+		h.Close()
+		if err := <-pumpErr; err != nil {
+			m.log.Debug("helper pump drain", "from", act.peerID, "err", err)
+		}
+	}
+}
+
+// helperCtrl handles one control message from the helper: display
+// switch echoes, input failures, early stream end.
+func (m *Manager) helperCtrl(act *activeSession, cm worker.CtrlMsg) {
+	switch cm.Type {
+	case worker.MsgDisplayEcho:
+		if geo := foreignGeo(act.helper, act.displays, cm.Display); geo != nil {
+			act.geo.Store(geo)
+		}
+		act.dispIdx.Store(int64(cm.Display))
+		_ = act.reply(signaling.TypeCtrl, signaling.CtrlPayload{
+			Event: signaling.CtrlEventDisplay, Display: cm.Display,
+		})
+	case worker.MsgDisplayFail:
+		m.log.Warn("foreign display switch denied", "from", act.peerID, "display", cm.Display, "err", cm.Err)
+		_ = act.reply(signaling.TypeCtrl, signaling.CtrlPayload{
+			Event:   signaling.CtrlEventDisplay,
+			Reason:  "no-display",
+			Display: cm.Display,
+		})
+	case worker.MsgInputFailed:
+		act.bad.Add(1)
+		m.log.Debug("helper input failed", "from", act.peerID, "err", cm.Err)
+	case worker.MsgStopped:
+		// The helper's stream ended early (capture died): end the view
+		// session cleanly so the controller reconnects instead of
+		// staring at a frozen frame. Async: this runs inside the pump
+		// callback and closeLocked waits for act.done.
+		m.log.Warn("helper stream ended", "from", act.peerID)
+		go m.dropIfCurrent(act)
+	default:
+		m.log.Debug("helper control message", "type", cm.Type)
+	}
 }
 
 // ilName renders a mandatory-label RID for the perf envelope: the
@@ -849,8 +1121,8 @@ func (m *Manager) handleInput(act *activeSession, data []byte) {
 	// not an input event, so it stays out of the audit counters.
 	if kind, ok := peekKind(data); ok && kind == "keyframe" {
 		if e := act.enc.Load(); e != nil {
-			e.RequestKeyframe()
-			act.noteKeyframeReq(e)
+			(*e).RequestKeyframe()
+			act.noteKeyframeReq(*e)
 		}
 		return
 	}
@@ -898,6 +1170,19 @@ func (m *Manager) handleInput(act *activeSession, data []byte) {
 	if ev.TS > 0 {
 		act.lastTS.Store(ev.TS) // echoed in the next cursor envelope (HUD)
 	}
+	// Foreign session (session targeting): the RAW event forwards to the
+	// helper — it parses and remaps against ITS session's geometry (the
+	// parent's geo is the console's). No parent-side remap or inject.
+	if act.helper != nil {
+		if err := act.helper.InputRaw(data); err != nil {
+			act.bad.Add(1)
+			m.log.Debug("helper input forward failed", "from", act.peerID, "kind", ev.Kind, "err", err)
+			return
+		}
+		act.lastInject.Store(time.Now().UnixMilli())
+		act.wakeInput()
+		return
+	}
 	// Mouse moves carry the shown display's fractions; remap them into
 	// the virtual-desktop space the injector writes (identity on
 	// single-display hosts — see dispGeo).
@@ -944,6 +1229,32 @@ func (m *Manager) handleSwitchDisplay(act *activeSession, data []byte) {
 		})
 		return
 	}
+	// Foreign session: validate against the helper's display snapshot
+	// and forward the switch; the authoritative echo (geo/dispIdx update
+	// + ctrl event) comes back through helperCtrl. Keyframe via foreignCtl.
+	if act.helper != nil {
+		found := false
+		for _, d := range act.displays {
+			if d.Index == req.Display {
+				found = true
+				break
+			}
+		}
+		if !found {
+			m.log.Warn("foreign display switch denied", "from", act.peerID, "display", req.Display)
+			_ = act.reply(signaling.TypeCtrl, signaling.CtrlPayload{
+				Event:   signaling.CtrlEventDisplay,
+				Reason:  "no-display",
+				Display: req.Display,
+			})
+			return
+		}
+		if err := act.helper.Switch(req.Display); err != nil {
+			m.log.Warn("foreign switch forward failed", "from", act.peerID, "err", err)
+			return
+		}
+		return
+	}
 	ch, err := pickDisplay(m.src, req.Display)
 	if err != nil {
 		m.log.Warn("display switch denied", "from", act.peerID, "display", req.Display, "err", err)
@@ -962,8 +1273,8 @@ func (m *Manager) handleSwitchDisplay(act *activeSession, data []byte) {
 	}
 	act.dispIdx.Store(int64(ch.idx))
 	if e := act.enc.Load(); e != nil {
-		e.Invalidate()      // new geometry: the tile baseline is stale now
-		e.RequestKeyframe() // full frame of the new display as soon as possible
+		(*e).Invalidate()      // new geometry: the tile baseline is stale now
+		(*e).RequestKeyframe() // full frame of the new display as soon as possible
 	}
 	m.log.Info("display switched", "from", act.peerID, "display", ch.idx)
 	act.wakeInput()
@@ -987,7 +1298,7 @@ const (
 // loss burst on the encoder when they pile up (roadmap: keyframe rate
 // on loss). The request itself already shipped one keyframe; this makes
 // the FOLLOWING losses recover without another round-trip.
-func (act *activeSession) noteKeyframeReq(e *capture.Encoder) {
+func (act *activeSession) noteKeyframeReq(e frameCtl) {
 	now := time.Now()
 	cutoff := now.Add(-lossWindow)
 	act.kfMu.Lock()
@@ -1329,6 +1640,12 @@ func (m *Manager) closeLocked(reason string) {
 	// wedge seen in the field.
 	if started && act.done != nil {
 		<-act.done
+	}
+	// Foreign session: the pump closed the helper on exit; when the
+	// stream never started (ICE never opened), close it here — its
+	// lifetime is the view session either way.
+	if act.helper != nil {
+		act.helper.Close()
 	}
 	m.log.Info("session closed",
 		"from", act.peerID, "reason", reason,

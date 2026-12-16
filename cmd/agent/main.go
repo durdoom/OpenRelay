@@ -22,6 +22,7 @@ import (
 	"openrelay/agent/identity"
 	"openrelay/agent/input"
 	"openrelay/agent/session"
+	"openrelay/agent/worker"
 	"openrelay/internal/logging"
 	"openrelay/internal/netinfo"
 	"openrelay/internal/signaling"
@@ -70,6 +71,8 @@ func run() error {
 		showVer     = flag.Bool("version", false, "print version and exit")
 		supervised  = flag.Bool("supervised", false, "set by the service supervisor: a binary self-update may swap and exit, knowing we will be restarted")
 		updateDelay = flag.Duration("update-delay", 0, "override the auto-update initial delay (tests; default 2-5 min, then hourly)")
+		capWorker   = flag.Bool("capture-worker", false, "set by the spawn service: serve one capture-helper pipe (session targeting)")
+		parentPipe  = flag.String("parent", "", "capture-worker: the parent's GUID-named pipe to serve")
 	)
 	flag.Parse()
 	if *showVer {
@@ -80,6 +83,15 @@ func run() error {
 	// per-monitor awareness a scaled rig reports a DPI-virtualized
 	// desktop and the DXGI capture fast path never engages.
 	capture.DeclareDPIAwareness()
+	// Capture-worker mode (session targeting): a helper process placed
+	// inside a foreign login session by the service; it serves exactly
+	// one parent pipe and exits when the pipe closes (EOF).
+	if *capWorker {
+		if *parentPipe == "" {
+			return fmt.Errorf("-parent is required in capture-worker mode")
+		}
+		return worker.RunCaptureWorker(*parentPipe, logging.New(*logLevel, *logFile))
+	}
 	if *server == "" {
 		*server = os.Getenv("OR_AGENT_SERVER")
 	}
@@ -109,6 +121,9 @@ func run() error {
 		// process placed in the console session (see supervisor_windows.go).
 		svcLog := logging.New(*logLevel, filepath.Join(*stateDir, "service.log"))
 		svcLog.Info("supervisor starting", "version", version.String(), "server", *server)
+		// Spawn service (session targeting): answers the console child's
+		// requests to place capture helpers in foreign login sessions.
+		go serveSpawns(filepath.Join(*stateDir, "worker.log"), svcLog)
 		err := runAsService(func(ctx context.Context) error {
 			e := supervise(ctx, effectiveLogFile(*logFile, *stateDir), svcLog)
 			svcLog.Info("supervisor stopped", "reason", fmt.Sprint(e))
@@ -157,6 +172,9 @@ func run() error {
 		DeviceID:      id.DeviceID,
 		MaxSessionDur: time.Duration(*maxSession * float64(time.Minute)),
 		IdleTimeout:   time.Duration(*idleMin * float64(time.Minute)),
+		// Session targeting: spawn capture helpers inside foreign login
+		// sessions on explicit-session offers (nil off Windows).
+		Helper: session.NewHelperSpawner(log),
 	})
 
 	log.Info("agent starting",
